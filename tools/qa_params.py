@@ -114,6 +114,7 @@ Run:
 #   section_restart_query_retry                   restart-count query — retry once, distinguish query-error from no-series
 #   section_direct_delete_paths                   direct mode — every delete re-checks managed-by on the object
 #   section_gitops_unreadable_live_state          gitops — unreadable live CRs leave that namespace's file untouched
+#   section_observability                          Observability (tools/qa_observability.py — bridged)
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -12836,6 +12837,15 @@ def section_gitops_unreadable_live_state() -> None:
            "overrides/ns-gone.resource-override.yaml" in removed, True)
 
 
+def section_observability() -> None:
+    """Bridges tools/qa_observability.py (metrics, traces, decision records,
+    explain, dashboard) into the single canonical entrypoint. Its PASS/FAIL
+    lines print inline; the failure count folds into this suite's counter."""
+    import qa_observability as _qo
+    n = _qo.run()
+    _check("[observability] tools/qa_observability.py suite green", n, 0)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -13208,6 +13218,7 @@ def main() -> int:
     section_restart_query_retry()
     section_direct_delete_paths()
     section_gitops_unreadable_live_state()
+    section_observability()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

@@ -24,6 +24,8 @@ frozenlist==1.8.0
     # via
     #   aiohttp
     #   aiosignal
+googleapis-common-protos==1.76.0
+    # via opentelemetry-exporter-otlp-proto-http
 idna==3.17
     # via
     #   requests
@@ -36,10 +38,36 @@ multidict==6.7.1
     #   yarl
 oauthlib==3.3.1
     # via requests-oauthlib
+opentelemetry-api==1.44.0
+    # via
+    #   -r requirements.txt
+    #   opentelemetry-exporter-otlp-proto-http
+    #   opentelemetry-sdk
+    #   opentelemetry-semantic-conventions
+opentelemetry-exporter-otlp-proto-common==1.44.0
+    # via opentelemetry-exporter-otlp-proto-http
+opentelemetry-exporter-otlp-proto-http==1.44.0
+    # via -r requirements.txt
+opentelemetry-proto==1.44.0
+    # via
+    #   opentelemetry-exporter-otlp-proto-common
+    #   opentelemetry-exporter-otlp-proto-http
+opentelemetry-sdk==1.44.0
+    # via
+    #   -r requirements.txt
+    #   opentelemetry-exporter-otlp-proto-http
+opentelemetry-semantic-conventions==0.65b0
+    # via opentelemetry-sdk
+prometheus-client==0.26.0
+    # via -r requirements.txt
 propcache==0.5.2
     # via
     #   aiohttp
     #   yarl
+protobuf==7.37.0
+    # via
+    #   googleapis-common-protos
+    #   opentelemetry-proto
 pycparser==3.0
     # via cffi
 python-dateutil==2.9.0.post0
@@ -50,6 +78,7 @@ requests==2.34.2
     # via
     #   -r requirements.txt
     #   kubernetes
+    #   opentelemetry-exporter-otlp-proto-http
     #   requests-oauthlib
 requests-oauthlib==2.0.0
     # via kubernetes
@@ -60,7 +89,12 @@ six==1.17.0
     #   kubernetes
     #   python-dateutil
 typing-extensions==4.15.0
-    # via aiosignal
+    # via
+    #   aiosignal
+    #   opentelemetry-api
+    #   opentelemetry-exporter-otlp-proto-http
+    #   opentelemetry-sdk
+    #   opentelemetry-semantic-conventions
 urllib3==2.7.0
     # via
     #   kubernetes
