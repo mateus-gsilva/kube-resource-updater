@@ -639,10 +639,8 @@ def cmd_webhook(args: argparse.Namespace) -> int:
     # Secret and supplies the caBundle through the chart — the reconciler then
     # makes no API call and only watches the mounted files (hot reload).
     tls_mode = os.environ.get("WEBHOOK_TLS_MODE", "self").strip() or "self"
-    try:
-        reload_interval = float(os.environ.get("WEBHOOK_TLS_RELOAD_INTERVAL_SECONDS", "30"))
-    except ValueError:
-        reload_interval = 30.0
+    from src.webhook_cert import parse_reload_interval
+    reload_interval = parse_reload_interval(os.environ.get("WEBHOOK_TLS_RELOAD_INTERVAL_SECONDS", "30"))
 
     try:
         reconciler = CertReconciler(

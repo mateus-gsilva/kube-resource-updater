@@ -50,6 +50,7 @@ import datetime
 import hashlib
 import os
 import ssl
+import tempfile
 import threading
 from dataclasses import dataclass
 from typing import NoReturn
@@ -74,6 +75,21 @@ TLS_MODE_SELF = "self"
 TLS_MODE_EXISTING_SECRET = "existingSecret"
 TLS_MODES = (TLS_MODE_SELF, TLS_MODE_EXISTING_SECRET)
 DEFAULT_RELOAD_INTERVAL_SECONDS = 30
+
+
+def parse_reload_interval(raw, default: float = DEFAULT_RELOAD_INTERVAL_SECONDS) -> float:
+    """`WEBHOOK_TLS_RELOAD_INTERVAL_SECONDS` as seconds, clamped to >= 1.
+
+    Unparseable, empty or non-finite values fall back to the default; the
+    chart enforces the same minimum, this is the belt for hand-run pods.
+    """
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return float(default)
+    if val != val or val in (float("inf"), float("-inf")):
+        return float(default)
+    return max(1.0, val)
 
 
 @dataclass
@@ -499,19 +515,32 @@ class CertReconciler:
             # The server has not bound yet; it will load the current files
             # itself. Do not record the change as handled.
             return False
-        cert_path, key_path = self._external_paths()
+        # Work from the bytes read above, never from the mounted paths again:
+        # the files can change between two reads, and a live context loaded
+        # from a half-rotated pair (new cert, old key) would stop serving.
+        # The pair is written to a private 0700 directory, validated on a
+        # throwaway context, and the live context is loaded from those very
+        # same files.
         try:
-            # Validate on a throwaway context first so a mismatched pair
-            # cannot leave the live one half-updated.
-            ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(cert_path, key_path)
-            self._ssl_ctx.load_cert_chain(cert_path, key_path)
+            with tempfile.TemporaryDirectory(prefix="kru-tls-") as tmp:
+                cert_path = os.path.join(tmp, "tls.crt")
+                key_path = os.path.join(tmp, "tls.key")
+                for path, data in ((cert_path, cert_pem), (key_path, key_pem)):
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(data)
+                ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(cert_path, key_path)
+                self._ssl_ctx.load_cert_chain(cert_path, key_path)
         except (ssl.SSLError, OSError) as exc:
+            # Only a failure of the (validated) live load can be partial; the
+            # common case — a mismatched pair — is rejected on the throwaway
+            # context and leaves the live one untouched.
             _log.error("[webhook-cert] mounted cert changed but cannot be loaded (%s); "
                        "keeping the previous cert", exc)
             return False
         self._cert_fingerprint = fingerprint
         self._warn_san(cert_pem)
-        _log.info("[webhook-cert] mounted cert rotated; reloaded into the live TLS context "
+        _log.info("[webhook-cert] mounted cert rotated; loaded into the live TLS context "
                   "(expires=%s)", expires)
         return True
 

@@ -121,6 +121,8 @@ Run:
 #   section_review_fix_2_oom_bump_alignment        Review fix 2 — OOM bump target rounded up to a whole Mi
 #   section_review_fix_3_secret_hygiene            Review fix 3 — Prometheus credential validation + exception sanitising
 #   section_review_fix_4_6_prometheus_wire         Review fixes 4-6 — header schema, redirects, basic-auth strip, Authorization
+#   section_review_fix_7_tls_reload_atomicity      Review fix 7 — TLS hot reload atomicity + wiring behaviour
+#   section_review_wiring_behaviour                Wiring — cmd_sync / check-prometheus apply Prometheus access (behaviour)
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13316,13 +13318,6 @@ def section_webhook_tls_existing_secret() -> None:
         t.join(timeout=2)
         srv.close()
 
-    # ── wiring ───────────────────────────────────────────────────────────
-    import inspect as _inspect
-    import main as _main
-    src = _inspect.getsource(_main.cmd_webhook)
-    _check("[wiring] cmd_webhook reads WEBHOOK_TLS_MODE", "WEBHOOK_TLS_MODE" in src, True)
-    _check("[wiring] webhook server receives the reconciler for hot reload", "cert_reloader" in src, True)
-
 
 def section_limit_policy() -> None:
     """`limitPolicy: compute | raiseLimitsIfNeeded | keepLimits` (per resource).
@@ -14034,6 +14029,295 @@ def section_review_fix_4_6_prometheus_wire() -> None:
     _check("[authz] a Secret-sourced Authorization header is still allowed", _exit(c), None)
 
 
+def section_review_fix_7_tls_reload_atomicity() -> None:
+    """Review fix 7: the live TLS context is only ever loaded from a private copy
+    of bytes that were already validated together; wiring is tested by behaviour."""
+    _section("Review fix 7 — TLS hot reload atomicity + wiring behaviour")
+
+    import socket
+    import ssl as _ssl
+    import stat
+    import tempfile
+    import threading
+    try:
+        from cryptography import x509
+        from src.webhook_cert import CertReconciler, _generate_cert
+    except ModuleNotFoundError as exc:
+        if exc.name == "cryptography":
+            print(f"  [{_SKIP}] cryptography not installed locally")
+            return
+        raise
+
+    svc, ns = "kube-resource-updater-webhook", "kube-resource-updater"
+    A, B = _generate_cert(svc, ns), _generate_cert(svc, ns)
+
+    def _write(d, m, key=None):
+        for name, data in (("tls.crt", m.cert_pem), ("tls.key", key or m.key_pem), ("ca.crt", m.ca_pem)):
+            with open(os.path.join(d, name), "wb") as fh:
+                fh.write(data)
+
+    def _rec(d):
+        r = CertReconciler(secret_name="s", namespace=ns, service_name=svc, webhook_configuration_name="m",
+                           cert_dir=d, core_v1=MagicMock(), admission_v1=MagicMock(), mode="existingSecret")
+        r.run_once_blocking()
+        return r
+
+    class _Serving:
+        """Real TLS listener on the live context so a broken context fails a handshake."""
+        def __init__(self, ctx):
+            self.srv = socket.socket()
+            self.srv.bind(("127.0.0.1", 0))
+            self.srv.listen(4)
+            self.port = self.srv.getsockname()[1]
+            self.stop = threading.Event()
+            self.t = threading.Thread(target=self._loop, args=(ctx,), daemon=True)
+            self.t.start()
+
+        def _loop(self, ctx):
+            self.srv.settimeout(0.2)
+            while not self.stop.is_set():
+                try:
+                    conn, _a = self.srv.accept()
+                except OSError:
+                    continue
+                try:
+                    ctx.wrap_socket(conn, server_side=True).close()
+                except OSError:
+                    pass
+
+        def serial(self):
+            cctx = _ssl.create_default_context()
+            cctx.check_hostname = False
+            cctx.verify_mode = _ssl.CERT_NONE
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=5) as raw:
+                    with cctx.wrap_socket(raw, server_hostname=svc) as s:
+                        return x509.load_der_x509_certificate(s.getpeercert(binary_form=True)).serial_number
+            except OSError as exc:
+                return f"handshake failed: {type(exc).__name__}"
+
+        def close(self):
+            self.stop.set()
+            self.t.join(timeout=2)
+            self.srv.close()
+
+    sa = x509.load_pem_x509_certificate(A.cert_pem).serial_number
+    sb = x509.load_pem_x509_certificate(B.cert_pem).serial_number
+
+    # ── harmful direction: new cert, OLD key, over a LIVE context ────────
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, A)
+        ctx = _ssl.create_default_context(_ssl.Purpose.CLIENT_AUTH)
+        ctx.load_cert_chain(os.path.join(d, "tls.crt"), os.path.join(d, "tls.key"))
+        r = _rec(d)
+        r.attach_ssl_context(ctx)
+        srv = _Serving(ctx)
+        _write(d, B, key=A.key_pem)  # cert from issuance B, key still from A
+        _check("[harm] mismatched pair is refused", r._check_external(), False)
+        _check("[harm] the live context still serves the previous cert (not left half-loaded)", srv.serial(), sa)
+        _write(d, B)
+        _check("[harm] the consistent rotated pair is then accepted", (r._check_external(), srv.serial()), (True, sb))
+        srv.close()
+
+    # ── files change between validation and live load ────────────────────
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, A)
+        ctx = _ssl.create_default_context(_ssl.Purpose.CLIENT_AUTH)
+        ctx.load_cert_chain(os.path.join(d, "tls.crt"), os.path.join(d, "tls.key"))
+        r = _rec(d)
+        r.attach_ssl_context(ctx)
+        srv = _Serving(ctx)
+        _write(d, B)
+        real_cdc = _ssl.create_default_context
+
+        def _racy(*a, **kw):
+            throwaway = real_cdc(*a, **kw)
+            real_load = throwaway.load_cert_chain
+
+            def _load(certfile, keyfile=None, *x, **y):
+                out = real_load(certfile, keyfile, *x, **y)
+                _write(d, B, key=A.key_pem)  # mounted files go inconsistent right after validation
+                return out
+            return _Proxy(throwaway, _load)
+
+        class _Proxy:
+            def __init__(self, inner, load):
+                self._inner, self.load_cert_chain = inner, load
+
+            def __getattr__(self, n):
+                return getattr(self._inner, n)
+        with patch("src.webhook_cert.ssl.create_default_context", _racy):
+            res = r._check_external()
+        _check("[race] files changing after validation cannot reach the live context",
+               (res, srv.serial()), (True, sb))
+        srv.close()
+
+    # ── the live context loads from a private 0700 copy, never the mounted path ──
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, A)
+        r = _rec(d)
+        _write(d, B)
+        calls = []
+
+        class _LiveCtx:
+            def load_cert_chain(self, certfile, keyfile=None, *a, **k):
+                calls.append((certfile, keyfile,
+                              stat.S_IMODE(os.stat(os.path.dirname(certfile)).st_mode),
+                              stat.S_IMODE(os.stat(certfile).st_mode),
+                              stat.S_IMODE(os.stat(keyfile).st_mode),
+                              open(certfile, "rb").read() == B.cert_pem))
+        r.attach_ssl_context(_LiveCtx())
+        _check("[private-copy] reload succeeds", r._check_external(), True)
+        cf, kf, dmode, cmode, kmode, same = calls[0]
+        _check("[private-copy] live load never reads the mounted paths",
+               (os.path.dirname(cf) != d, os.path.dirname(kf) != d), (True, True))
+        _check("[private-copy] copy dir is 0700 and files 0600", (dmode, cmode, kmode), (0o700, 0o600, 0o600))
+        _check("[private-copy] copy holds exactly the validated bytes", same, True)
+        _check("[private-copy] the copy is removed afterwards", os.path.exists(os.path.dirname(cf)), False)
+
+    # ── interval clamp ───────────────────────────────────────────────────
+    from src.webhook_cert import parse_reload_interval
+    _check("[interval] clamped to >= 1 second",
+           [parse_reload_interval(v) for v in ("0", "-5", "0.2", "45", "nan", "abc", "", None, "inf")],
+           [1.0, 1.0, 1.0, 45.0, 30.0, 30.0, 30.0, 30.0, 30.0])
+
+    # ── wiring, behaviourally ────────────────────────────────────────────
+    import argparse as _ap
+    import main as _main
+    import src.webhook_server as _ws
+
+    def _cmd_webhook(mode, interval="30"):
+        seen = {}
+        with tempfile.TemporaryDirectory() as d:
+            _write(d, A)
+            real_cls = CertReconciler
+
+            class _Spy(real_cls):
+                def __init__(self, **kw):
+                    seen["interval"] = kw.get("reload_interval_seconds")
+                    super().__init__(core_v1=MagicMock(), admission_v1=MagicMock(), **kw)
+                    seen["reconciler"] = self
+
+                def run_once_blocking(self):
+                    if self._mode == "existingSecret":
+                        return super().run_once_blocking()
+
+                def start(self):
+                    seen["started"] = True
+            env = {"WEBHOOK_TLS_MODE": mode, "WEBHOOK_TLS_RELOAD_INTERVAL_SECONDS": interval,
+                   "POD_NAMESPACE": ns, "WEBHOOK_SERVICE": svc}
+            with patch.dict(os.environ, env), patch("main.Config") as mc, patch("main._log_module.setup"), \
+                 patch("main.load_config"), patch("src.k8s.custom_objects_api"), \
+                 patch("src.webhook_cert.CertReconciler", _Spy), \
+                 patch("src.webhook_server.run", side_effect=lambda **kw: seen.update(run=kw)):
+                mc.load.return_value = _base_config()
+                args = _ap.Namespace(port=9443, cert_dir=d, metrics_port=8080)
+                seen["rc"] = _main.cmd_webhook(args)
+        return seen
+
+    s_ext = _cmd_webhook("existingSecret", "0")
+    _check("[wire-main] existingSecret: the reconciler is handed to the server as cert_reloader",
+           s_ext["run"].get("cert_reloader") is s_ext["reconciler"], True)
+    _check("[wire-main] existingSecret: watcher started", s_ext.get("started"), True)
+    _check("[wire-main] reload interval env 0 is clamped to >= 1", s_ext["interval"], 1.0)
+    s_self = _cmd_webhook("self")
+    _check("[wire-main] self mode: no cert_reloader passed", s_self["run"].get("cert_reloader"), None)
+    s_bad = _cmd_webhook("bogus")
+    _check("[wire-main] unknown mode exits 2 without starting the server", (s_bad["rc"], "run" in s_bad), (2, False))
+
+    # webhook_server: run() builds the TLS context through the reloader hook
+    class _Stop(Exception):
+        pass
+    holder = {}
+
+    def _capture(cert_file, key_file, cert_reloader=None):
+        holder["args"] = (cert_file, key_file, cert_reloader)
+        raise _Stop()
+    sentinel = object()
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, A)
+        with patch("src.webhook_server.NamespaceCache"), patch("src.webhook_server.ResourceOverrideCache"), \
+             patch("src.webhook_server.client"), patch("src.webhook_server._build_ssl_context", _capture):
+            try:
+                _ws.run(9443, d, 8080, MagicMock(), status_enabled=False, cert_reloader=sentinel)
+            except _Stop:
+                pass
+    _check("[wire-server] run() passes the cert files and the reloader to the context builder",
+           holder.get("args") and (holder["args"][0].endswith("tls.crt"), holder["args"][2] is sentinel), (True, True))
+
+    class _Reloader:
+        ctx = None
+
+        def attach_ssl_context(self, ctx):
+            self.ctx = ctx
+    rl = _Reloader()
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, A)
+        built = _ws._build_ssl_context(os.path.join(d, "tls.crt"), os.path.join(d, "tls.key"), rl)
+    _check("[wire-server] the built context is attached to the reloader", rl.ctx is built and built is not None, True)
+    _check("[wire-server] no reloader → plain context", _ws._build_ssl_context(
+        *(lambda d: (_write(d, A), (os.path.join(d, "tls.crt"), os.path.join(d, "tls.key")))[1])(
+            tempfile.mkdtemp()), None) is not None, True)
+
+
+def section_review_wiring_behaviour() -> None:
+    """Behavioural wiring checks (replace source greps): the commands really
+    apply the Prometheus headers/auth and run the data-access preflight."""
+    _section("Wiring — cmd_sync / check-prometheus apply Prometheus access (behaviour)")
+
+    import argparse as _ap
+    import main as _main
+    import src.prometheus as _prom
+
+    cfg = _direct_cfg()
+    cfg.prometheus_headers = {"X-Tenant-Id": "acme"}
+    cfg.prometheus_bearer_token = "tok-123"
+    _prom.configure_request_auth()
+    seen = {}
+
+    def _spy_preflight(c):
+        seen["headers"] = dict(_prom._request_headers)
+        return 0
+    with patch("main._prometheus_preflight", side_effect=_spy_preflight):
+        # _run_cmd_sync patches the preflight itself; call cmd_sync directly here
+        from types import SimpleNamespace as _NsT
+        from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+        rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                    containers=[_CRec(container_name="app")])
+        with patch("main.Config") as mc, patch("main._log_module.setup"), patch("main.load_config"), \
+             patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns", annotations={})]), \
+             patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
+             patch("src.writeback_webhook.fetch_oom_state", return_value={}), \
+             patch("src.writeback_webhook.detect_oom_events", return_value={}), \
+             patch("main.write_back_webhook_all", return_value=None):
+            mc.load.return_value = cfg
+            _main.cmd_sync(_ap.Namespace(mr=None))
+    _check("[wire-sync] headers and bearer are configured BEFORE the preflight runs",
+           seen.get("headers"), {"X-Tenant-Id": "acme", "Authorization": "Bearer tok-123"})
+
+    # the preflight is really run, and its failure aborts before any write-back
+    called = {}
+    rc, cap, pf = _run_cmd_sync(_direct_cfg(), preflight=1,
+                                write_back=lambda **kw: called.update(kw))
+    _check("[wire-sync] a failing preflight aborts the sync (exit 1) before write-back",
+           (rc, bool(called), pf.call_count), (1, False, 1))
+
+    # check-prometheus applies the config to the probe it makes
+    _prom.configure_request_auth()
+    probe = {}
+
+    def _spy_conn(url, q="count(up)"):
+        probe["headers"] = dict(_prom._request_headers)
+        return "OK (version: 1)"
+    with patch("main.Config") as mc, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("main.check_connectivity", side_effect=_spy_conn):
+        mc.load.return_value = cfg
+        rc = _main.cmd_check_prometheus(_ap.Namespace())
+    _check("[wire-check] check-prometheus probes WITH the configured headers/auth",
+           (rc, probe.get("headers")), (0, {"X-Tenant-Id": "acme", "Authorization": "Bearer tok-123"}))
+    _prom.configure_request_auth()
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -14413,6 +14697,8 @@ def main() -> int:
     section_review_fix_2_oom_bump_alignment()
     section_review_fix_3_secret_hygiene()
     section_review_fix_4_6_prometheus_wire()
+    section_review_fix_7_tls_reload_atomicity()
+    section_review_wiring_behaviour()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 
