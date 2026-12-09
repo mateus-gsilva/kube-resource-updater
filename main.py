@@ -32,6 +32,7 @@ from pathlib import Path
 from kubernetes import client
 
 from src import log as _log_module
+from src import runstats as _runstats
 from src.config import Config
 from src.discovery import list_enabled_namespaces
 from src.k8s import load_config
@@ -188,6 +189,11 @@ def cmd_check_prometheus(_args: argparse.Namespace) -> int:
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
+    """One observed sync run: run id on every log line, spans, end-of-run metric push."""
+    return _runstats.observed_sync(lambda: _cmd_sync(args))
+
+
+def _cmd_sync(args: argparse.Namespace) -> int:
     cfg = Config.load()
     _log_module.setup(level=cfg.log_level, fmt=cfg.log_format, color=cfg.log_color)
 
@@ -204,6 +210,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     # `required` template enforces this at install time too — this re-check
     # protects against a hand-edited ConfigMap drifting past that gate.
     cfg.validate()
+    _runstats.configure_run(writeback_mode=cfg.writeback_mode, dry_run=cfg.dry_run)
 
     if cfg.is_direct:
         _log.info("[direct] writebackMode=direct — ResourceOverrides are server-side "
@@ -243,6 +250,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     with _log_module.phase_ctx("discovery"):
         # 1. Find namespaces opted in via annotation.
         targets = list_enabled_namespaces()
+        _runstats.note_namespaces(len(targets))
         if not targets:
             _log_module.log_phase_banner(_log, "discovery")
             _log.info("No namespaces with annotation 'kube-resource-updater.enabled: \"true\"'.")
@@ -256,6 +264,9 @@ def cmd_sync(args: argparse.Namespace) -> int:
         discovery_failed: set[str] = set()
         workloads = list_workloads(apps_api, [t.name for t in targets], batch_api=batch_api,
                                    failed_namespaces=discovery_failed)
+        _runstats.note_discovered(workloads)
+        for _ns in sorted(discovery_failed):
+            _runstats.namespace_issue(_ns, "discovery_failed")
 
         if not workloads:
             _log_module.log_phase_banner(_log, "discovery",
@@ -289,6 +300,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
                               rec.namespace, rec.target_name,
                               extra={"namespace": rec.namespace, "workload": rec.target_name,
                                      "status": "skip", "reason": "annotation_skip"})
+                    _runstats.workload_skipped(rec.namespace, "annotation_skip")
                     continue
                 eff = resolve_for_workload(
                     cfg,
@@ -386,6 +398,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
         live_state_failed: set[str] = set()
         oom_state_lookup = fetch_oom_state(co_api, opt_in_namespaces,
                                            failed_namespaces=live_state_failed)
+        for _ns in sorted(live_state_failed):
+            _runstats.namespace_issue(_ns, "live_state_unreadable")
 
         if cfg.resource.oom_detection_enabled:
             from src.writeback_webhook import detect_oom_events

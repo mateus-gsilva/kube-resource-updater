@@ -632,6 +632,613 @@ def section_webhook_subsystem_metrics() -> None:
     _reset_telemetry()
 
 
+# --------------------------------------------------------------------------- #
+# Decision records                                                             #
+# --------------------------------------------------------------------------- #
+
+def _cfg(**rc_kw):
+    from src.config import Config, CrWritebackConfig, ResourceConfig
+    grow_only = rc_kw.pop("grow_only", False)
+    shrink_only = rc_kw.pop("shrink_only", False)
+    return Config(
+        gitlab_url="", gitlab_token="", gitlab_username="", git_author_name="kru",
+        git_author_email="kru@example", dry_run=False, create_mr=True, min_cpu_limit_m=0,
+        min_memory_limit_mi=0, prometheus_url="http://prom:9090", resource=ResourceConfig(**rc_kw),
+        cr_writeback=CrWritebackConfig(repo_url="https://x", path="overrides"),
+        grow_only=grow_only, shrink_only=shrink_only,
+    )
+
+
+def _wl(ns="acme", name="api", containers=("web",)):
+    from src.workload import ContainerRecommendation, WorkloadRecommendation
+    return WorkloadRecommendation(
+        name=name, namespace=ns, target_kind="Deployment", target_name=name,
+        containers=[ContainerRecommendation(container_name=c) for c in containers])
+
+
+def _prom(cpu_req=22, cpu_lim=88, mem_req=115343360, mem_lim=230686720, raw=None):
+    from src.writeback import PromValues
+    return PromValues(cpu_request_m=cpu_req, memory_request_bytes=mem_req, cpu_limit_m=cpu_lim,
+                      memory_limit_bytes=mem_lim,
+                      raw=raw or {"cpu_request": 20, "cpu_limit": 80,
+                                  "memory_request": 104857600, "memory_limit": 209715200})
+
+
+def _decide(cfg, live=None, oom_state_extra=None, prom=None, events=None, rec=None, **kw):
+    """Run the real payload builder for one workload; returns (payload, records)."""
+    from src import decisions
+    from src.writeback_webhook import _build_containers_payload
+    rec = rec or _wl()
+    oom_state = None
+    if live is not None or oom_state_extra:
+        oom_state = {"containers": live or {}, **(oom_state_extra or {})}
+    from src.health import NOT_HELD
+    with decisions.capture() as sink, \
+         patch("src.writeback_webhook._query_prom_values", return_value=prom if prom is not False else None), \
+         patch("src.writeback_webhook.assess_container", return_value=kw.pop("verdict", NOT_HELD)):
+        payload, _ann, held = _build_containers_payload(rec, cfg, oom_state=oom_state,
+                                                        oom_events=events, **kw)
+    return payload, list(sink)
+
+
+def _rec(records, resource, container="web"):
+    return [r for r in records if r["resource"] == resource and r["container"] == container][0]
+
+
+def _stage(record, name):
+    return [s for s in record["stages"] if s["stage"] == name][0]
+
+
+def section_decision_record_schema() -> None:
+    _section("decision records — inputs, every guard in order with before/after, final value")
+    from src.decisions import SCHEMA, STAGES
+
+    live = {"web": {"requests": {"cpu": "400m", "memory": "512Mi"},
+                    "limits": {"cpu": "800m", "memory": "1Gi"}}}
+    cfg = _cfg(min_cpu_request_m=50, emit_cpu_limits=False, grow_only=True)
+    payload, recs = _decide(cfg, live=live, prom=_prom())
+    _check("[decision] one record per container per resource", len(recs), 2)
+    cpu, mem = _rec(recs, "cpu"), _rec(recs, "memory")
+    _check("[decision] schema id is versioned", cpu["schema"], SCHEMA)
+    _check("[decision] identity fields are top-level",
+           (cpu["namespace"], cpu["workload"], cpu["container"], cpu["kind"], cpu["resource"]),
+           ("acme", "api", "web", "Deployment", "cpu"))
+    _check("[decision] units: cpu millicores, memory bytes", (cpu["unit"], mem["unit"]), ("m", "By"))
+    for r in (cpu, mem):
+        _check(f"[decision] {r['resource']}: every canonical stage present, in pipeline order",
+               [s["stage"] for s in r["stages"]], list(STAGES))
+        _check(f"[decision] {r['resource']}: record is JSON-serializable", bool(json.dumps(r)), True)
+    _check("[decision] inputs: raw Prometheus value before margin",
+           cpu["inputs"]["prometheus"]["raw"], {"request": 20, "limit": 80})
+    _check("[decision] inputs: value after margin",
+           cpu["inputs"]["prometheus"]["after_margin"], {"request": 22, "limit": 88})
+    _check("[decision] inputs: margin applied", cpu["inputs"]["prometheus"]["margins"]["request"], 0.10)
+    _check("[decision] inputs: live CR values", cpu["inputs"]["current"], {"request": 400, "limit": 800})
+    _check("[decision] config: window + percentile of this resource",
+           (cpu["config"]["cpu_percentile"], cpu["config"]["cpu_request_window"]), (0.9, "3d"))
+    _check("[decision] config: the other resource's settings are not repeated",
+           any("mem" in k for k in cpu["config"]), False)
+    _check("[decision] flags carry the policy switches",
+           (cpu["flags"]["grow_only"], cpu["flags"]["shrink_only"]), (True, False))
+
+    src = _stage(cpu, "source")
+    _check("[decision] source stage names where values came from", src["detail"]["source"], "prometheus")
+    _check("[decision] source stage: Prometheus value after margin", src["after"], {"request": 22, "limit": 88})
+    bi = _stage(cpu, "bounds_initial")
+    _check("[decision] bounds_initial fired: cpu floor 22m -> 50m",
+           (bi["fired"], bi["before"]["request"], bi["after"]["request"]), (True, 22, 50))
+    gs = _stage(cpu, "grow_shrink")
+    _check("[decision] grow_shrink fired: growOnly kept the live 400m / 800m",
+           (gs["fired"], gs["before"], gs["after"]),
+           (True, {"request": 50, "limit": 88}, {"request": 400, "limit": 800}))
+    cl = _stage(cpu, "cpu_limit_policy")
+    _check("[decision] cpu_limit_policy fired: limits.cpu dropped",
+           (cl["fired"], cl["before"]["limit"], cl["after"]["limit"]), (True, 800, None))
+    for name in ("oom_bump", "oom_floor", "max_change"):
+        _check(f"[decision] {name} not applicable -> evaluated=false, fired=false",
+               (_stage(cpu, name)["evaluated"], _stage(cpu, name)["fired"]), (False, False))
+    _check("[decision] final value equals what is written to the CR",
+           (cpu["recommended_request"], cpu["recommended_limit"]), (400, None))
+    _check("[decision] emitted strings equal the payload",
+           (cpu["emitted"], payload[0]["requests"]["cpu"]), ({"request": "400m", "limit": None}, "400m"))
+    _check("[decision] request delta ratio vs live CR", cpu["request_delta_ratio"], 0.0)
+    _check("[decision] changed: cpu limit dropped vs live (True), memory identical to live (False)",
+           (cpu["outcome"], cpu["changed"], mem["changed"]), ("emitted", True, False))
+    _check("[decision] memory: growOnly kept the live 512Mi",
+           (_stage(mem, "grow_shrink")["fired"], mem["recommended_request"]), (True, 512 * 1024 * 1024))
+
+    # maxChangePercent fires on its own stage
+    cfg2 = _cfg(max_change_percent=50)
+    _p, recs2 = _decide(cfg2, live=live, prom=_prom(cpu_req=1000, cpu_lim=4000))
+    mc = _stage(_rec(recs2, "cpu"), "max_change")
+    _check("[decision] max_change fired: 1000m capped to +50% of 400m = 600m",
+           (mc["evaluated"], mc["fired"], mc["before"]["request"], mc["after"]["request"]),
+           (True, True, 1000, 600))
+    _check("[decision] ...and is the first guard to change the value (bounds_initial did not)",
+           _stage(_rec(recs2, "cpu"), "bounds_initial")["fired"], False)
+
+    # final floors restore a value shrinkOnly dragged below the floor
+    cfg3 = _cfg(min_cpu_request_m=50, shrink_only=True)
+    _p, recs3 = _decide(cfg3, live={"web": {"requests": {"cpu": "30m"}, "limits": {"cpu": "60m"}}},
+                        prom=_prom(cpu_req=45, cpu_lim=90))
+    c3 = _rec(recs3, "cpu")
+    _check("[decision] shrinkOnly pulls the request to the live 30m",
+           (_stage(c3, "grow_shrink")["fired"], _stage(c3, "grow_shrink")["after"]["request"]), (True, 30))
+    _check("[decision] floors_final fired: back up to the 50m floor",
+           (_stage(c3, "floors_final")["fired"], _stage(c3, "floors_final")["before"]["request"],
+            _stage(c3, "floors_final")["after"]["request"]), (True, 30, 50))
+    order_fired = [s["stage"] for s in c3["stages"] if s["fired"] and s["stage"] not in ("source",)]
+    _check("[decision] guards that fired are listed in execution order",
+           order_fired, ["bounds_initial", "grow_shrink", "floors_final"])
+
+
+def section_decision_record_paths() -> None:
+    _section("decision records — cooldown, health hold, OOM, no data")
+    import datetime
+    from src.health import HoldVerdict
+    from src.writeback_webhook import LAST_CHANGED_ANNOTATION, OomEvent
+
+    live = {"web": {"requests": {"cpu": "400m", "memory": "512Mi"},
+                    "limits": {"cpu": "800m", "memory": "1Gi"}}}
+
+    # cooldown
+    recent = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _p, recs = _decide(_cfg(cooldown_hours=24), live=live, prom=_prom(),
+                       oom_state_extra={"annotations": {LAST_CHANGED_ANNOTATION: recent}})
+    c = _rec(recs, "cpu")
+    _check("[decision-cooldown] source is the live CR (cooldown)", _stage(c, "source")["detail"]["source"], "cooldown")
+    _check("[decision-cooldown] Prometheus bounds stage not evaluated", _stage(c, "bounds_initial")["evaluated"], False)
+    _check("[decision-cooldown] values kept", (c["recommended_request"], c["outcome"], c["changed"]),
+           (400, "emitted", False))
+
+    # health hold with a committed CR: values preserved, reason + facts recorded
+    verdict = HoldVerdict(True, "restarts", "5 container restart(s) in 8d (max 3)",
+                          facts={"restarts": 5, "max_restarts": 3, "restart_window": "8d"})
+    _p, recs = _decide(_cfg(), live=live, prom=_prom(), verdict=verdict)
+    c = _rec(recs, "cpu")
+    _check("[decision-hold] outcome held with the gate's reason", (c["outcome"], c["reason"]), ("held", "restarts"))
+    _check("[decision-hold] health_gate stage fired", _stage(c, "health_gate")["fired"], True)
+    _check("[decision-hold] gate facts (restarts) are in the inputs", c["inputs"]["health"]["restarts"], 5)
+    _check("[decision-hold] preserved values are the live CR's", c["recommended_request"], 400)
+    _check("[decision-hold] source = health_hold", _stage(c, "source")["detail"]["source"], "health_hold")
+
+    # held with nothing committed: omitted from the CR
+    payload, recs = _decide(_cfg(), live=None, prom=_prom(), verdict=verdict)
+    c = _rec(recs, "cpu")
+    _check("[decision-hold] nothing committed: container omitted from the payload", payload, [])
+    _check("[decision-hold] ...and the record says held, with no recommended value",
+           (c["outcome"], c["recommended_request"]), ("held", None))
+
+    # no Prometheus data
+    payload, recs = _decide(_cfg(), live=None, prom=_prom(cpu_req=None, cpu_lim=None, mem_req=None, mem_lim=None, raw={}))
+    c = _rec(recs, "cpu")
+    _check("[decision-nodata] no data: omitted, reason no_prometheus_data",
+           (payload, c["outcome"], c["reason"]), ([], "omitted", "no_prometheus_data"))
+
+    # OOM bump
+    ev = OomEvent("acme", "api", "web", "2026-12-01T10:00:00Z", 1024 * 1024 * 1024)
+    _p, recs = _decide(_cfg(), live=live, prom=_prom(), events={"web": ev})
+    m = _rec(recs, "memory")
+    ob = _stage(m, "oom_bump")
+    _check("[decision-oom] oom_bump evaluated and fired", (ob["evaluated"], ob["fired"]), (True, True))
+    _check("[decision-oom] bump detail: trap limit and target",
+           (ob["detail"]["trap_limit_bytes"], ob["detail"]["target_bytes"]),
+           (1024 * 1024 * 1024, int(1024 * 1024 * 1024 * 1.5)))
+    _check("[decision-oom] oom_bump_applied flagged", m["oom_bump_applied"], True)
+    _check("[decision-oom] the event is part of the inputs", m["inputs"]["oom"]["event"]["trap_limit_bytes"],
+           1024 * 1024 * 1024)
+    _check("[decision-oom] cpu record is not marked as OOM-bumped", _rec(recs, "cpu")["oom_bump_applied"], None)
+
+    # sticky floor
+    _p, recs = _decide(_cfg(), live=live, prom=_prom(),
+                       oom_state_extra={"floor": {"web": 2 * 1024 * 1024 * 1024}})
+    m = _rec(recs, "memory")
+    _check("[decision-oom] sticky floor fired oom_floor", _stage(m, "oom_floor")["fired"], True)
+    _check("[decision-oom] floor value in inputs", m["inputs"]["oom"]["prior_floor_bytes"], 2 * 1024 * 1024 * 1024)
+
+    # A failed query is distinguished from an absent series.
+    from src import prometheus
+    for cache in (prometheus._cache, prometheus._mem_cache, prometheus._req_cpu_cache,
+                  prometheus._req_mem_cache):
+        cache.clear()
+    with patch("src.prometheus.requests.get", side_effect=ConnectionError("prometheus down")):
+        payload, recs = _decide(_cfg(), live=None, prom=None, rec=_wl(name="flaky"))
+    # `_decide(prom=None)` patches _query_prom_values to None (no data); run the real one:
+    from src import decisions
+    from src.health import NOT_HELD
+    from src.writeback_webhook import _build_containers_payload
+    for cache in (prometheus._cache, prometheus._mem_cache, prometheus._req_cpu_cache,
+                  prometheus._req_mem_cache):
+        cache.clear()
+    with decisions.capture() as sink, \
+         patch("src.prometheus.requests.get", side_effect=ConnectionError("prometheus down")), \
+         patch("src.writeback_webhook.assess_container", return_value=NOT_HELD):
+        payload, _a, _h = _build_containers_payload(_wl(name="flaky2"), _cfg(), oom_state=None)
+    c = _rec(list(sink), "cpu")
+    _check("[decision-nodata] query errors recorded in the inputs",
+           {q["result"] for q in c["inputs"]["queries"]}, {"error"})
+    _check("[decision-nodata] ...and the reason says the query failed, not that data is absent",
+           (payload, c["outcome"], c["reason"]), ([], "omitted", "prometheus_query_failed"))
+    for cache in (prometheus._cache, prometheus._mem_cache, prometheus._req_cpu_cache,
+                  prometheus._req_mem_cache):
+        cache.clear()
+    prometheus.reset_query_errors()
+
+
+def section_decision_record_logging() -> None:
+    _section("decision records — one JSON line each, flat identity fields, run/trace ids")
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from src import decisions, telemetry
+
+    _reset_telemetry()
+    telemetry.init("sync", environ={}, span_exporter=InMemorySpanExporter())
+    _log_module.set_run_id("run-7")
+    _log_module._json_format = True
+    buf, restore = _capture_json_logs()
+    live = {"web": {"requests": {"cpu": "400m", "memory": "512Mi"}, "limits": {"cpu": "800m", "memory": "1Gi"}}}
+    try:
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KRU_DECISION_RECORDS", None)
+            with telemetry.span("kru.sync.workload"):
+                from src.writeback_webhook import _build_containers_payload
+                from src.health import NOT_HELD
+                with patch("src.writeback_webhook._query_prom_values", return_value=_prom()), \
+                     patch("src.writeback_webhook.assess_container", return_value=NOT_HELD):
+                    _build_containers_payload(_wl(), _cfg(), oom_state={"containers": live})
+            off_lines = [ln for ln in buf.getvalue().splitlines() if '"decision"' in ln or "[decision]" in ln]
+            _check("[decision-log] disabled by default: no decision lines", off_lines, [])
+            os.environ["KRU_DECISION_RECORDS"] = "true"
+            with telemetry.span("kru.sync.workload"):
+                with patch("src.writeback_webhook._query_prom_values", return_value=_prom()), \
+                     patch("src.writeback_webhook.assess_container", return_value=NOT_HELD):
+                    _build_containers_payload(_wl(), _cfg(), oom_state={"containers": live})
+            os.environ.pop("KRU_DECISION_RECORDS", None)
+    finally:
+        restore()
+        _log_module._json_format = False
+    lines = [json.loads(ln) for ln in buf.getvalue().splitlines() if "[decision]" in ln]
+    _check("[decision-log] enabled: one line per container per resource", len(lines), 2)
+    one = lines[0]
+    for key in ("namespace", "workload", "container", "resource", "run_id", "trace_id", "span_id",
+                "outcome", "recommended_request", "stages", "schema"):
+        _check(f"[decision-log] top-level field {key}", key in one, True)
+    _check("[decision-log] run_id is the run's", one["run_id"], "run-7")
+    _check("[decision-log] tag extracted for log pipelines", one.get("tag"), "decision")
+    _check("[decision-log] the line is self-contained JSON with the full stage list",
+           [s["stage"] for s in one["stages"]], list(decisions.STAGES))
+    _check("[decision-log] human summary in the message",
+           one["message"].startswith("[decision] acme/api/web cpu emitted"), True)
+    telemetry.shutdown()
+    _reset_telemetry()
+
+
+# --------------------------------------------------------------------------- #
+# Sync run: metrics, spans, push                                               #
+# --------------------------------------------------------------------------- #
+
+def _clear_prom_caches() -> None:
+    from src import prometheus
+    for name in ("_cache", "_mem_cache", "_req_cpu_cache", "_req_mem_cache", "_restart_cache",
+                 "_restart_status", "_sample_count_cache"):
+        getattr(prometheus, name).clear()
+    prometheus.reset_query_errors()
+
+
+def _gauge(m, name, **labels):
+    return m.registry.get_sample_value(name, {k: str(v) for k, v in labels.items()})
+
+
+def _fresh_sync(per_container=False, extra_env=None):
+    """New sync Metrics + a span exporter; returns (metrics, exporter)."""
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from src import metrics, telemetry
+    _reset_telemetry()
+    _clear_prom_caches()
+    exporter = InMemorySpanExporter()
+    telemetry.init("sync", environ={}, span_exporter=exporter)
+    return metrics.configure("sync", strict=True), exporter
+
+
+def section_sync_run_metrics() -> None:
+    _section("sync run — outcome gauges, last-success, spans, Pushgateway")
+    from src import runstats, telemetry
+    from src.health import HoldVerdict, NOT_HELD
+    from src.writeback_webhook import _build_entries
+
+    m, exporter = _fresh_sync()
+    live = {("acme", "api"): {"containers": {"web": {"requests": {"cpu": "400m", "memory": "512Mi"},
+                                                      "limits": {"cpu": "800m", "memory": "1Gi"}}}},
+            ("acme", "same"): {"containers": {"web": {"requests": {"cpu": "22m", "memory": "110Mi"},
+                                                      "limits": {"cpu": "88m", "memory": "220Mi"}}}}}
+    pairs = [(_wl(name="api"), _cfg()), (_wl(name="same"), _cfg()), (_wl(name="held"), _cfg()),
+             (_wl(name="nodata"), _cfg()), (_wl(name="x" * 64), _cfg()), (_wl(ns="globex", name="new"), _cfg())]
+    held_verdict = HoldVerdict(True, "restarts", "5 restarts", facts={})
+
+    def fake_prom(c, rec, url, rc):
+        if rec.target_name == "nodata":
+            return None
+        return _prom()
+
+    def fake_assess(url, ns, container, target, rc):
+        return held_verdict if target == "held" else NOT_HELD
+
+    def sync_body() -> int:
+        with _log_module.phase_ctx("recommend"):
+            with patch("src.writeback_webhook._query_prom_values", side_effect=fake_prom), \
+                 patch("src.writeback_webhook.assess_container", side_effect=fake_assess):
+                _build_entries(pairs, oom_state_lookup=live)
+        return 0
+
+    with patch.dict(os.environ, {"OTEL_SDK_DISABLED": "true"}):
+        rc = runstats.observed_sync(sync_body)
+    _check("[sync-run] exit code passes through", rc, 0)
+    W = "resource_updater_sync_workloads"
+    _check("[sync-run] updated: live CR differs from the recommendation",
+           _gauge(m, W, namespace="acme", outcome="updated", reason=""), 1.0)
+    _check("[sync-run] unchanged: recommendation equals the live CR",
+           _gauge(m, W, namespace="acme", outcome="unchanged", reason=""), 1.0)
+    _check("[sync-run] held: gate reason becomes the reason label",
+           _gauge(m, W, namespace="acme", outcome="held", reason="restarts"), 1.0)
+    _check("[sync-run] skipped: workload with no Prometheus data",
+           (_gauge(m, W, namespace="acme", outcome="skipped", reason="no_prometheus_data")), 1.0)
+    _check("[sync-run] skipped: CR name too long",
+           _gauge(m, W, namespace="acme", outcome="skipped", reason="cr_name_too_long"), 1.0)
+    _check("[sync-run] first write counts as updated (no live CR)",
+           _gauge(m, W, namespace="globex", outcome="updated", reason=""), 1.0)
+    _check("[sync-run] run_success=1 on exit code 0", _gauge(m, "resource_updater_sync_run_success"), 1.0)
+    _check("[sync-run] last_success timestamp set on success",
+           (_gauge(m, "resource_updater_sync_last_success_timestamp_seconds") or 0) > 1e9, True)
+    _check("[sync-run] run duration recorded",
+           (_gauge(m, "resource_updater_sync_run_duration_seconds") or -1) >= 0, True)
+    _check("[sync-run] recommend phase duration recorded",
+           _gauge(m, "resource_updater_sync_phase_duration_seconds", phase="recommend") is not None, True)
+    _check("[sync-run] clamps_fired only lists stages that changed a value (bounds_initial never did here)",
+           _gauge(m, "resource_updater_sync_clamps_fired", namespace="acme", stage="bounds_initial") or 0, 0.0)
+    _check("[sync-run] per-container gauges are off by default",
+           any(ln.startswith("resource_updater_container_") for ln in _series(m.render().decode())), False)
+
+    # A failing run keeps the previous success timestamp out of its own push and reports 0.
+    m, exporter = _fresh_sync()
+    rc = runstats.observed_sync(lambda: 1)
+    _check("[sync-run] failed run: exit code passes through", rc, 1)
+    _check("[sync-run] failed run: run_success=0", _gauge(m, "resource_updater_sync_run_success"), 0.0)
+    _check("[sync-run] failed run: last_success is NOT written",
+           _gauge(m, "resource_updater_sync_last_success_timestamp_seconds"), None)
+    _check("[sync-run] failed run: last_run timestamp still written",
+           (_gauge(m, "resource_updater_sync_last_run_timestamp_seconds") or 0) > 1e9, True)
+
+    # An exception propagates, and the run is still closed and published.
+    m, exporter = _fresh_sync()
+
+    def boom() -> int:
+        raise RuntimeError("sync blew up")
+    try:
+        runstats.observed_sync(boom)
+        raised = False
+    except RuntimeError:
+        raised = True
+    _check("[sync-run] exception propagates unchanged", raised, True)
+    _check("[sync-run] ...and the run is published as failed", _gauge(m, "resource_updater_sync_run_success"), 0.0)
+    root = [sp for sp in exporter.get_finished_spans() if sp.name == "kru.sync.run"]
+    _check("[sync-run] ...with an errored root span", [sp.status.status_code.name for sp in root], ["ERROR"])
+
+    # Spans: run -> phase -> namespace -> workload
+    m, exporter = _fresh_sync()
+    runstats.observed_sync(sync_body)
+    by_name: dict = {}
+    for sp in exporter.get_finished_spans():
+        by_name.setdefault(sp.name, []).append(sp)
+    run_sp = by_name["kru.sync.run"][0]
+    phase = by_name["kru.sync.recommend"][0]
+    _check("[sync-span] recommend phase is a child of the run", phase.parent.span_id, run_sp.context.span_id)
+    namespaces = {sp.attributes["k8s.namespace.name"]: sp for sp in by_name["kru.sync.namespace"]}
+    _check("[sync-span] one namespace span per namespace", sorted(namespaces), ["acme", "globex"])
+    _check("[sync-span] namespace span is a child of the phase",
+           namespaces["acme"].parent.span_id, phase.context.span_id)
+    workloads = {sp.attributes["k8s.workload.name"]: sp for sp in by_name["kru.sync.workload"]}
+    _check("[sync-span] one workload span per workload", len(workloads), 6)
+    _check("[sync-span] workload span is a child of its namespace",
+           workloads["api"].parent.span_id, namespaces["acme"].context.span_id)
+    _check("[sync-span] workload span carries outcome", workloads["api"].attributes["kru.outcome"], "updated")
+    _check("[sync-span] workload span carries the skip reason",
+           workloads["nodata"].attributes["kru.reason"], "no_prometheus_data")
+    _check("[sync-span] root span carries the run id and outcome",
+           (bool(run_sp.attributes["kru.run_id"]), run_sp.attributes["kru.outcome"]), (True, "success"))
+    _check("[sync-span] all spans share one trace",
+           len({sp.context.trace_id for sp in exporter.get_finished_spans()}), 1)
+    _check("[sync-run] run id is cleared from logs after the run", _log_module.get_run_id(), None)
+
+    # Pushgateway: only when configured, with add semantics and the configured grouping.
+    m, exporter = _fresh_sync()
+    with patch("prometheus_client.pushadd_to_gateway") as push:
+        runstats.observed_sync(lambda: 0)
+    _check("[sync-push] no Pushgateway configured: nothing pushed", push.call_count, 0)
+    m, exporter = _fresh_sync()
+    with patch.dict(os.environ, {"KRU_PUSHGATEWAY_URL": "http://pgw:9091", "KRU_PUSHGATEWAY_JOB": "kru",
+                                 "KRU_PUSHGATEWAY_GROUPING": "cluster=c1, env=prod"}), \
+         patch("prometheus_client.pushadd_to_gateway") as push:
+        runstats.observed_sync(lambda: 0)
+    _check("[sync-push] configured: pushed once at the end", push.call_count, 1)
+    kwargs = push.call_args.kwargs
+    _check("[sync-push] job + grouping key honoured",
+           (push.call_args.args[0], kwargs["job"], kwargs["grouping_key"]),
+           ("http://pgw:9091", "kru", {"cluster": "c1", "env": "prod"}))
+    _check("[sync-push] push is bounded by a timeout", kwargs["timeout"], 5.0)
+    m, exporter = _fresh_sync()
+    with patch.dict(os.environ, {"KRU_PUSHGATEWAY_URL": "http://127.0.0.1:9"}), \
+         patch("prometheus_client.pushadd_to_gateway", side_effect=OSError("refused")):
+        rc = runstats.observed_sync(lambda: 0)
+    _check("[sync-push] an unreachable Pushgateway does not fail the run", rc, 0)
+    telemetry.shutdown()
+    _reset_telemetry()
+
+
+def section_sync_prometheus_and_writeback() -> None:
+    _section("sync run — Prometheus query spans/metrics, git + write-back timing, per-container gauges")
+    from src import prometheus, runstats, telemetry
+    from src.writeback_webhook import WebhookEntry, _run, write_back_webhook_all
+
+    # ── Prometheus queries ──────────────────────────────────────────────────
+    m, exporter = _fresh_sync()
+
+    class Resp:
+        def __init__(self, result):
+            self._r = result
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"data": {"result": self._r}}
+
+    answers = iter([Resp([{"value": [0, "0.25"]}, {"value": [0, "0.30"]}]), Resp([]),
+                    ConnectionError("down")])
+
+    def fake_get(url, params=None, timeout=None):
+        a = next(answers)
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+    def body() -> int:
+        with patch("src.prometheus.requests.get", side_effect=fake_get):
+            prometheus.query_cpu_request_m("http://prom:9090", "acme", "web", "api", 0.9, "3d")
+            prometheus.query_mem_request_bytes("http://prom:9090", "acme", "web", "api", 0.9, "8d")
+            prometheus.query_cpu_max_m("http://prom:9090", "acme", "web", "api", "7d", "15s")
+        return 0
+
+    runstats.observed_sync(body)
+    Q = "resource_updater_sync_prometheus_queries"
+    _check("[sync-prom] ok result counted by kind", _gauge(m, Q, kind="cpu_request", result="ok"), 1.0)
+    _check("[sync-prom] empty result (no series) counted", _gauge(m, Q, kind="mem_request", result="empty"), 1.0)
+    _check("[sync-prom] failed query counted as error", _gauge(m, Q, kind="cpu_limit", result="error"), 1.0)
+    _check("[sync-prom] query latency histogram observed per kind",
+           _gauge(m, "resource_updater_sync_prometheus_query_duration_seconds_count", kind="cpu_request"), 1.0)
+    _check("[sync-prom] a namespace with a failed query is flagged",
+           _gauge(m, "resource_updater_sync_namespace_issues", namespace="acme",
+                  issue="prometheus_query_failed"), 1.0)
+    q_spans = [sp for sp in exporter.get_finished_spans() if sp.name == "kru.prometheus.query"]
+    _check("[sync-prom] one span per query", len(q_spans), 3)
+    cpu = [sp for sp in q_spans if sp.attributes["kru.query.kind"] == "cpu_request"][0]
+    _check("[sync-prom] span carries the PromQL", "quantile_over_time(0.9" in cpu.attributes["db.statement"], True)
+    _check("[sync-prom] span carries the series count", cpu.attributes["kru.query.series"], 2)
+    _check("[sync-prom] span carries the duration", cpu.attributes["kru.query.duration_ms"] >= 0, True)
+    _check("[sync-prom] failed query span is errored",
+           [sp.status.status_code.name for sp in q_spans if sp.attributes["kru.query.kind"] == "cpu_limit"],
+           ["ERROR"])
+    _check("[sync-prom] db.system marks it as Prometheus", cpu.attributes["db.system"], "prometheus")
+    _clear_prom_caches()
+
+    # ── git operation naming never leaks the argv ─────────────────────────
+    names = {
+        "clone": ["git", "clone", "--depth", "1", "https://u:tok@h/r.git", "d"],
+        "commit": ["git", "-C", "/w", "commit", "-m", "x"],
+        "push": ["git", "-c", "http.extraheader=t", "push", "origin", "b"],
+        "other": ["sh", "-c", "true"],
+    }
+    for want, argv in names.items():
+        _check(f"[sync-git] operation name for {want}", runstats.git_operation_name(argv), want)
+
+    m, exporter = _fresh_sync()
+    done = MagicMock(returncode=0, stdout="", stderr="")
+
+    def git_body() -> int:
+        with patch("src.writeback_webhook.subprocess.run", return_value=done):
+            _run(["git", "clone", "https://u:SECRETTOKEN@h/r.git", "d"])
+            _run(["git", "-C", "d", "push", "origin", "b"])
+        return 0
+
+    runstats.observed_sync(git_body)
+    _check("[sync-git] clone counted ok", _gauge(m, "resource_updater_sync_git_operations", op="clone", outcome="ok"), 1.0)
+    _check("[sync-git] push counted ok", _gauge(m, "resource_updater_sync_git_operations", op="push", outcome="ok"), 1.0)
+    _check("[sync-git] git latency histogram observed",
+           _gauge(m, "resource_updater_sync_git_operation_duration_seconds_count", op="clone"), 1.0)
+    dump = json.dumps([(sp.name, dict(sp.attributes)) for sp in exporter.get_finished_spans()])
+    _check("[sync-git] spans exist per git subcommand",
+           sorted(sp.name for sp in exporter.get_finished_spans() if sp.name.startswith("kru.git.")),
+           ["kru.git.clone", "kru.git.push"])
+    _check("[sync-git] the clone URL / token never reaches a span", "SECRETTOKEN" in dump or "tok@" in dump, False)
+
+    # ── write-back (direct) timing + apply results ────────────────────────
+    m, exporter = _fresh_sync()
+    entry = WebhookEntry(namespace="acme", cr_name="api", selector_labels={"app": "api"},
+                         containers=[{"name": "web", "requests": {"cpu": "200m", "memory": "256Mi"},
+                                      "limits": {"memory": "512Mi"}}])
+    api = MagicMock()
+    api.list_namespaced_custom_object.return_value = {"items": []}
+
+    def wb_body() -> int:
+        from src.writeback_webhook import PruneScope
+        with patch("src.writeback_webhook._build_entries", return_value=([entry], [])), \
+             patch("src.writeback_webhook._ssa_apply", return_value={"metadata": {"uid": "u", "resourceVersion": "1"}}), \
+             patch("src.writeback_webhook._emit_change_event"), \
+             patch("src.writeback_webhook._prune_orphan_crs", return_value=[]):
+            write_back_webhook_all([(_wl(), _cfg())], MagicMock(), None, "a", "a@b", writeback_mode="direct",
+                                   custom_objects_api=api, core_v1_api=MagicMock(),
+                                   prune_scope=PruneScope())
+        return 0
+
+    runstats.observed_sync(wb_body)
+    _check("[sync-wb] direct write-back duration recorded",
+           _gauge(m, "resource_updater_sync_writeback_duration_seconds", mode="direct") is not None, True)
+    _check("[sync-wb] direct write-back outcome applied",
+           _gauge(m, "resource_updater_sync_writeback_result", mode="direct", outcome="applied"), 1.0)
+    _check("[sync-wb] apply results counted", _gauge(m, "resource_updater_sync_apply_results", result="applied"), 1.0)
+    wb = [sp for sp in exporter.get_finished_spans() if sp.name == "kru.writeback.direct"]
+    _check("[sync-wb] a write-back span exists", len(wb), 1)
+    _check("[sync-wb] ...carrying its outcome", wb[0].attributes["kru.outcome"], "applied")
+
+    # ── per-container gauges: off by default, switchable, bounded ──────────
+    from src.writeback_webhook import _build_entries
+    live = {("acme", "api"): {"containers": {"web": {"requests": {"cpu": "400m", "memory": "512Mi"},
+                                                      "limits": {"cpu": "800m", "memory": "1Gi"}},
+                                             "side": {"requests": {"cpu": "10m", "memory": "64Mi"},
+                                                      "limits": {"cpu": "20m", "memory": "128Mi"}}}}}
+    from src.health import NOT_HELD
+
+    def pc_body() -> int:
+        with _log_module.phase_ctx("recommend"):
+            with patch("src.writeback_webhook._query_prom_values", return_value=_prom()), \
+                 patch("src.writeback_webhook.assess_container", return_value=NOT_HELD):
+                _build_entries([(_wl(containers=("web", "side")), _cfg())], oom_state_lookup=live)
+        return 0
+
+    m, exporter = _fresh_sync()
+    runstats.observed_sync(pc_body)
+    _check("[sync-percontainer] default off: no per-container series",
+           any(ln.startswith("resource_updater_container_") for ln in _series(m.render().decode())), False)
+    m, exporter = _fresh_sync()
+    with patch.dict(os.environ, {"KRU_METRICS_PER_CONTAINER": "true"}):
+        runstats.observed_sync(pc_body)
+    lab = dict(namespace="acme", workload="api", container="web", resource="cpu", unit="core")
+    _check("[sync-percontainer] on: current request in cores",
+           _gauge(m, "resource_updater_container_current_request", **lab), 0.4)
+    _check("[sync-percontainer] on: raw Prometheus request in cores (before margin)",
+           _gauge(m, "resource_updater_container_prometheus_request_raw", **lab), 0.02)
+    _check("[sync-percontainer] on: recommended request after every guard",
+           _gauge(m, "resource_updater_container_recommended_request", **lab), 0.022)
+    _check("[sync-percontainer] on: delta ratio vs current",
+           round(_gauge(m, "resource_updater_container_request_delta_ratio", **lab), 3), -0.945)
+    mem = dict(namespace="acme", workload="api", container="web", resource="memory", unit="byte")
+    _check("[sync-percontainer] memory in bytes",
+           _gauge(m, "resource_updater_container_current_request", **mem), 512 * 1024 * 1024)
+    _check("[sync-percontainer] oom_bump_applied gauge present (0)",
+           _gauge(m, "resource_updater_container_oom_bump_applied", namespace="acme", workload="api",
+                  container="web"), 0.0)
+    labels_seen = {tuple(sorted(s.labels)) for fam in m.registry.collect()
+                   if fam.name == "resource_updater_container_recommended_request" for s in fam.samples}
+    _check("[sync-percontainer] labels are exactly namespace/workload/container/resource/unit",
+           labels_seen, {("container", "namespace", "resource", "unit", "workload")})
+    m, exporter = _fresh_sync()
+    with patch.dict(os.environ, {"KRU_METRICS_PER_CONTAINER": "true", "KRU_METRICS_PER_CONTAINER_MAX": "2"}):
+        runstats.observed_sync(pc_body)
+    series = {s.labels["container"] + "/" + s.labels["resource"] for fam in m.registry.collect()
+              if fam.name == "resource_updater_container_recommended_request" for s in fam.samples}
+    _check("[sync-percontainer] cardinality cap honoured (2 rows of 4)", len(series), 2)
+    telemetry.shutdown()
+    _reset_telemetry()
+
+
 def run() -> int:
     """Run every observability section; returns the failure count."""
     section_telemetry_settings()
@@ -642,6 +1249,11 @@ def run() -> int:
     section_webhook_metrics_and_spans()
     section_webhook_metrics_endpoint()
     section_webhook_subsystem_metrics()
+    section_decision_record_schema()
+    section_decision_record_paths()
+    section_decision_record_logging()
+    section_sync_run_metrics()
+    section_sync_prometheus_and_writeback()
     return _failures
 
 

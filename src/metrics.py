@@ -179,8 +179,8 @@ class Metrics:
 
     def __init__(self, component: str = "sync", *, strict: bool = False,
                  process_metrics: bool = False) -> None:
-        from prometheus_client import (CollectorRegistry, Counter, Gauge, Histogram,
-                                       GC_COLLECTOR, PLATFORM_COLLECTOR, PROCESS_COLLECTOR)
+        from prometheus_client import (CollectorRegistry, GC_COLLECTOR, PLATFORM_COLLECTOR,
+                                       PROCESS_COLLECTOR)
         self.component = component
         self.strict = strict
         self.registry = CollectorRegistry(auto_describe=True)
@@ -191,15 +191,9 @@ class Metrics:
         self._callbacks: dict[str, Callable[[], Iterable[tuple[dict[str, str], float]]]] = {}
         self._warned: set[str] = set()
         for spec in CATALOG:
-            if spec.component != component or spec.callback:
+            if spec.component != component or spec.callback or self._lazy(spec):
                 continue
-            if spec.kind == COUNTER:
-                self._prom[spec.name] = Counter(spec.base, spec.help, spec.labels, registry=self.registry)
-            elif spec.kind == GAUGE:
-                self._prom[spec.name] = Gauge(spec.name, spec.help, spec.labels, registry=self.registry)
-            else:
-                self._prom[spec.name] = Histogram(spec.name, spec.help, spec.labels,
-                                                  buckets=spec.buckets, registry=self.registry)
+            self._create(spec)
         if process_metrics:
             # Cheap and useful for sizing the webhook itself (RSS, CPU, fds, GC).
             for collector in (PROCESS_COLLECTOR, PLATFORM_COLLECTOR, GC_COLLECTOR):
@@ -207,6 +201,32 @@ class Metrics:
                     self.registry.register(collector)
                 except ValueError:
                     pass   # already registered on this registry
+
+    @staticmethod
+    def _lazy(spec: Spec) -> bool:
+        """An unlabelled sync gauge is created on its first write.
+
+        prometheus_client exposes an unlabelled gauge at 0 from the moment it is
+        created. For `last_success_timestamp` that would be pushed (and would
+        overwrite the gateway's previous value) by a run that failed before
+        ever setting it. Labelled families expose nothing until a child exists.
+        """
+        return spec.kind == GAUGE and not spec.labels and spec.component == "sync"
+
+    def _create(self, spec: Spec) -> Any:
+        from prometheus_client import Counter, Gauge, Histogram
+        with self._lock:
+            if spec.name in self._prom:
+                return self._prom[spec.name]
+            if spec.kind == COUNTER:
+                obj = Counter(spec.base, spec.help, spec.labels, registry=self.registry)
+            elif spec.kind == GAUGE:
+                obj = Gauge(spec.name, spec.help, spec.labels, registry=self.registry)
+            else:
+                obj = Histogram(spec.name, spec.help, spec.labels, buckets=spec.buckets,
+                                registry=self.registry)
+            self._prom[spec.name] = obj
+            return obj
 
     # ── writes ───────────────────────────────────────────────────────────────
 
@@ -230,7 +250,8 @@ class Metrics:
             if spec.component != self.component:
                 raise KeyError(f"{name} belongs to the {spec.component} component")
             lab = self._labels(spec, labels)
-            child = self._prom[name].labels(**lab) if lab else self._prom[name]
+            obj = self._prom.get(name) or self._create(spec)
+            child = obj.labels(**lab) if lab else obj
             if kind == COUNTER:
                 child.inc(value)
             elif kind == GAUGE:

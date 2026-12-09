@@ -32,7 +32,7 @@ stays a dumb query layer with no notion of health; the policy lives here.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 from src import log as _log_module
 from src.prometheus import (
@@ -74,6 +74,9 @@ class HoldVerdict:
     held: bool
     reason: str = ""
     detail: str = ""
+    # What the gates measured (restarts, sample counts, coverage), for decision
+    # records. Excluded from equality/hash: it is evidence, not part of the verdict.
+    facts: dict = field(default_factory=dict, compare=False, hash=False)
 
 
 NOT_HELD = HoldVerdict(False)
@@ -227,32 +230,36 @@ def assess_container(
     restart_window = widest_window(rc.cpu_request_window, rc.mem_request_window)
     restarts = query_restart_count(prometheus_url, namespace, container, target_name,
                                    restart_window)
+    facts: dict = {"restarts": restarts, "restart_window": restart_window,
+                   "max_restarts": rc.max_restarts_in_window,
+                   "restart_signal": restart_signal_status(prometheus_url, namespace, container,
+                                                           target_name, restart_window)}
     verdict = evaluate_restart_gate(
         restarts,
         rc.max_restarts_in_window,
         restart_window,
-        signal_status=restart_signal_status(prometheus_url, namespace, container,
-                                            target_name, restart_window),
+        signal_status=facts["restart_signal"],
     )
     if verdict.held:
-        return verdict
+        return replace(verdict, facts=facts)
 
+    cpu_samples = query_cpu_sample_count(prometheus_url, namespace, container, target_name,
+                                         rc.cpu_request_window)
+    cpu_expected = expected_sample_count(rc.cpu_request_window, _CPU_REQUEST_STEP)
+    facts.update(cpu_samples=cpu_samples, cpu_expected=cpu_expected,
+                 min_sample_coverage=rc.min_sample_coverage)
     verdict = evaluate_coverage_gate(
-        query_cpu_sample_count(prometheus_url, namespace, container, target_name,
-                               rc.cpu_request_window),
-        expected_sample_count(rc.cpu_request_window, _CPU_REQUEST_STEP),
-        rc.min_sample_coverage,
-        rc.cpu_request_window,
-        "CPU",
+        cpu_samples, cpu_expected, rc.min_sample_coverage, rc.cpu_request_window, "CPU",
     )
     if verdict.held:
-        return verdict
+        return replace(verdict, facts=facts)
 
-    return evaluate_coverage_gate(
-        query_mem_sample_count(prometheus_url, namespace, container, target_name,
-                               rc.mem_request_window),
-        expected_sample_count(rc.mem_request_window, _MEM_REQUEST_STEP),
-        rc.min_sample_coverage,
-        rc.mem_request_window,
-        "memory",
+    mem_samples = query_mem_sample_count(prometheus_url, namespace, container, target_name,
+                                         rc.mem_request_window)
+    mem_expected = expected_sample_count(rc.mem_request_window, _MEM_REQUEST_STEP)
+    facts.update(mem_samples=mem_samples, mem_expected=mem_expected)
+    return replace(
+        evaluate_coverage_gate(mem_samples, mem_expected, rc.min_sample_coverage,
+                               rc.mem_request_window, "memory"),
+        facts=facts,
     )
