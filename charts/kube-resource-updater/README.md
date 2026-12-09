@@ -80,7 +80,7 @@ Two long-lived workloads share the same image and `ConfigMap`:
 | `CronJob` `kube-resource-updater` | Periodic sync: list opted-in namespaces, query Prometheus, compute recommendations, scan pod statuses for OOMKilled events, write CRs to Git (direct push or Merge Request). |
 | `Deployment` `kube-resource-updater-webhook` | Long-running: serves `MutatingAdmissionReview` (patches pod resources from matching `ResourceOverride` CRs) + `ValidatingAdmissionReview` (rejects selector-overlap conflicts). Also runs the in-process cert reconciler, the status writer, and the auto-rollout watcher. |
 
-Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`. Everything else (per-workload skip, autoRollout, OOM detection toggles, percentile / window / margin overrides) is annotation-driven and follows the **workload > namespace > Helm default** hierarchy.
+Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by `config.includeNamespaces` / `config.defaultEnabled` (minus `config.excludeNamespaces`) — see [Namespace selection](../../docs/reference.md#namespace-selection). Everything else (per-workload skip, autoRollout, OOM detection toggles, percentile / window / margin overrides) is annotation-driven and follows the **workload > namespace > Helm default** hierarchy.
 
 ## Parameters
 
@@ -181,6 +181,9 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`. Every
 | `config.maxRestartsInWindow` | Restarts tolerated inside the widest request window before holding (0 = gate off) | `3` |
 | `config.minSampleCoverage` | Fraction of the window's evaluation points that must carry data before a percentile is trusted (0 = gate off) | `0.25` |
 | `config.skipContainers` | Comma-separated container names to skip cluster-wide | `""` |
+| `config.includeNamespaces` | Namespaces managed without a Namespace annotation: list of exact names or `*` / `?` globs | `[]` |
+| `config.excludeNamespaces` | Namespaces never managed, even when annotated or included (always wins): exact names or globs | `[]` |
+| `config.defaultEnabled` | Manage every namespace except excluded ones and those annotated `enabled: "false"` (cluster-wide opt-out). `kube-system` and the release namespace stay excluded. | `false` |
 | `config.crWriteback.repoUrl` | Git repo URL where ResourceOverride CRs are committed (REQUIRED in gitops mode) | `""` |
 | `config.crWriteback.branch` | Branch within crWriteback.repoUrl (defaults to "main") | `main` |
 | `config.crWriteback.path` | In-repo directory where files land (REQUIRED in gitops mode) | `""` |

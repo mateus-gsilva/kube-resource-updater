@@ -1,9 +1,11 @@
 """
 Namespace-based opt-in discovery.
 
-The sync loop's entry point: list every Namespace carrying
-`kube-resource-updater.enabled: "true"` as an annotation (no labels —
-see ROADMAP "Annotation-only namespace-based opt-in" for why), bundle each
+The sync loop's entry point: list every Namespace the selection policy
+(`src/namespaces.py`) enables — annotated `kube-resource-updater.enabled:
+"true"`, listed in `config.includeNamespaces`, or everything when
+`config.defaultEnabled` is set, minus `config.excludeNamespaces` and
+namespaces annotated `"false"` (annotation only, no labels). Bundle each
 with its annotations dict so the resolver can apply per-namespace overrides
 to the workload-level config later.
 
@@ -20,14 +22,14 @@ from kubernetes import client
 from kubernetes.client.rest import ApiException
 
 from . import log as _log_module
-from .overrides import is_namespace_enabled
+from .namespaces import NamespacePolicy
 
 _log = _log_module.get(__name__)
 
 
 @dataclass
 class NamespaceTarget:
-    """A namespace that has opted in to the tool.
+    """A namespace the tool manages (annotated, or selected by config).
 
     Carries the verbatim annotations dict; the resolver in `src/overrides.py`
     is responsible for filtering down to recognised keys and turning the
@@ -39,14 +41,14 @@ class NamespaceTarget:
 
 def list_enabled_namespaces(
     core_api: client.CoreV1Api | None = None,
+    policy: NamespacePolicy | None = None,
 ) -> list[NamespaceTarget]:
-    """Return every Namespace with the opt-in annotation set to a truthy value.
+    """Return every Namespace the selection policy enables.
 
-    `kubernetes.io/metadata.name == kube-system` is excluded as defence in
-    depth — the operator should never opt that one in, but if they do by
-    accident we still skip it. Other system / platform namespaces
-    (`kube-public`, `default`, the release namespace itself) are not
-    excluded; if you mark them as enabled, we trust the choice.
+    Without a `policy` only the opt-in annotation counts (the historical
+    behaviour). `kube-system` is always excluded, whatever the annotation or
+    the lists say. Other system / platform namespaces (`kube-public`,
+    `default`) are not excluded; if you select them, we trust the choice.
 
     Transient API failures (5xx, timeouts, watch reset) are swallowed
     with a warning — the sync run finds no namespaces, exits clean, the
@@ -62,6 +64,7 @@ def list_enabled_namespaces(
     CronJob alert fires.
     """
     api = core_api or client.CoreV1Api()
+    policy = policy or NamespacePolicy()
     try:
         items = api.list_namespace().items
     except ApiException as exc:
@@ -81,21 +84,22 @@ def list_enabled_namespaces(
     out: list[NamespaceTarget] = []
     for ns in items:
         meta = ns.metadata
-        if not meta or meta.name == "kube-system":
+        if not meta or not meta.name:
             continue
         annotations = dict(meta.annotations or {})
-        if not is_namespace_enabled(annotations):
+        enabled, reason = policy.decide(meta.name, annotations)
+        if not enabled:
             # DEBUG (was INFO until 1.22.9): a cluster with 100 namespaces
-            # produces 95+ "not opted in" lines per CronJob run, drowning
+            # produces 95+ "not selected" lines per CronJob run, drowning
             # out the actually-actioning log. Operators debugging "why
             # isn't namespace X being worked?" can re-run with
             # `--log-level DEBUG` to see the breadcrumb.
-            _log.debug("[discovery] namespace %s not opted in, skipping", meta.name)
+            _log.debug("[discovery] namespace %s not selected (%s), skipping", meta.name, reason)
             continue
         out.append(NamespaceTarget(name=meta.name, annotations=annotations))
 
     _log.debug(
-        "[discovery] %d namespace(s) opted in: %s",
+        "[discovery] %d namespace(s) selected: %s",
         len(out), ", ".join(t.name for t in out) or "(none)",
     )
     return out

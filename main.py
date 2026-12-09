@@ -24,6 +24,7 @@ Environment variables:
                     /etc/kube-resource-updater/config.yaml)
 """
 import argparse
+import dataclasses
 import os
 import subprocess
 import sys
@@ -35,6 +36,7 @@ from src import log as _log_module
 from src.config import Config
 from src.discovery import list_enabled_namespaces
 from src.k8s import load_config
+from src.namespaces import NamespacePolicy
 from src.overrides import is_workload_skipped, resolve_for_workload, resolve_skip_containers
 from src.prometheus import check_connectivity
 from src.workload import WorkloadRecommendation, list_workloads
@@ -241,13 +243,17 @@ def cmd_sync(args: argparse.Namespace) -> int:
     # listing log lines below (the banner itself is emitted from inside
     # the block too).
     with _log_module.phase_ctx("discovery"):
-        # 1. Find namespaces opted in via annotation.
-        targets = list_enabled_namespaces()
+        # 1. Find namespaces opted in via annotation or selected by config
+        #    (includeNamespaces / defaultEnabled, minus excludeNamespaces).
+        targets = list_enabled_namespaces(policy=NamespacePolicy.from_config(cfg))
         if not targets:
             _log_module.log_phase_banner(_log, "discovery")
-            _log.info("No namespaces with annotation 'kube-resource-updater.enabled: \"true\"'.")
-            _log.info("Add it to a Namespace to opt in:")
+            _log.info("No namespaces selected: none carries the annotation "
+                      "'kube-resource-updater.enabled: \"true\"' and none is selected by "
+                      "config.includeNamespaces / config.defaultEnabled.")
+            _log.info("Opt a Namespace in with:")
             _log.info("  metadata.annotations: kube-resource-updater.enabled: \"true\"")
+            _log.info("or list it in config.includeNamespaces.")
             return 0
 
         # 2. List workloads in each opted-in namespace.
@@ -629,6 +635,12 @@ def cmd_webhook(args: argparse.Namespace) -> int:
         auto_rollout_max_concurrent=auto_rollout_max_concurrent,
         auto_rollout_min_interval_seconds=auto_rollout_min_interval,
         auto_rollout_timeout_seconds=auto_rollout_timeout,
+        # Same policy the sync uses. The webhook knows its own namespace even
+        # when the ConfigMap predates `releaseNamespace`.
+        namespace_policy=dataclasses.replace(
+            NamespacePolicy.from_config(cfg),
+            release_namespace=cfg.release_namespace or namespace,
+        ),
     )
     return 0
 

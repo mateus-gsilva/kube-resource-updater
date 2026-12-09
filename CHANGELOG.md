@@ -4,6 +4,27 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## Unreleased
+
+**Added — namespace selection by config.** `config.includeNamespaces` (exact
+names or `*` / `?` globs) opts namespaces in without a Namespace annotation, and
+`config.excludeNamespaces` takes namespaces out; the exclude list always wins.
+`config.defaultEnabled: true` flips to cluster-wide opt-out: every namespace is
+managed except excluded ones and those annotated `kube-resource-updater.enabled:
+"false"`. A namespace is managed when it is annotated `"true"` OR listed in
+`includeNamespaces` (or `defaultEnabled`), AND is not excluded, AND is not
+annotated `"false"`. `kube-system` is never managed; the release namespace is
+never selected through the lists / `defaultEnabled` (an explicit annotation on it
+keeps working). Per-namespace annotation overrides still apply to included
+namespaces. The sync and the admission webhook share one policy
+(`src/namespaces.py`) — the webhook gates in-process, since a
+`MutatingWebhookConfiguration` `namespaceSelector` cannot select on annotations
+or lists. Also readable from `INCLUDE_NAMESPACES`, `EXCLUDE_NAMESPACES` and
+`DEFAULT_ENABLED` for local runs; the chart injects `releaseNamespace` into the
+ConfigMap.
+
+---
+
 ## 0.2.0 — Direct write-back and change guardrails (2026-10-15)
 
 **Added — `config.writebackMode: direct`.** The sync can server-side apply the

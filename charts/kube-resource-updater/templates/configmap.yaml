@@ -45,6 +45,12 @@ data:
       config.gitProvider is NOT re-emitted here — it is already serialised as
       part of `.Values.config | toYaml` above (it lives in config:, not git:).
       */}}
+      {{- /*
+      releaseNamespace is chart-injected (not a user value): the sync and the
+      webhook both read it so the release namespace is never selected through
+      includeNamespaces / defaultEnabled.
+      */}}
+      releaseNamespace: {{ .Release.Namespace | quote }}
       {{- $gitApiUrl := .Values.git.apiUrl | default "" }}
       {{- if $gitApiUrl }}
       gitApiUrl: {{ $gitApiUrl | quote }}

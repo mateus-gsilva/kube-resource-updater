@@ -6,6 +6,11 @@
 # namespaces — pod admissions in unmanaged namespaces are free (single map
 # lookup, no patch path).
 #
+# The annotation is not the only way in: `config.includeNamespaces` lists
+# namespaces to manage without touching them, and `config.defaultEnabled`
+# manages every namespace (set `enabled: "false"` here to opt one out).
+# `config.excludeNamespaces` always wins.
+#
 # All other annotation keys are optional; resolution order is workload >
 # namespace > helm default. Unknown keys log a warning at sync time.
 apiVersion: v1

@@ -43,7 +43,7 @@ VPA's auto-applying recommendations are reviewable only after the fact (pod was 
 | Cleanup of CRs no longer wanted | File pruned in git, the GitOps engine deletes the CR | Tool deletes CRs labelled `app.kubernetes.io/managed-by: kube-resource-updater` that the sync no longer renders — never anything else |
 | Needs | Repo + git credentials | Nothing extra; the chart grants the sync create/patch/delete on `resourceoverrides` and create/patch on `events` only in this mode |
 
-> **Blast radius of `direct`:** the sync ServiceAccount can create, patch and delete `ResourceOverride`s in **every** namespace (opt-in is a namespace annotation that can appear at any time, so the grant cannot be scoped to a fixed list). The code limits what it does with that: it only deletes objects whose own listed metadata carries `app.kubernetes.io/managed-by: kube-resource-updater` (re-checked on the object being deleted, not on a cached name), never in a namespace where discovery, a Prometheus query or the live-CR read failed that sync, and never a CR whose `spec` another field manager owns. Treat the ServiceAccount as able to change pod resources cluster-wide.
+> **Blast radius of `direct`:** the sync ServiceAccount can create, patch and delete `ResourceOverride`s in **every** namespace (namespaces opt in by annotation or by config at any time, so the grant cannot be scoped to a fixed list). The code limits what it does with that: it only deletes objects whose own listed metadata carries `app.kubernetes.io/managed-by: kube-resource-updater` (re-checked on the object being deleted, not on a cached name), never in a namespace where discovery, a Prometheus query or the live-CR read failed that sync, and never a CR whose `spec` another field manager owns. Treat the ServiceAccount as able to change pod resources cluster-wide.
 
 Trade-off: `direct` removes the git round-trip (no repo, no token, no merge latency) at the cost of pre-merge review; the CR annotations and Events keep "what changed, when, from what" queryable with `kubectl describe ro`. `dryRun` is honoured in both modes (`direct` logs the would-be applies and deletes).
 
@@ -76,6 +76,8 @@ kubectl annotate namespace my-app kube-resource-updater.enabled=true
 3. The next CronJob run discovers every `Deployment` / `StatefulSet` / `DaemonSet` / `CronJob` in `my-app`, queries Prometheus, and writes a CR — the CR's selector is derived from each workload's pod-template labels. A Merge Request is opened on the gitops repo with the diff.
 
 4. After merge + ArgoCD/Flux sync, new pods in `my-app` admit with the patched resources.
+
+Prefer config over annotations? List namespaces (exact names or `*` / `?` globs) in `config.includeNamespaces`, or set `config.defaultEnabled: true` to manage the whole cluster and carve out exceptions with `config.excludeNamespaces` or a `kube-resource-updater.enabled: "false"` annotation. See [Namespace selection](docs/reference.md#namespace-selection).
 
 > See [`examples/`](examples/) for a generic ArgoCD `Application` manifest
 > and a fully-annotated opt-in `Namespace` example covering the per-namespace

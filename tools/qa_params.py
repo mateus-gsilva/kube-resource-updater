@@ -114,6 +114,7 @@ Run:
 #   section_restart_query_retry                   restart-count query — retry once, distinguish query-error from no-series
 #   section_direct_delete_paths                   direct mode — every delete re-checks managed-by on the object
 #   section_gitops_unreadable_live_state          gitops — unreadable live CRs leave that namespace's file untouched
+#   section_namespace_selection                    namespace selection — includeNamespaces / excludeNamespaces / defaultEnabled
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -7840,13 +7841,13 @@ def section_trivial_log_and_defaults() -> None:
     import src.discovery
     disc_src = inspect.getsource(src.discovery)
     _check("[trivial-23] discovery.py logs the not-opted-in breadcrumb",
-           "not opted in, skipping" in disc_src, True)
+           "not selected (%s), skipping" in disc_src, True)
     _check("[trivial-23-debug] not-opted-in breadcrumb is DEBUG (not INFO) — "
            "1.22.9 demotion so 95+/100 cluster runs don't flood stdout",
-           '_log.debug("[discovery] namespace %s not opted in, skipping"' in disc_src,
+           '_log.debug("[discovery] namespace %s not selected (%s), skipping"' in disc_src,
            True)
     _check("[trivial-23-debug] no INFO-level not-opted-in breadcrumb remains",
-           '_log.info("[discovery] namespace %s not opted in, skipping"' in disc_src,
+           '_log.info("[discovery] namespace %s not selected (%s), skipping"' in disc_src,
            False)
 
     # ── #32 config.py default email no longer uses .local TLD ────────
@@ -12836,6 +12837,234 @@ def section_gitops_unreadable_live_state() -> None:
            "overrides/ns-gone.resource-override.yaml" in removed, True)
 
 
+def section_namespace_selection() -> None:
+    """Namespace selection by config — includeNamespaces / excludeNamespaces /
+    defaultEnabled — on top of the `enabled` Namespace annotation.
+
+    One policy (`src/namespaces.NamespacePolicy`) decides for the sync AND the
+    webhook, so the two can never disagree about which namespaces are managed.
+    """
+    _section("namespace selection — includeNamespaces / excludeNamespaces / defaultEnabled")
+
+    import shutil
+    import subprocess
+    import tempfile
+    from src.namespaces import NamespacePolicy
+
+    ON = {"kube-resource-updater.enabled": "true"}
+    OFF = {"kube-resource-updater.enabled": "false"}
+
+    def _p(**kw) -> NamespacePolicy:
+        return NamespacePolicy(**kw)
+
+    # ── Default policy == the historical annotation-only behaviour ───────
+    d = _p()
+    _check("[policy] annotation true -> enabled", d.is_enabled("a", ON), True)
+    _check("[policy] no annotation -> disabled", d.is_enabled("a", {}), False)
+    _check("[policy] unknown namespace (None annotations) -> disabled", d.is_enabled("a", None), False)
+    _check("[policy] annotation false -> disabled", d.is_enabled("a", OFF), False)
+    _check("[policy] kube-system annotated true stays force-excluded",
+           d.is_enabled("kube-system", ON), False)
+
+    # ── includeNamespaces ───────────────────────────────────────────────
+    inc = _p(include=("apps", "team-*"))
+    _check("[include] exact name enabled without any annotation", inc.is_enabled("apps", {}), True)
+    _check("[include] glob match enabled", inc.is_enabled("team-payments", {}), True)
+    _check("[include] glob must match the whole name", inc.is_enabled("my-team-x", {}), False)
+    _check("[include] unlisted, unannotated namespace stays off", inc.is_enabled("other", {}), False)
+    _check("[include] unlisted but annotated true still enabled (annotation OR list)",
+           inc.is_enabled("other", ON), True)
+    _check("[include] namespace annotation false opts an included namespace out",
+           inc.is_enabled("apps", OFF), False)
+    _check("[include] '?' matches exactly one character",
+           _p(include=("app-?",)).is_enabled("app-1", {}), True)
+    _check("[include] '?' does not match two characters",
+           _p(include=("app-?",)).is_enabled("app-12", {}), False)
+    _check("[include] unparseable annotation value is treated as unset",
+           inc.is_enabled("apps", {"kube-resource-updater.enabled": "maybe"}), True)
+    _check("[include] kube-system listed explicitly stays force-excluded",
+           _p(include=("kube-system",)).is_enabled("kube-system", {}), False)
+    _check("[include] kube-system matched by a broad glob stays force-excluded",
+           _p(include=("*",)).is_enabled("kube-system", {}), False)
+    rel = _p(include=("*",), release_namespace="kru")
+    _check("[include] release namespace matched by a glob stays force-excluded",
+           rel.is_enabled("kru", {}), False)
+    _check("[include] other namespaces still match the broad glob", rel.is_enabled("x", {}), True)
+
+    # ── excludeNamespaces always wins ───────────────────────────────────
+    exc = _p(include=("team-*",), exclude=("team-secret", "legacy-*"))
+    _check("[exclude] excluded name loses the include match", exc.is_enabled("team-secret", {}), False)
+    _check("[exclude] excluded name loses the annotation", exc.is_enabled("team-secret", ON), False)
+    _check("[exclude] glob exclude wins over annotation", exc.is_enabled("legacy-db", ON), False)
+    _check("[exclude] non-excluded sibling still included", exc.is_enabled("team-a", {}), True)
+
+    # ── defaultEnabled (cluster-wide opt-out) ───────────────────────────
+    dflt = _p(default_enabled=True, exclude=("monitoring",), release_namespace="kru")
+    _check("[default] any ordinary namespace enabled", dflt.is_enabled("random", {}), True)
+    _check("[default] excluded namespace off", dflt.is_enabled("monitoring", {}), False)
+    _check("[default] annotation false opts out", dflt.is_enabled("random", OFF), False)
+    _check("[default] annotation true cannot override the exclude list",
+           dflt.is_enabled("monitoring", ON), False)
+    _check("[default] kube-system stays force-excluded", dflt.is_enabled("kube-system", {}), False)
+    _check("[default] release namespace stays force-excluded", dflt.is_enabled("kru", {}), False)
+    _check("[default] annotation true still enables", dflt.is_enabled("random", ON), True)
+
+    # decide() explains the verdict (feeds the debug log).
+    verdict, why = _p(include=("apps",)).decide("apps", {})
+    _check("[decide] returns (enabled, reason)", (verdict, bool(why)), (True, True))
+
+    # ── Config: parsing + validation + env ──────────────────────────────
+    from src.config import Config as _Config
+    cfg_text = (
+        "config:\n  prometheusUrl: http://p\n  defaultEnabled: true\n"
+        "  includeNamespaces: [apps, \"team-*\"]\n  excludeNamespaces: \"monitoring, vault\"\n"
+        "  releaseNamespace: kru\n"
+    )
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fh:
+        fh.write(cfg_text)
+        path = fh.name
+    try:
+        cfg = _Config.from_file(path)
+    finally:
+        os.unlink(path)
+    _check("[config] includeNamespaces read as a list", cfg.include_namespaces, ["apps", "team-*"])
+    _check("[config] excludeNamespaces accepts a CSV string", cfg.exclude_namespaces, ["monitoring", "vault"])
+    _check("[config] defaultEnabled read", cfg.default_enabled, True)
+    _check("[config] releaseNamespace read", cfg.release_namespace, "kru")
+    pol = NamespacePolicy.from_config(cfg)
+    _check("[config] policy built from Config",
+           (pol.include, pol.exclude, pol.default_enabled, pol.release_namespace),
+           (("apps", "team-*"), ("monitoring", "vault"), True, "kru"))
+
+    base = _base_config()
+    _check("[config] defaults: empty lists, defaultEnabled false",
+           (base.include_namespaces, base.exclude_namespaces, base.default_enabled),
+           ([], [], False))
+
+    def _validates(**kw) -> bool:
+        c = _base_config()
+        c.prometheus_url = "http://p"
+        c.writeback_mode = "direct"
+        for k, v in kw.items():
+            setattr(c, k, v)
+        try:
+            c.validate()
+            return True
+        except SystemExit:
+            return False
+    _check("[validate] valid lists accepted",
+           _validates(include_namespaces=["apps", "team-*"], exclude_namespaces=["a-?"]), True)
+    _check("[validate] uppercase namespace name rejected", _validates(include_namespaces=["Apps"]), False)
+    _check("[validate] character class rejected (only * and ? are wildcards)",
+           _validates(include_namespaces=["app[12]"]), False)
+    _check("[validate] over-long entry rejected", _validates(exclude_namespaces=["a" * 64]), False)
+
+    env_keys = {"INCLUDE_NAMESPACES": "apps,team-*", "EXCLUDE_NAMESPACES": "vault",
+                "DEFAULT_ENABLED": "true", "POD_NAMESPACE": "kru"}
+    with patch.dict(os.environ, env_keys):
+        ecfg = _Config.from_env()
+    _check("[env] INCLUDE_NAMESPACES / EXCLUDE_NAMESPACES / DEFAULT_ENABLED",
+           (ecfg.include_namespaces, ecfg.exclude_namespaces, ecfg.default_enabled),
+           (["apps", "team-*"], ["vault"], True))
+
+    # ── Sync discovery honours the policy ───────────────────────────────
+    from src.discovery import list_enabled_namespaces
+
+    def _ns(name, annotations=None):
+        m = MagicMock()
+        m.metadata.name = name
+        m.metadata.annotations = annotations
+        return m
+    api = MagicMock()
+    api.list_namespace.return_value.items = [
+        _ns("apps"), _ns("team-a"), _ns("annotated", dict(ON)), _ns("other"),
+        _ns("kube-system", dict(ON)), _ns("apps-off", dict(OFF)), _ns("team-secret"),
+    ]
+    got = list_enabled_namespaces(
+        core_api=api, policy=_p(include=("apps", "team-*", "apps-off"), exclude=("team-secret",)))
+    _check("[discovery] include list + annotation, minus excluded / opted-out / kube-system",
+           sorted(t.name for t in got), ["annotated", "apps", "team-a"])
+    got_default = list_enabled_namespaces(core_api=api)
+    _check("[discovery] no policy -> annotation-only (back-compat)",
+           sorted(t.name for t in got_default), ["annotated"])
+    by = {t.name: t for t in list_enabled_namespaces(core_api=api, policy=_p(include=("apps",)))}
+    _check("[discovery] included namespace carries its (empty) annotations for overrides",
+           by["apps"].annotations, {})
+
+    # ── Webhook: same policy through the NamespaceCache ─────────────────
+    from src.webhook_cache import NamespaceCache
+    cache = NamespaceCache(api=None, policy=_p(include=("apps", "team-*"), exclude=("team-secret",)))  # type: ignore[arg-type]
+    cache._namespaces = {"apps": {}, "team-secret": dict(ON), "plain": {}, "ann": dict(ON),
+                         "off": dict(OFF)}
+    _check("[webhook] included namespace admitted without annotation", cache.is_enabled("apps"), True)
+    _check("[webhook] glob-included namespace not yet in the cache is still enabled",
+           cache.is_enabled("team-new"), True)
+    _check("[webhook] exclude wins over annotation", cache.is_enabled("team-secret"), False)
+    _check("[webhook] annotated namespace still enabled", cache.is_enabled("ann"), True)
+    _check("[webhook] unlisted, unannotated namespace skipped", cache.is_enabled("plain"), False)
+    _check("[webhook] annotation false skipped", cache.is_enabled("off"), False)
+    plain_cache = NamespaceCache(api=None)  # type: ignore[arg-type]
+    plain_cache._namespaces = {"ann": dict(ON), "plain": {}}
+    _check("[webhook] cache without a policy keeps annotation-only behaviour",
+           (plain_cache.is_enabled("ann"), plain_cache.is_enabled("plain")), (True, False))
+
+    import inspect
+    from src import webhook_server
+    _check("[webhook] run() accepts the namespace policy",
+           "namespace_policy" in inspect.signature(webhook_server.run).parameters, True)
+    import main as _main
+    _check("[webhook] cmd_webhook builds the policy from the same Config",
+           "NamespacePolicy.from_config" in inspect.getsource(_main.cmd_webhook), True)
+    _check("[sync] cmd_sync discovers through the same policy",
+           "NamespacePolicy.from_config" in inspect.getsource(_main.cmd_sync), True)
+
+    # ── Chart: ConfigMap carries the lists; schema validates them ───────
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI / chart dir unavailable — skipping chart render checks")
+        return
+    base_set = ("config.crWriteback.repoUrl=https://x.git,config.crWriteback.path=overrides,"
+                "config.prometheusUrl=http://prom:9090,git.token=qa")
+
+    def _render(extra: str, *show: str) -> subprocess.CompletedProcess:
+        cmd = [helm, "template", "kru", chart_dir, "--namespace", "kru-system",
+               "--set", base_set + ("," + extra if extra else ""), "--set", "webhook.enabled=true"]
+        for s in show:
+            cmd += ["--show-only", s]
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    r = _render("config.includeNamespaces={apps,team-*},config.excludeNamespaces={vault},"
+                "config.defaultEnabled=true", "templates/configmap.yaml")
+    _check("[chart] helm template succeeds with the new values", r.returncode, 0)
+    import yaml as _yaml
+    cm = _yaml.safe_load(_yaml.safe_load(r.stdout)["data"]["config.yaml"])["config"] if r.returncode == 0 else {}
+    _check("[chart] ConfigMap carries includeNamespaces", cm.get("includeNamespaces"), ["apps", "team-*"])
+    _check("[chart] ConfigMap carries excludeNamespaces", cm.get("excludeNamespaces"), ["vault"])
+    _check("[chart] ConfigMap carries defaultEnabled", cm.get("defaultEnabled"), True)
+    _check("[chart] ConfigMap carries the release namespace for the force-exclude",
+           cm.get("releaseNamespace"), "kru-system")
+    r0 = _render("", "templates/configmap.yaml")
+    cm0 = _yaml.safe_load(_yaml.safe_load(r0.stdout)["data"]["config.yaml"])["config"] if r0.returncode == 0 else {}
+    _check("[chart] defaults render empty lists + defaultEnabled false",
+           (cm0.get("includeNamespaces"), cm0.get("excludeNamespaces"), cm0.get("defaultEnabled")),
+           ([], [], False))
+    bad = _render("config.defaultEnabled=notabool")
+    _check("[chart] schema rejects a non-boolean defaultEnabled", bad.returncode != 0, True)
+    bad = _render("config.includeNamespaces=apps")
+    _check("[chart] schema rejects includeNamespaces given as a scalar", bad.returncode != 0, True)
+
+    # The MutatingWebhookConfiguration cannot select on annotations or lists,
+    # so it must NOT narrow by them: scope is decided in-process by the policy.
+    mw = _render("config.includeNamespaces={apps}", "templates/webhook/mutatingwebhookconfiguration.yaml")
+    docs = _yaml.safe_load(mw.stdout) if mw.returncode == 0 else {}
+    exprs = (((docs.get("webhooks") or [{}])[0]).get("namespaceSelector") or {}).get("matchExpressions") or []
+    in_ops = [e for e in exprs if e.get("operator") == "In"]
+    _check("[chart] webhook namespaceSelector is not narrowed by includeNamespaces", in_ops, [])
+    _check("[chart] webhook namespaceSelector still excludes the release namespace",
+           any(e.get("operator") == "NotIn" and "kru-system" in e.get("values", []) for e in exprs), True)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -13208,6 +13437,7 @@ def main() -> int:
     section_restart_query_retry()
     section_direct_delete_paths()
     section_gitops_unreadable_live_state()
+    section_namespace_selection()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

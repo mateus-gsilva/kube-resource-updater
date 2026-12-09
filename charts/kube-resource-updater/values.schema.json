@@ -110,6 +110,9 @@
         "maxRestartsInWindow": { "type": ["string", "number"] },
         "minSampleCoverage": { "type": ["string", "number"] },
         "skipContainers": { "type": "string" },
+        "includeNamespaces": { "type": "array", "items": { "type": "string" } },
+        "excludeNamespaces": { "type": "array", "items": { "type": "string" } },
+        "defaultEnabled": { "type": "boolean" },
         "crWriteback": {
           "type": "object",
           "properties": {

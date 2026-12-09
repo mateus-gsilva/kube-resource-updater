@@ -27,6 +27,7 @@ from collections.abc import Callable, Iterable
 from kubernetes import client, watch
 
 from src import log as _log_module
+from src.namespaces import NamespacePolicy
 from src.overrides import is_namespace_enabled
 
 _log = _log_module.get(__name__)
@@ -463,7 +464,9 @@ class NamespaceCache:
       start()                   — begin the background watch goroutine; non-blocking.
       stop()                    — signal the watch goroutine to exit; idempotent.
       ready()                   — True once the initial list has populated the cache.
-      is_enabled(namespace)     — True iff the namespace carries the opt-in annotation.
+      is_enabled(namespace)     — True iff the namespace policy selects it (opt-in
+                                  annotation, `includeNamespaces`, `defaultEnabled`,
+                                  minus `excludeNamespaces`).
       annotations(namespace)    — Annotations dict for the namespace (empty when absent).
 
     The cache stores annotations for **all** namespaces, not just opted-in ones.
@@ -472,8 +475,11 @@ class NamespaceCache:
     annotation flip removing a namespace from the cache while a pod is mid-admit).
     """
 
-    def __init__(self, api: client.CoreV1Api):
+    def __init__(self, api: client.CoreV1Api, policy: NamespacePolicy | None = None):
         self._api = api
+        # Same policy object the sync's discovery uses, so the webhook and the
+        # sync always agree on scope. No policy = annotation-only.
+        self._policy = policy or NamespacePolicy()
         self._namespaces: dict[str, dict[str, str]] = {}
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -504,9 +510,14 @@ class NamespaceCache:
     # ------------------------------------------------------------------ #
 
     def is_enabled(self, namespace: str) -> bool:
-        """True iff the namespace's annotations include the truthy opt-in marker."""
+        """True iff the namespace policy selects this namespace.
+
+        A namespace missing from the cache (created moments ago, watch event
+        not delivered yet) is judged with no annotations: lists and
+        `defaultEnabled` already apply, an annotation does once it arrives.
+        """
         with self._lock:
-            return is_namespace_enabled(self._namespaces.get(namespace))
+            return self._policy.is_enabled(namespace, self._namespaces.get(namespace))
 
     def annotations(self, namespace: str) -> dict[str, str]:
         """Return a copy of the namespace's annotations, or `{}` when unknown.
@@ -592,9 +603,10 @@ class NamespaceCache:
         with self._lock:
             self._namespaces = new_index
         self._ready.set()
-        enabled = sum(1 for ann in new_index.values() if is_namespace_enabled(ann))
-        _log.info("namespace cache populated: %d total, %d opted in",
-                  len(new_index), enabled)
+        annotated = sum(1 for ann in new_index.values() if is_namespace_enabled(ann))
+        selected = sum(1 for name, ann in new_index.items() if self._policy.is_enabled(name, ann))
+        _log.info("namespace cache populated: %d total, %d annotated opt-in, %d selected",
+                  len(new_index), annotated, selected)
 
     def _watch_loop(self) -> None:
         w = watch.Watch()

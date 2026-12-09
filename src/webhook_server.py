@@ -29,6 +29,7 @@ from kubernetes import client
 
 from src import log as _log_module
 from src.overrides import is_workload_skipped
+from src.namespaces import NamespacePolicy
 from src.webhook_cache import NamespaceCache, ResourceOverrideCache
 from src.webhook_patch import build_patches, patches_to_jsonpatch, patched_containers_per_cr
 from src.webhook_rollout import RolloutTrigger
@@ -174,7 +175,8 @@ def _make_mutate_handler(
             metrics.admissions_skipped_cache_unready += 1
             return web.json_response(_allow_response(uid))
 
-        # Phase-4 short-circuit #1: namespace did not opt in. Cheapest path —
+        # Phase-4 short-circuit #1: namespace not selected (annotation, include
+        # list or defaultEnabled — see src/namespaces.py). Cheapest path —
         # no CR cache scan, no label match. Most pod admissions in a real
         # cluster land here (a few opted-in namespaces vs many that aren't).
         if not ns_cache.is_enabled(namespace):
@@ -318,6 +320,7 @@ def run(
     auto_rollout_max_concurrent: int = 1,
     auto_rollout_min_interval_seconds: int = 0,
     auto_rollout_timeout_seconds: int = 600,
+    namespace_policy: NamespacePolicy | None = None,
 ) -> None:
     """Start the webhook server. Blocks until SIGTERM/SIGINT.
 
@@ -336,7 +339,7 @@ def run(
             "is cert-manager mounting the secret?)"
         )
 
-    ns_cache = NamespaceCache(client.CoreV1Api())
+    ns_cache = NamespaceCache(client.CoreV1Api(), namespace_policy)
     ns_cache.start()
 
     # Auto-rollout trigger is wired into the CR cache via the event callback,

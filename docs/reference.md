@@ -105,7 +105,28 @@ kubectl annotate namespace my-app kube-resource-updater.enabled=true
 
 That's the only required annotation. Everything else (skip a specific workload, change percentile per namespace, enable autoRollout, turn off OOM detection) is also annotation-driven — see [Annotations reference](#annotations-reference).
 
-The webhook short-circuits admission for namespaces without this annotation; the sync ignores them entirely. Workloads in opted-in namespaces are filtered further by their PodTemplate labels — they must have at least one of `app.kubernetes.io/instance` / `app.kubernetes.io/name` / `app.kubernetes.io/component` so the tool can derive a stable CR selector.
+The webhook short-circuits admission for namespaces that are not selected (see [Namespace selection](#namespace-selection)); the sync ignores them entirely. Workloads in opted-in namespaces are filtered further by their PodTemplate labels — they must have at least one of `app.kubernetes.io/instance` / `app.kubernetes.io/name` / `app.kubernetes.io/component` so the tool can derive a stable CR selector.
+
+### Namespace selection
+
+The annotation is one of three ways to bring a namespace in. A namespace is **managed** when all of these hold:
+
+1. it is not force-excluded — `kube-system` always; the release namespace unless you annotate it `enabled: "true"` explicitly (it is never picked up by the lists below or by `defaultEnabled`);
+2. its name does not match `config.excludeNamespaces` — **always wins**, over the annotation too;
+3. it is not annotated `kube-resource-updater.enabled: "false"`;
+4. and at least one of: it is annotated `enabled: "true"`, its name matches `config.includeNamespaces`, or `config.defaultEnabled` is `true`.
+
+| Setting | Type | Meaning |
+|---|---|---|
+| `config.includeNamespaces` | list | Namespaces managed without an annotation. Exact names or globs: `*` = any run of characters, `?` = one character (`team-*`, `app-?`). No character classes; entries must be valid namespace names. |
+| `config.excludeNamespaces` | list | Namespaces never managed. Same entry syntax. |
+| `config.defaultEnabled` | bool | Cluster-wide opt-out: every namespace is managed unless excluded, annotated `"false"`, or force-excluded. Keep control-plane / platform namespaces in `excludeNamespaces`. |
+
+Per-namespace annotation overrides (percentile, margins, `autoRollout`, ...) still apply to namespaces selected through the config; a namespace with no annotations simply uses the cluster defaults. An unparseable `enabled` value counts as "not set".
+
+**Webhook consistency.** The sync and the webhook evaluate the same policy (`src/namespaces.py`), both fed from the chart ConfigMap. The `MutatingWebhookConfiguration` `namespaceSelector` cannot select on annotations or on lists, so it does not narrow by them: the apiserver sends pod admissions from every namespace outside `webhook.namespaceSelector` (by default `kube-system` and the release namespace are excluded) and the webhook allows the unselected ones in-process, from a cached Namespace informer. A namespace you add to the lists is picked up by the webhook after its ConfigMap change rolls the Deployment, and by the next sync run. Narrowing `webhook.namespaceSelector` only removes namespaces from the webhook's reach (it never patches them even when selected); it cannot add any.
+
+Direct mode and `defaultEnabled`: the sync ServiceAccount's cluster-wide grant then applies to the whole cluster in practice — see [Kubernetes RBAC](#kubernetes-rbac).
 
 ### Step 2 — The CronJob fires
 
@@ -934,6 +955,17 @@ One install serves one cluster; per-namespace / per-workload tuning goes through
 | `createMr` | `CREATE_MR` | `true` | `true` opens a GitLab MR; `false` pushes directly |
 | `mr.workBranch` | `MR_WORK_BRANCH` | `resource-updater/sync` | Source branch of the MR/PR. Must start with `resource-updater/` (the tool force-pushes it); one per cluster when several share a repo, e.g. `resource-updater/<cluster>` |
 | `dryRun` | `DRY_RUN` | `false` | `true` skips all git operations |
+
+### Namespace selection keys
+
+See [Namespace selection](#namespace-selection) for the precise rule.
+
+| Config key | Env var (deprecated) | Default | Description |
+|---|---|---|---|
+| `includeNamespaces` | `INCLUDE_NAMESPACES` (CSV) | `[]` | Namespaces managed without a Namespace annotation; exact names or `*` / `?` globs |
+| `excludeNamespaces` | `EXCLUDE_NAMESPACES` (CSV) | `[]` | Namespaces never managed; always wins |
+| `defaultEnabled` | `DEFAULT_ENABLED` | `false` | Manage every namespace except excluded / opted-out ones |
+| `releaseNamespace` | `POD_NAMESPACE` | `""` | Chart-injected; never selected through the lists / `defaultEnabled` |
 
 ### Prometheus
 
