@@ -7,7 +7,7 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 ## Unreleased
 
 **Added — Prometheus request headers and authentication.** Static headers
-(`config.prometheusHeaders`, e.g. a multi-tenant `X-Scope-OrgID`) and an
+(`config.prometheusHeaders`, e.g. a multi-tenant `X-Tenant-Id`) and an
 optional bearer token or basic auth (`prometheus.existingSecret` +
 `bearerTokenKey` / `basicAuthUsernameKey` / `basicAuthPasswordKey` /
 `headersKey`) are sent on every Prometheus call, including the connectivity
@@ -29,8 +29,8 @@ instead of warning per container.
 **Added — externally managed webhook TLS (`webhook.tls.mode: existingSecret`).**
 Default stays `self` (the in-process reconciler, unchanged). In
 `existingSecret` mode the chart mounts an operator-provided `kubernetes.io/tls`
-Secret (`webhook.tls.secretName`, e.g. produced by cert-manager or an
-external-secrets operator) and renders `webhook.tls.caBundle` into the
+Secret (`webhook.tls.secretName`, produced by whatever issues your
+certificates) and renders `webhook.tls.caBundle` into the
 MutatingWebhookConfiguration and, when enabled, the
 ValidatingWebhookConfiguration. The reconciler then makes no API call at all —
 it never creates the Secret nor patches a caBundle — and the chart drops the
@@ -40,6 +40,26 @@ cert/key into its live TLS context (`webhook.tls.reloadIntervalSeconds`,
 default 30) and refuses a pair that does not load. The render fails on a
 missing Secret name or caBundle, a caBundle that is not a base64 PEM, an
 unknown mode, or existingSecret-only values set in `self` mode.
+
+**Added — limit policy (`config.limitPolicy`, per resource).**
+`compute` (default, unchanged), `raiseLimitsIfNeeded` and `keepLimits`, set
+globally, per resource (`cpuLimitPolicy`, `memoryLimitPolicy`) or per
+namespace / workload by annotation. `raiseLimitsIfNeeded` never changes the
+pod's current limit (live CR value, else pod-template value) unless the new
+request exceeds it, then raises it to the request x `limitRaiseRatio`
+(default 1.0). `keepLimits` never emits a limit and clamps the request to the
+template limit. For runtimes that size themselves from the container limit
+(a JVM heap taken from the memory limit) and for admission policies requiring
+limits >= requests. A kept limit is pinned in the CR whenever another limit is
+emitted, because the webhook replaces the whole `limits` sub-tree; otherwise
+the CR carries no `limits` and the pod keeps its own. OOM bumps still raise
+the memory limit (and persist as the sticky floor), `emitCpuLimits: false`
+wins over a CPU policy, and the request clamp wins over request floors. The
+final clamp order is documented in `docs/reference.md`.
+
+**Changed — `limit >= request` is now enforced on every emitted container**
+under every policy, as the last step before write-back (a pod whose request
+exceeds its limit is rejected after the webhook has mutated it).
 
 ---
 

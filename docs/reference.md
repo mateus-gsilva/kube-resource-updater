@@ -504,9 +504,9 @@ configured headers and credentials:
 
 ```yaml
 config:
-  prometheusUrl: https://mimir.example.com/prometheus
+  prometheusUrl: https://metrics.example.com/prometheus
   prometheusHeaders:            # plain values only, e.g. a tenant id
-    X-Scope-OrgID: acme
+    X-Tenant-Id: acme
 
 prometheus:                     # credentials: an EXISTING Secret, never inline
   existingSecret: prom-creds
@@ -526,8 +526,9 @@ over `prometheusHeaders` entries of the same (case-insensitive) name.
 
 #### Empty-tenant guard
 
-Multi-tenant backends (Mimir, Cortex, Thanos) answer **HTTP 200 with an empty
-result** for a missing or wrong tenant, which would look exactly like "no
+Multi-tenant backends answer **HTTP 200 with an empty result** for a missing or
+wrong tenant (the header name is backend-specific, for example `X-Scope-OrgID`
+on Mimir/Cortex-style stacks), which would look exactly like "no
 history yet". Before a sync does any work it runs a sanity query
 (`config.prometheusSanityQuery`, default `count(up)`) and **aborts with exit
 code 1, writing nothing**, when it returns no series, is rejected with
@@ -760,6 +761,65 @@ Modes apply independently to each container, request and limit dimension.
 
 > **First sync for a workload:** the apiserver-source CR's `spec.containers` is the comparison baseline for grow/shrink. On the very FIRST sync for a workload (no CR exists yet), grow/shrink no-op — there's nothing to compare against. Subsequent syncs use the previously-written CR as the baseline.
 
+### Step 7 — Limit policy
+
+`limitPolicy` decides how a container's **limit** is chosen, separately from
+the request. It exists for runtimes that size themselves from the container
+limit when they start (a JVM taking its heap from the memory limit, for
+example), which break when a sync moves the limit under them, and for
+admission policies that require `limits >= requests`.
+
+| Policy | Limit | Request |
+|---|---|---|
+| `compute` (default) | From the Prometheus peak or the multipliers, as in steps 1-6 | Unchanged |
+| `raiseLimitsIfNeeded` | The pod's current limit (live CR value, else the pod-template value) is kept. Only when the new request exceeds it is it raised to `request x limitRaiseRatio` (default `1.0` = the request), trimmed by `maxCpuLimitM` / `maxMemoryLimitMi` but never below the request | Unchanged |
+| `keepLimits` | Never computed or emitted: the pod keeps its template limit | Clamped to the template limit |
+
+Set it globally (`config.limitPolicy`), per resource (`config.cpuLimitPolicy`,
+`config.memoryLimitPolicy`; empty inherits `limitPolicy`), or per namespace /
+workload through the same-named annotations (`kube-resource-updater.limitPolicy`,
+`.cpuLimitPolicy`, `.memoryLimitPolicy`, `.limitRaiseRatio`). A generic
+`limitPolicy` annotation replaces whatever a lower layer set per resource; a
+per-resource annotation beats a generic one in the same merged annotation set.
+An invalid value is dropped with a warning and the inherited policy stays in
+force; an invalid value in the chart config fails at startup (exit 2).
+
+A resource with no limit in the template (and none in the live CR for
+`raiseLimitsIfNeeded`) gets none: the policy never invents a limit, and there
+is nothing to clamp a request against.
+
+**How a kept limit reaches the pod.** The admission webhook replaces a
+container's whole `limits` sub-tree whenever the CR carries a non-empty one. So
+when every limit of a container is the template's own, the CR carries **no**
+`limits` at all and the pod keeps its template limits untouched. When any other
+limit is emitted (a computed limit on the other resource, or a raised one), the
+kept limit is **pinned**: emitted with the template's value, so the replace
+cannot drop it. The result, checked end to end in the QA suite: a limit present
+in the template is present on the admitted pod, and `limit >= request` holds on
+every container, under every policy.
+
+**Final clamp order** for one container (each step feeds the next; later steps
+win over earlier ones):
+
+1. Prometheus values, margins, multipliers, per-type floors and ceilings (steps 1-5).
+2. Limit policy, seed: a policy-managed limit starts from the pod's own limit instead of the computed one.
+3. OOM bump (`oomBumpFactor` x the limit that was killed), capped by `maxMemoryLimitMi`, then the sticky OOM floor.
+4. `growOnly` / `shrinkOnly` against the live CR.
+5. `maxChangePercent` against the live CR (else template).
+6. Minimum floors (`minCpuRequestM`, `minMemoryRequestMi`, `minCpuLimitM`, `minMemoryLimitMi`).
+7. **Limit policy, assert**: the limit of every policy-managed resource is set from the pod's limit (plus the OOM limit of step 3, if it survived step 4) and, for `keepLimits`, the request is clamped to it. This wins over the request floors and the change cap, because a request above its limit is rejected by the apiserver after the webhook has mutated the pod; a request lowered this way is logged (`[limit-policy]`).
+8. `limit >= request` for every container and policy (a limit below its request is raised to it).
+9. `emitCpuLimits: false` removes `limits.cpu`.
+
+Interplay worth knowing:
+
+- **OOM bumps still raise the memory limit under both non-compute policies** — relieving the OOM is the point of the bump. The bumped limit is recorded as the sticky `oom-floor`, so later syncs keep it (they do not fall back to the template limit), and `keepLimits` clamps the request to the bumped limit, not the template's. `shrinkOnly` still suppresses the bump with the existing `oom-bump-suppressed` warning.
+- **`emitCpuLimits: false` wins over a CPU policy**: the CPU limit (the template's included) is removed and no CPU request clamp applies, since no CPU limit is in force. A kept memory limit is pinned in that case so removing the CPU limit cannot drop it. To keep a template CPU limit, leave `emitCpuLimits: true`.
+- **`growOnly` / `shrinkOnly` / `maxChangePercent`** keep acting on requests. They cannot move a policy-managed limit away from the pod's limit, except `shrinkOnly` suppressing an OOM bump as above.
+- **`min*Limit*` / `max*Limit*` bounds** do not rewrite a limit the policy preserves; `maxCpuLimitM` / `maxMemoryLimitMi` only trim the *extra* headroom `limitRaiseRatio` adds, never below the request.
+- **Request floors vs `keepLimits`**: when `minMemoryRequestMi` (or the CPU floor) is above the kept limit, the limit wins and the request is lowered to it.
+- Only `cpu` and `memory` limits are managed; other keys in a template's `limits` (for example `ephemeral-storage`) are dropped whenever a CR emits any limit, as before.
+
 ---
 
 ## Write-back target
@@ -931,6 +991,9 @@ Every key in `config:` of [`values.yaml`](../charts/kube-resource-updater/values
 | `kube-resource-updater.maxChangePercent` | float | Per-sync change cap in percent of the current value; `0` disables. See [Guardrails](#guardrails) |
 | `kube-resource-updater.cooldownHours` | float | Minimum hours between non-OOM changes of this workload; `0` disables |
 | `kube-resource-updater.emitCpuLimits` | bool | `"false"` = never write `limits.cpu` (requests-only CPU) |
+| `kube-resource-updater.limitPolicy` | enum | `compute` \| `raiseLimitsIfNeeded` \| `keepLimits` for both resources. See [Limit policy](#step-7--limit-policy) |
+| `kube-resource-updater.cpuLimitPolicy` / `memoryLimitPolicy` | enum | Same, for one resource (beats `limitPolicy` in the same annotation set) |
+| `kube-resource-updater.limitRaiseRatio` | float | `raiseLimitsIfNeeded`: new limit = request × N when the request exceeds the limit (`1.0`–`10.0`, default `1.0`) |
 
 Unknown keys log a typo warning at sync time listing the known set. A malformed value (e.g. `oomBumpFactor: "yes"`) falls through to the next layer of the hierarchy rather than crashing.
 
@@ -979,7 +1042,7 @@ One install serves one cluster; per-namespace / per-workload tuning goes through
 | Config key | Env var (deprecated) | Default | Description |
 |---|---|---|---|
 | `prometheusUrl` | `PROMETHEUS_URL` | `""` | Prometheus base URL (required). |
-| `prometheusHeaders` | — | `{}` | Plain HTTP headers sent on every Prometheus call, e.g. `X-Scope-OrgID`. See [Authentication and multi-tenant headers](#authentication-and-multi-tenant-headers). |
+| `prometheusHeaders` | — | `{}` | Plain HTTP headers sent on every Prometheus call, e.g. `X-Tenant-Id`. See [Authentication and multi-tenant headers](#authentication-and-multi-tenant-headers). |
 | — | `PROMETHEUS_HEADERS` | unset | JSON object of extra headers whose value is secret (from a Secret via `prometheus.headersKey`); merged over `prometheusHeaders`. |
 | — | `PROMETHEUS_BEARER_TOKEN` | unset | Bearer token (from a Secret via `prometheus.bearerTokenKey`). Exclusive with basic auth. |
 | — | `PROMETHEUS_BASIC_AUTH_USERNAME` / `_PASSWORD` | unset | Basic auth (from a Secret via `prometheus.basicAuth*Key`). |
@@ -1061,6 +1124,9 @@ Held workloads keep the values already committed to their `ResourceOverride`; th
 | `maxChangePercent` | `MAX_CHANGE_PERCENT` | `0` | Each request/limit moves at most N% of its current value per sync. Baseline: the live CR; else the workload's pod-template value; else no clamp. OOM-driven memory growth (fresh bump or sticky floor) is exempt upward but still respects `maxMemoryLimitMi`; the max bounds win over the cap's lower edge. Per-workload override. |
 | `cooldownHours` | `COOLDOWN_HOURS` | `0` | A workload whose CR `last-changed` is younger than N hours keeps its current values (Prometheus is not queried for it); a fresh OOM still bumps memory on top. In gitops mode `last-changed` is the render time, not the merge time. Per-workload override. |
 | `emitCpuLimits` | `EMIT_CPU_LIMITS` | `true` | `false` never writes `limits.cpu` and drops one an existing CR carries on the next sync. The webhook replaces each patched container's `limits` with the CR's, so the pod ends up with no CPU limit (one from the workload spec is removed too) — keep `true` where a ResourceQuota requires `limits.cpu`. Per-workload override. |
+| `limitPolicy` | `LIMIT_POLICY` | `compute` | How limits are chosen: `compute` (Prometheus peak / multipliers), `raiseLimitsIfNeeded` (keep the pod's limit, raise it only when the request exceeds it), `keepLimits` (never emit a limit; clamp the request to the template limit). Per-workload override. See [Limit policy](#step-7--limit-policy). |
+| `cpuLimitPolicy` / `memoryLimitPolicy` | `CPU_LIMIT_POLICY` / `MEMORY_LIMIT_POLICY` | unset | Per-resource policy; unset inherits `limitPolicy`. Per-workload override. |
+| `limitRaiseRatio` | `LIMIT_RAISE_RATIO` | `1.0` | `raiseLimitsIfNeeded`: the raised limit is request × N (`1.0`–`10.0`). Per-workload override. |
 | `cronjob.suspend` (chart) | — | `false` | Kill switch: suspends the sync CronJob; the webhook keeps applying existing CRs. |
 
 ### Other
@@ -1345,7 +1411,7 @@ permission and no write access to any webhook configuration.
 
 | | `self` (default) | `existingSecret` |
 |---|---|---|
-| Certificate | Self-signed CA + serving cert generated by the in-process reconciler, 1 year, renewed 30 days ahead | Provided and renewed by you (cert-manager, an external-secrets operator syncing a corporate-PKI cert, ...) |
+| Certificate | Self-signed CA + serving cert generated by the in-process reconciler, 1 year, renewed 30 days ahead | Provided and renewed by you — any issuer that can produce a `kubernetes.io/tls` Secret (for example cert-manager, or a secret-sync operator publishing a corporate-PKI cert) |
 | Secret | Created and updated by the webhook | A `kubernetes.io/tls` Secret you provide (`tls.crt` + `tls.key`), mounted read-only |
 | `caBundle` | Patched on the MWC/VWC by the reconciler (templates render none) | Rendered by the chart from `webhook.tls.caBundle` on the MWC and, when enabled, the VWC |
 | Reconciler | Creates/patches Secret and caBundle | Makes **no** API call; only validates and watches the mounted files |
@@ -1370,7 +1436,7 @@ Requirements on the certificate: a DNS SAN `<webhook-service>.<namespace>.svc`
 (the apiserver dials that name; the webhook logs a warning at start-up and on
 rotation when it is absent), and `tls.crt` carrying the full chain. The Secret
 must exist before the webhook pod can start (the volume is mandatory) — with
-cert-manager, create the `Certificate` in the same release or an earlier sync
+an issuer driven by a custom resource (cert-manager's `Certificate`, for example), create that resource in the same release or an earlier sync
 wave.
 
 **Rotation.** kubelet refreshes a mounted Secret volume on its own (typically

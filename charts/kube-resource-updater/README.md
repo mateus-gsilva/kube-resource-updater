@@ -174,6 +174,10 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`. Every
 | `config.emitCpuLimits` | Write limits.cpu into the CR (false = requests-only CPU) | `true` |
 | `config.maxChangePercent` | Max % a value may move per sync vs its current value (0 = disabled) | `0` |
 | `config.cooldownHours` | Minimum hours between non-OOM changes of one workload (0 = disabled) | `0` |
+| `config.limitPolicy` | Limit policy for cpu and memory: "compute" \| "raiseLimitsIfNeeded" \| "keepLimits" | `compute` |
+| `config.cpuLimitPolicy` | Per-resource override of limitPolicy for cpu ("" inherits) | `""` |
+| `config.memoryLimitPolicy` | Per-resource override of limitPolicy for memory ("" inherits) | `""` |
+| `config.limitRaiseRatio` | raiseLimitsIfNeeded: the raised limit is request x N (1.0 = the request itself; range 1.0-10.0) | `1.0` |
 | `config.oomDetectionEnabled` | Detect OOMKilled and bump memory at sync time | `true` |
 | `config.oomBumpFactor` | Multiplier on the limit at OOM time (1.5 = +50% headroom). Bumped value also stamped as the CR's `oom-floor` annotation. | `1.5` |
 | `config.oomFloorEnabled` | Make OOM bumps sticky via `oom-floor.<container>` annotation | `true` |
@@ -185,7 +189,7 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`. Every
 | `config.crWriteback.branch` | Branch within crWriteback.repoUrl (defaults to "main") | `main` |
 | `config.crWriteback.path` | In-repo directory where files land (REQUIRED in gitops mode) | `""` |
 | `config.prometheusUrl` | Prometheus URL (REQUIRED when cronjob.enabled) | `""` |
-| `config.prometheusHeaders` | Plain (non-secret) HTTP headers sent with every Prometheus request, e.g. X-Scope-OrgID | `{}` |
+| `config.prometheusHeaders` | Plain (non-secret) HTTP headers sent with every Prometheus request, e.g. X-Tenant-Id | `{}` |
 | `config.prometheusSanityQuery` | PromQL that must return at least one series before a sync runs ("" disables the check) | `count(up)` |
 | `config.gitlabUsername` | DEPRECATED — use git.username instead. Kept as a config-file alias so existing ConfigMaps that carry `gitlabUsername:` continue to work without operator action. The Python side reads git.username first, falls back to gitlabUsername. | `""` |
 | `config.mr.assignees` | Comma-separated GitLab usernames to assign on MR open | `""` |
