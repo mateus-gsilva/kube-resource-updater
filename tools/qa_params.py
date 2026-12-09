@@ -120,6 +120,7 @@ Run:
 #   section_review_fix_1_ratio_and_workload_isolation  Review fix 1 — limitRaiseRatio hardening + per-workload error isolation
 #   section_review_fix_2_oom_bump_alignment        Review fix 2 — OOM bump target rounded up to a whole Mi
 #   section_review_fix_3_secret_hygiene            Review fix 3 — Prometheus credential validation + exception sanitising
+#   section_review_fix_4_6_prometheus_wire         Review fixes 4-6 — header schema, redirects, basic-auth strip, Authorization
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -10762,7 +10763,7 @@ def section_health_gate() -> None:
         def json(self) -> dict:
             return {"data": {"result": [{"value": [0, "7"]}]}}
 
-    def _fake_get(url, params=None, timeout=None):
+    def _fake_get(url, params=None, timeout=None, **_kw):
         captured.append((params or {}).get("query", ""))
         return _Resp()
 
@@ -12716,7 +12717,7 @@ def section_restart_query_retry() -> None:
     def _seq(*items):
         it = iter(items)
 
-        def _get(url, params=None, timeout=None):
+        def _get(url, params=None, timeout=None, **_kw):
             v = next(it)
             if isinstance(v, Exception):
                 raise v
@@ -13909,6 +13910,130 @@ def section_review_fix_3_secret_hygiene() -> None:
     _check("[check-prometheus] invalid headers rejected before any request", (rc, cc.called), (("exit", 2), False))
 
 
+def section_review_fix_4_6_prometheus_wire() -> None:
+    """Review fixes 4-6 + minor: string-only header values (chart), no redirects
+    (custom headers must not follow a 3xx to another host), stripped basic-auth
+    secrets, and no Authorization in the plain ConfigMap map."""
+    _section("Review fixes 4-6 — header schema, redirects, basic-auth strip, Authorization")
+
+    import json as _json
+    import shutil
+    import subprocess
+    import tempfile
+    import src.prometheus as _prom
+    from src.config import Config as _Config
+
+    # ── 4: chart schema — string-only header values ──────────────────────
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if helm and os.path.isdir(chart_dir):
+        def _tpl(values_yaml):
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+                f.write(values_yaml)
+                path = f.name
+            try:
+                r = subprocess.run([helm, "template", "kru", chart_dir, "-f", path,
+                                    "--set", "config.prometheusUrl=http://p:9090",
+                                    "--set", "config.writebackMode=direct",
+                                    "--show-only", "templates/configmap.yaml"],
+                                   capture_output=True, text=True)
+            finally:
+                os.unlink(path)
+            return r.returncode, r.stdout + r.stderr
+        rc, out = _tpl("config:\n  prometheusHeaders:\n    X-Tenant-Id: \"0042\"\n")
+        _check("[schema] quoted numeric-looking id renders verbatim", (rc, 'X-Tenant-Id: "0042"' in out), (0, True))
+        rc, out = _tpl("config:\n  prometheusHeaders:\n    X-Tenant-Id: 0042\n")
+        _check("[schema] unquoted 0042 (YAML reads it as octal 34) is rejected, not silently mangled", rc != 0, True)
+        rc, out = _tpl("config:\n  prometheusHeaders:\n    X-Tenant-Id: 42\n")
+        _check("[schema] unquoted integer header value rejected", rc != 0, True)
+    else:
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable")
+
+    # ── 5: no redirect following ─────────────────────────────────────────
+    def _resp(status=200, location=None, result=None):
+        m = MagicMock()
+        m.status_code = status
+        m.ok = 200 <= status < 300
+        m.is_redirect = 300 <= status < 400
+        m.headers = {"Location": location} if location else {}
+        m.json.return_value = {"data": {"result": result if result is not None else [{"value": [0, "1"]}]}}
+        return m
+
+    def _clear():
+        for c in (_prom._cache, _prom._mem_cache, _prom._req_cpu_cache, _prom._req_mem_cache,
+                  _prom._restart_cache, _prom._sample_count_cache, _prom._scrape_interval_cache):
+            c.clear()
+        _prom._restart_status.clear()
+
+    seen = []
+
+    def _rec(url, params=None, timeout=None, **kw):
+        seen.append(kw)
+        if "/targets" in url:
+            return _resp()
+        return _resp()
+    _prom.configure_request_auth(headers={"X-Api-Key": "key-123456"})
+    _clear()
+    u = "http://prom-redir:9090"
+    with patch("src.prometheus.requests.get", side_effect=_rec):
+        _prom.detect_scrape_interval(u)
+        _prom.query_cpu_max_m(u, "ns", "c", "w", "7d", "15s")
+        _prom.query_memory_max_bytes(u, "ns", "c", "w", "7d")
+        _prom.query_cpu_request_m(u, "ns", "c", "w", 0.9, "3d")
+        _prom.query_mem_request_bytes(u, "ns", "c", "w", 0.9, "8d")
+        _prom.query_restart_count(u, "ns", "c", "w", "8d")
+        _prom.query_cpu_sample_count(u, "ns", "c", "w", "3d")
+        _prom.query_mem_sample_count(u, "ns", "c", "w", "8d")
+        _prom.check_connectivity(u)
+        _prom.check_data_access(u)
+    _check("[redirect] every Prometheus call (incl. scrape-interval, connectivity, sanity) sets allow_redirects=False",
+           len(seen) >= 12 and all(k.get("allow_redirects") is False for k in seen), True)
+
+    with patch("src.prometheus.requests.get", return_value=_resp(302, "https://other.example.com/prom")):
+        ok, detail = _prom.check_data_access("http://prom-redir:9090")
+        st = _prom.check_connectivity("http://prom-redir:9090")
+    _check("[redirect] 3xx → clear error naming the host and the fix",
+           (ok, "other.example.com" in detail, "prometheusUrl" in detail), (False, True, True))
+    _check("[redirect] check-prometheus does not report OK on a redirect", st.startswith("OK"), False)
+    _clear()
+    with patch("src.prometheus.requests.get", return_value=_resp(301, "https://u:pw@other.example.com/x")) as g:
+        val = _prom.query_memory_max_bytes("http://prom-redir2:9090", "ns", "c", "w", "7d")
+    _check("[redirect] a redirected query yields no value (and never follows)", (val, g.call_count), (None, 1))
+    _prom.configure_request_auth()
+
+    # ── 6 + minor: config parsing ────────────────────────────────────────
+    def _load(cm, env):
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write("config:\n  prometheusUrl: http://p:9090\n" + cm)
+            path = f.name
+        try:
+            with patch.dict(os.environ, env, clear=False):
+                c = _Config.from_file(path)
+        finally:
+            os.unlink(path)
+        c.create_mr = False
+        c.git_token = "t"
+        c.cr_writeback = CrWritebackConfig(repo_url="https://x", path="o")
+        return c
+
+    def _exit(c):
+        try:
+            c.validate()
+            return None
+        except SystemExit as exc:
+            return exc.code
+
+    c = _load("", {"PROMETHEUS_BASIC_AUTH_USERNAME": "svc\n", "PROMETHEUS_BASIC_AUTH_PASSWORD": "pw\r\n"})
+    _check("[basic-strip] username/password from a Secret are stripped like the bearer token",
+           (c.prometheus_basic_username, c.prometheus_basic_password), ("svc", "pw"))
+    _check("[basic-strip] the stripped pair validates", _exit(c), None)
+    for name in ("Authorization", "authorization", "AUTHORIZATION"):
+        c = _load(f"  prometheusHeaders:\n    {name}: Bearer x\n", {})
+        _check(f"[authz] {name} in config.prometheusHeaders rejected (credentials only via Secret)", _exit(c), 2)
+    c = _load("", {"PROMETHEUS_HEADERS": _json.dumps({"Authorization": "Bearer from-secret"})})
+    _check("[authz] a Secret-sourced Authorization header is still allowed", _exit(c), None)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -14287,6 +14412,7 @@ def main() -> int:
     section_review_fix_1_ratio_and_workload_isolation()
     section_review_fix_2_oom_bump_alignment()
     section_review_fix_3_secret_hygiene()
+    section_review_fix_4_6_prometheus_wire()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

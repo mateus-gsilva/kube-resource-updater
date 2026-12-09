@@ -90,6 +90,34 @@ def _safe_exc(exc: BaseException) -> str:
     return _URL_USERINFO_RE.sub(r"\1[redacted]@", text)
 
 
+class PrometheusRedirect(Exception):
+    """The Prometheus URL answered with a 3xx; never followed (see `_get`)."""
+
+
+def _get(url: str, **kw):
+    """`requests.get` with the configured headers/auth and NO redirect following.
+
+    Following a redirect would replay the custom headers (a tenant id, an API
+    key) to whatever host the server names — possibly another origin. A 3xx is
+    turned into an explicit error naming only the target host.
+    """
+    resp = requests.get(url, allow_redirects=False, **_http_kwargs(), **kw)
+    status = getattr(resp, "status_code", None)
+    if isinstance(status, int) and 300 <= status < 400:
+        from urllib.parse import urlparse
+        loc = ""
+        try:
+            loc = (resp.headers or {}).get("Location", "") or ""
+        except Exception:  # noqa: BLE001
+            pass
+        host = urlparse(loc).hostname or "another location"
+        raise PrometheusRedirect(
+            f"Prometheus URL redirects to {host}; point prometheusUrl at the final URL "
+            f"(redirects are not followed so request headers are never replayed elsewhere)"
+        )
+    return resp
+
+
 def _http_kwargs() -> dict:
     """Extra `requests.get` kwargs; empty when nothing is configured."""
     kw: dict = {}
@@ -280,11 +308,10 @@ def _detect_scrape_interval_uncached(prometheus_url: str) -> str:
 
     # --- Primary: /api/v1/targets, filter metrics_path ending /cadvisor ---
     try:
-        resp = requests.get(
+        resp = _get(
             f"{prometheus_url}/api/v1/targets",
             params={"state": "active"},
             timeout=15,
-            **_http_kwargs(),
         )
         if resp.ok:
             active = resp.json().get("data", {}).get("activeTargets", [])
@@ -316,7 +343,7 @@ def _detect_scrape_interval_uncached(prometheus_url: str) -> str:
 
     # --- Fallback: global.scrape_interval from /api/v1/status/config YAML ---
     try:
-        resp = requests.get(f"{prometheus_url}/api/v1/status/config", timeout=10, **_http_kwargs())
+        resp = _get(f"{prometheus_url}/api/v1/status/config", timeout=10)
         if resp.ok:
             yaml_str = resp.json().get("data", {}).get("yaml", "")
             m = re.search(
@@ -391,7 +418,7 @@ def query_cpu_max_m(
         f"[{window}:{step}])"
     )
     try:
-        resp = requests.get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30, **_http_kwargs())
+        resp = _get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
         resp.raise_for_status()
         results = resp.json().get("data", {}).get("result", [])
         if not results:
@@ -437,7 +464,7 @@ def query_memory_max_bytes(
         f'{{namespace="{ns_e}",container="{c_e}"{pod_filter}}}[{window}])'
     )
     try:
-        resp = requests.get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30, **_http_kwargs())
+        resp = _get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
         resp.raise_for_status()
         results = resp.json().get("data", {}).get("result", [])
         if not results:
@@ -496,7 +523,7 @@ def query_cpu_request_m(
         f")[{window}:1m])"
     )
     try:
-        resp = requests.get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30, **_http_kwargs())
+        resp = _get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
         resp.raise_for_status()
         results = resp.json().get("data", {}).get("result", [])
         if not results:
@@ -545,7 +572,7 @@ def query_mem_request_bytes(
         f")[{window}:5m])"
     )
     try:
-        resp = requests.get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30, **_http_kwargs())
+        resp = _get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
         resp.raise_for_status()
         results = resp.json().get("data", {}).get("result", [])
         if not results:
@@ -609,7 +636,7 @@ def query_restart_count(
     last_exc: Exception | None = None
     for _attempt in range(2):
         try:
-            resp = requests.get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30, **_http_kwargs())
+            resp = _get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
             resp.raise_for_status()
             results = resp.json().get("data", {}).get("result", [])
         except Exception as exc:
@@ -725,7 +752,7 @@ def _run_sample_count_query(
     already skips it — the coverage gate does not need to duplicate that.
     """
     try:
-        resp = requests.get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30, **_http_kwargs())
+        resp = _get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
         resp.raise_for_status()
         results = resp.json().get("data", {}).get("result", [])
         if not results:
@@ -811,8 +838,7 @@ def check_data_access(url: str, query: str = DEFAULT_SANITY_QUERY) -> tuple[bool
     if not query:
         return True, "disabled"
     try:
-        resp = requests.get(f"{url}/api/v1/query", params={"query": query},
-                            timeout=30, **_http_kwargs())
+        resp = _get(f"{url}/api/v1/query", params={"query": query}, timeout=30)
     except Exception as exc:
         return False, f"{query!r} could not be queried: {_safe_exc(exc)}"
     if resp.status_code in (401, 403):
@@ -844,7 +870,7 @@ def check_connectivity(url: str, sanity_query: str = DEFAULT_SANITY_QUERY) -> st
     if not url:
         return "no URL configured"
     try:
-        resp = requests.get(f"{url}/api/v1/status/buildinfo", timeout=10, **_http_kwargs())
+        resp = _get(f"{url}/api/v1/status/buildinfo", timeout=10)
         if not resp.ok:
             return f"HTTP {resp.status_code}"
         version = resp.json().get("data", {}).get("version", "?")
