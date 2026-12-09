@@ -68,6 +68,11 @@ bad entry. The webhook now exits at start on an invalid entry (only these lists 
 checked, since a webhook-only install has no git or Prometheus settings), and `[` / `]`
 are rejected explicitly: character classes are not supported.
 
+**Fixed — autoRollout respects the namespace policy.** A `ResourceOverride` change in a
+namespace the policy does not select (an excluded namespace, or one removed from the
+lists, whose CR was still around) could still restart workloads. The rollout trigger now
+checks the same policy as admission.
+
 **Docs — install from Git.** README section "Install from Git": Argo CD
 (multi-source `Application` with a `$values` file ref), Flux (`GitRepository` +
 `HelmRelease`) and plain `helm install` from a checkout, all pinned to a release

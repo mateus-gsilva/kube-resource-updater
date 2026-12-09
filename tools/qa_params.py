@@ -123,6 +123,7 @@ Run:
 #   section_namespace_policy_edges                 namespace policy — empty annotation is unset
 #   section_release_namespace_never_managed        release namespace — never managed, even when annotated
 #   section_webhook_validates_namespace_config     webhook — namespace selection validated at start
+#   section_rollout_respects_namespace_policy      autoRollout — gated on the shared namespace policy
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13564,6 +13565,49 @@ def section_webhook_validates_namespace_config() -> None:
     _check("[webhook-validate] cmd_webhook exits before serving on a bad list", (exited, ran), (True, []))
 
 
+def section_rollout_respects_namespace_policy() -> None:
+    """A CR in a namespace the policy does not select must not trigger a
+    restart (the CR may still exist, e.g. left over after an exclude)."""
+    _section("autoRollout — gated on the shared namespace policy")
+
+    from src.namespaces import NamespacePolicy
+    from src.webhook_cache import ContainerOverride, NamespaceCache, ResourceOverride
+    from src.webhook_rollout import RolloutTrigger
+
+    def _ro(ns, cpu):
+        return ResourceOverride(
+            namespace=ns, name="api", selector_match_labels={"app": "api"},
+            containers=(ContainerOverride(name="main", requests={"cpu": cpu}, limits={}),))
+
+    def _trigger(policy):
+        apps = MagicMock()
+        d = MagicMock()
+        d.metadata.name = "api"
+        d.metadata.annotations = {"kube-resource-updater.autoRollout": "true"}
+        d.spec.template.metadata.labels = {"app": "api"}
+        apps.list_namespaced_deployment.return_value = MagicMock(items=[d])
+        apps.list_namespaced_stateful_set.return_value = MagicMock(items=[])
+        apps.list_namespaced_daemon_set.return_value = MagicMock(items=[])
+        cache = NamespaceCache(api=None, policy=policy)  # type: ignore[arg-type]
+        cache._namespaces = {"apps": {}, "vault": {}}
+        return RolloutTrigger(apps_api=apps, ns_cache=cache, helm_default_enabled=False,
+                              debounce_seconds=999), apps
+
+    pol = NamespacePolicy(include=("apps", "vault"), exclude=("vault",))
+    t, apps = _trigger(pol)
+    t.handle_event("ADDED", _ro("vault", "100m"), None)
+    t.handle_event("MODIFIED", _ro("vault", "200m"), _ro("vault", "100m"))
+    _check("[rollout-policy] excluded namespace: no workload lookup, nothing scheduled",
+           (apps.list_namespaced_deployment.called, len(t._pending)), (False, 0))
+    t.handle_event("ADDED", _ro("apps", "100m"), None)
+    t.handle_event("MODIFIED", _ro("apps", "200m"), _ro("apps", "100m"))
+    _check("[rollout-policy] selected namespace still schedules a restart", len(t._pending), 1)
+    t2, apps2 = _trigger(NamespacePolicy())     # annotation-only: neither namespace annotated
+    t2.handle_event("MODIFIED", _ro("apps", "200m"), _ro("apps", "100m"))
+    _check("[rollout-policy] unselected (not annotated, not listed) namespace: no restart",
+           len(t2._pending), 0)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -13945,6 +13989,7 @@ def main() -> int:
     section_namespace_policy_edges()
     section_release_namespace_never_managed()
     section_webhook_validates_namespace_config()
+    section_rollout_respects_namespace_policy()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

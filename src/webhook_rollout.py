@@ -177,6 +177,7 @@ class RolloutTrigger:
           - event isn't ADDED/MODIFIED (DELETED cancels pending entries);
           - resource values didn't actually change vs the previous
             cached version (same container set + same requests/limits);
+          - the namespace is not selected by the namespace policy;
           - selector matches no workload in the namespace;
           - the resolved hierarchy says auto-rollout is off for the
             target workload.
@@ -212,6 +213,15 @@ class RolloutTrigger:
         if baseline is not None and baseline == signature:
             _log.debug(
                 "[rollout] %s/%s: resources unchanged vs last-known state, skip",
+                ro.namespace, ro.name,
+            )
+            return
+
+        # Same namespace policy the admission path uses: a CR left in a namespace
+        # the policy does not (or no longer) select must not restart workloads.
+        if not self._ns_cache.is_enabled(ro.namespace):
+            _log.debug(
+                "[rollout] %s/%s: namespace not selected by the namespace policy, skip",
                 ro.namespace, ro.name,
             )
             return
