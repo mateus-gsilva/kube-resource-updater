@@ -134,6 +134,11 @@ def _merge_prometheus_headers(cm_headers, env_json: str) -> "tuple[dict[str, str
     if cm_headers:
         if isinstance(cm_headers, dict):
             merged.update({str(k): str(v) for k, v in cm_headers.items()})
+            if any(str(k).lower() == "authorization" for k in cm_headers):
+                errors.append(
+                    "config.prometheusHeaders must not set Authorization — credentials come "
+                    "only from a Secret (prometheus.bearerTokenKey / basicAuth*Key / headersKey)"
+                )
         else:
             errors.append("config.prometheusHeaders must be a map of header name to value")
     if env_json and env_json.strip():
@@ -157,8 +162,10 @@ def _prometheus_access_kwargs(cm_headers, sanity_query) -> dict:
     return dict(
         prometheus_headers=headers,
         prometheus_bearer_token=os.environ.get("PROMETHEUS_BEARER_TOKEN", "").strip(),
-        prometheus_basic_username=os.environ.get("PROMETHEUS_BASIC_AUTH_USERNAME", ""),
-        prometheus_basic_password=os.environ.get("PROMETHEUS_BASIC_AUTH_PASSWORD", ""),
+        # Stripped like the bearer token: Secrets made with --from-file carry a
+        # trailing newline that would otherwise corrupt the credential.
+        prometheus_basic_username=os.environ.get("PROMETHEUS_BASIC_AUTH_USERNAME", "").strip(),
+        prometheus_basic_password=os.environ.get("PROMETHEUS_BASIC_AUTH_PASSWORD", "").strip(),
         # None (key absent) keeps the default; an explicit "" disables the guard.
         prometheus_sanity_query=("count(up)" if sanity_query is None else str(sanity_query).strip()),
         prometheus_auth_errors=errors,

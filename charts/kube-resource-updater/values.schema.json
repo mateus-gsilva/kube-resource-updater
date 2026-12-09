@@ -125,7 +125,7 @@
         "prometheusUrl": { "type": "string" },
         "prometheusHeaders": {
           "type": "object",
-          "additionalProperties": { "type": ["string", "number"] }
+          "additionalProperties": { "type": "string" }
         },
         "prometheusSanityQuery": { "type": "string" },
         "gitlabUsername": { "type": "string" },
