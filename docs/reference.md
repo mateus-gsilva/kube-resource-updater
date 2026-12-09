@@ -2041,6 +2041,25 @@ ingests OTLP metrics. Bounds: exports time out after 5 s
 (`observability.otel.timeoutMs`), and the final flush of a sync is limited to
 `KRU_TELEMETRY_FLUSH_TIMEOUT_SECONDS` (default 5).
 
+A collector that is down (scaled to zero at night, say) is not an error of this
+tool, so it never logs one. The OpenTelemetry SDK reports a failed export
+through its own loggers at `ERROR` and `WARNING` on every attempt; those records
+are moved to `DEBUG` (visible with `LOG_LEVEL=DEBUG`) and replaced by **one**
+`WARNING` per sync run, at the end:
+
+```
+WARNING [telemetry] traces not exported: collector http://otel-collector:4318 unreachable (1 batch dropped)
+```
+
+It names the signals (`traces`, `metrics` or `traces and metrics`), the collector's
+`scheme://host:port` and the number of dropped batches. A collector that answers but
+refuses the export reports `returned HTTP 401` (a wrong tenant header or token)
+instead of `unreachable`. It never carries a header, a credential or a URL path or
+query. The webhook, which runs for weeks, logs it when the first export fails and
+then at most once per hour, counting the drops since the last line, and once more at
+shutdown if drops are pending and an hour has passed. A log alert keyed on `ERROR`
+therefore stays quiet while the collector is down.
+
 With `networkPolicy.allowExternalEgress: false`, allow the collector and the
 Pushgateway through `networkPolicy.extraEgress`.
 
