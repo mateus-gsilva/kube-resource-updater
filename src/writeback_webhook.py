@@ -318,6 +318,7 @@ def write_back_webhook_all(
         hpa_lookup=hpa_lookup,
         hpa_failed_namespaces=hpa_failed_namespaces,
     )
+    _log_hpa_manual_summary(entries)
     if held_report:
         _log.warning(
             "[health] %d container(s) across %d workload(s) held back this sync — "
@@ -418,6 +419,7 @@ def _build_entries(
     health_gate_lookup: dict[tuple[str, str], bool] | None = None,
     hpa_lookup: dict | None = None,
     hpa_failed_namespaces: set[str] | None = None,
+    pod_requests_lookup: dict | None = None,
 ) -> tuple[list[WebhookEntry], list[HeldContainer]]:
     """Compute every CR's container payload from per-workload Config.
 
@@ -540,6 +542,8 @@ def _build_entries(
             oom_memory_up=bool(wl_events) or any(
                 k.startswith(OOM_FLOOR_PREFIX) for k in oom_annotations),
             autoscalers=autoscalers, failed_namespaces=hpa_failed,
+            pod_requests=(pod_requests_lookup or {}).get((rec.namespace, rec.target_name))
+            if pod_requests_lookup is not None else None,
         )
         out.append(WebhookEntry(
             namespace=rec.namespace,
@@ -564,26 +568,44 @@ def _build_entries(
     return out, held_report
 
 
-def _hpa_container_states(rec, payload: list[dict], prev_res: dict) -> list:
+def _hpa_container_states(rec, payload: list[dict], prev_res: dict, pod_requests: dict | None = None) -> list:
     """Per-container inputs for the HPA planner, in canonical units: what pods
-    run with today (live CR, else the pod template), what the pipeline just
-    recommended, and the usage the recommendation was built from."""
+    run with today, what the pipeline just recommended, the usage the
+    recommendation was built from, and the value to hold a request at.
+
+    With `pod_requests` (the requests of a running pod, `{container: {cpu,
+    memory}}`) the baseline is what that pod actually runs with, and a
+    container the workload spec does not list — one injected at admission —
+    is included, because the autoscaler's utilization is computed over every
+    container of the pod. Without it the baseline is the live CR, else the
+    pod template.
+    """
     by_name = {p["name"]: p for p in payload}
+
+    def _canon(cpu, mem):
+        return {"cpu": (_parse_cpu_m(cpu) or None) if cpu else None,
+                "memory": (_parse_memory_bytes(mem) or None) if mem else None}
+
     states = []
+    seen = set()
     for c in rec.containers:
+        seen.add(c.container_name)
         live = (prev_res.get(c.container_name) or {}).get("requests") or {}
         tmpl = (c.template_resources or {}).get("requests") or {}
         now = (by_name.get(c.container_name) or {}).get("requests") or {}
-        baseline_cpu = live.get("cpu") or tmpl.get("cpu")
-        baseline_mem = live.get("memory") or tmpl.get("memory")
+        held = _canon(live.get("cpu") or tmpl.get("cpu"), live.get("memory") or tmpl.get("memory"))
+        running = (pod_requests or {}).get(c.container_name)
+        baseline = ({r: (running.get(r) or held[r]) for r in ("cpu", "memory")}
+                    if running is not None else dict(held))
         states.append(_hpa.ContainerState(
-            name=c.container_name,
-            baseline={"cpu": (_parse_cpu_m(baseline_cpu) or None) if baseline_cpu else None,
-                      "memory": (_parse_memory_bytes(baseline_mem) or None) if baseline_mem else None},
+            name=c.container_name, baseline=baseline, held=held,
             new={"cpu": _parse_cpu_m(now["cpu"]) if "cpu" in now else None,
                  "memory": _parse_memory_bytes(now["memory"]) if "memory" in now else None},
             usage={"cpu": c.observed_cpu_m, "memory": c.observed_memory_bytes},
         ))
+    for name, req in (pod_requests or {}).items():
+        if name not in seen:
+            states.append(_hpa.ContainerState(name=name, baseline=dict(req), held=dict(req)))
     return states
 
 
@@ -611,73 +633,12 @@ def _hpa_settle_container(entry: dict, bounds: ResourceBounds) -> dict:
     return out
 
 
-def _apply_hpa(
-    rec, cfg: Config, payload: list[dict], *,
-    oom_state: dict | None, oom_memory_up: bool, autoscalers: dict, failed_namespaces: set[str],
-) -> tuple[list[dict], dict | None, list, dict]:
-    """HPA-aware step: `(payload, spec.hpa block | None, per-metric plans, CR annotations)`.
-
-    Runs after every other pipeline step. It may move a request (the
-    `preserve` modes, the idle-HPA headroom rule, `hpaSkipScaledResources`),
-    then the hard invariants run again and the targets are derived from the
-    requests that actually end up in the CR.
-
-    When the autoscalers cannot be known (discovery failed for the namespace,
-    two autoscalers claim the workload, the effective bounds contradict each
-    other) the CR's existing `spec.hpa` is carried forward unchanged rather
-    than dropped: dropping it would revert the autoscaler at its next
-    admission and silently move the scale point.
-    """
-    rc = cfg.resource
-    who = f"{rec.namespace}/{rec.target_name}"
-    live_hpa = (oom_state or {}).get("hpa") or None
-    live_anns = (oom_state or {}).get("annotations") or {}
-    carried = ({_hpa.HPA_ANCHOR_ANNOTATION: live_anns[_hpa.HPA_ANCHOR_ANNOTATION]}
-               if _hpa.HPA_ANCHOR_ANNOTATION in live_anns else {})
-    if rc.hpa_mode == _hpa.IGNORE:
-        return payload, None, [], {}
-    if rec.namespace in failed_namespaces:
-        return payload, live_hpa, [], carried
-    if rc.hpa_target_min > rc.hpa_target_max:
-        _log.warning(
-            "  [hpa] %s: effective hpaTargetMin (%d) > hpaTargetMax (%d) after the "
-            "helm<ns<workload merge — HPA handling skipped for this workload; fix the "
-            "conflicting annotation", who, rc.hpa_target_min, rc.hpa_target_max)
-        return payload, live_hpa, [], carried
-    found = autoscalers.get((rec.namespace, rec.target_kind, rec.target_name)) or []
-    # An HPA another controller generates is rewritten by its owner, so a
-    # target cannot be adjusted on it; that needs the owner's adapter
-    # (config.hpaAdapters). Say so instead of sizing around it silently.
-    owned = [a for a in found if a.owner]
-    for a in owned:
-        _log.warning(
-            "  [hpa] %s: HPA %s is generated by %s/%s — its target cannot be adjusted on the "
-            "HPA itself. Enable the matching scaler adapter in config.hpaAdapters, or its "
-            "scale point moves with every request change", who, a.name, *a.owner)
-    found = [a for a in found if not a.owner]
-    if not found:
-        return payload, None, [], {}
-    if len(found) > 1:
-        _log.warning(
-            "  [hpa] %s: more than one autoscaler targets this workload (%s) — not adjusting "
-            "any target; keep one autoscaler per workload", who,
-            ", ".join(f"{a.kind}/{a.name}" for a in found))
-        return payload, None, [], {}
-    a = found[0]
-    if not a.metrics:
-        return payload, None, [], {}
-
-    prev_res = (oom_state or {}).get("containers") or {}
-    states = _hpa_container_states(rec, payload, prev_res)
-    plan = _hpa.plan_autoscaler(a, states, rc, cr_hpa=live_hpa,
-                                anchors=_hpa.parse_anchor(live_anns), oom_memory_up=oom_memory_up)
-
-    bounds = ResourceBounds.from_config(
-        cpu_cap_mult=rc.cpu_limit_multiplier, mem_cap_mult=rc.memory_limit_multiplier,
-        min_cpu_limit_m=cfg.min_cpu_limit_m, min_memory_limit_mi=cfg.min_memory_limit_mi, rc=rc)
+def _hpa_apply_moves(payload: list[dict], moves: dict, bounds: ResourceBounds) -> list[dict]:
+    """Apply `{container: {resource: value | None}}` request moves to the
+    payload (None drops the request) and re-settle the hard invariants."""
     new_payload: list[dict] = []
     for entry in payload:
-        moved = plan.requests.get(entry["name"])
+        moved = moves.get(entry["name"])
         if moved:
             entry = {**entry, "requests": dict(entry.get("requests") or {})}
             for resource, value in moved.items():
@@ -691,6 +652,141 @@ def _apply_hpa(
             if not entry.get("requests") and not entry.get("limits") and "limits" not in entry:
                 continue
         new_payload.append(entry)
+    return new_payload
+
+
+def _hpa_query_usage(cfg, rec, container: str, resource: str) -> int | None:
+    """Observed usage of one container at the request percentile / window
+    (margin not applied), for a container the recommendation did not cover
+    (a skipped or injected one). None when it cannot be read."""
+    if not cfg.prometheus_url:
+        return None
+    from src.prometheus import query_cpu_request_m, query_mem_request_bytes
+    rc = cfg.resource
+    try:
+        if resource == "cpu":
+            v = query_cpu_request_m(cfg.prometheus_url, rec.namespace, container, rec.target_name,
+                                    rc.cpu_percentile, rc.cpu_request_window)
+        else:
+            v = query_mem_request_bytes(cfg.prometheus_url, rec.namespace, container, rec.target_name,
+                                        rc.mem_percentile, rc.mem_request_window)
+    except Exception:
+        return None
+    return round(v) if v is not None else None
+
+
+def _log_hpa_manual_summary(entries: list) -> None:
+    """ONE warning per run listing the autoscaler targets that must change but
+    that the webhook does not apply (`webhook.hpa.enabled` off)."""
+    rows = [f"{e.namespace}/{e.cr_name} {mp.autoscaler_kind}/{mp.autoscaler_name} {mp.resource} "
+            f"{mp.live_target}% -> {mp.new_target}%"
+            for e in entries if not e.hpa_webhook
+            for mp in e.hpa_report if mp.needs_autoscaler_change]
+    if not rows:
+        return
+    shown = "; ".join(rows[:20]) + (f"; +{len(rows) - 20} more" if len(rows) > 20 else "")
+    _log.warning(
+        "[hpa] %d autoscaler target(s) must change to keep the scale point but webhook.hpa.enabled "
+        "is false, so they are NOT applied — set them by hand (the MR description lists them): %s",
+        len(rows), shown, extra={"status": "hpa-not-applied", "count": len(rows)})
+
+
+# Autoscalers already reported as static (minReplicas == maxReplicas) this run.
+_HPA_STATIC_LOGGED: set[tuple] = set()
+
+
+def _apply_hpa(
+    rec, cfg: Config, payload: list[dict], *,
+    oom_state: dict | None, oom_memory_up: bool, autoscalers: dict, failed_namespaces: set[str],
+    pod_requests: dict | None = None,
+) -> tuple[list[dict], dict | None, list, dict]:
+    """HPA-aware step: `(payload, spec.hpa block | None, per-metric plans, CR annotations)`.
+
+    Runs after every other pipeline step. It may move a request (the
+    `preserve` modes, the idle-HPA headroom rule, `hpaSkipScaledResources`),
+    then the hard invariants run again and the targets are derived from the
+    requests that actually end up in the CR.
+
+    When the autoscaler state is **unknown or ambiguous** — discovery failed or
+    was not permitted (403 is unknown, not absent), two autoscalers claim the
+    workload, an autoscaler is generated by a scaler with no working adapter,
+    the effective bounds contradict each other — the target cannot be kept in
+    step, so the resources the autoscaler scales on are **held** at the live CR
+    values (the pod template's when there is no CR) and the CR's `spec.hpa`
+    and anchor are carried forward unchanged. One WARNING per workload names
+    the reason. Dropping the section would revert the autoscaler at its next
+    admission; rightsizing without it would silently move the scale point.
+    """
+    rc = cfg.resource
+    who = f"{rec.namespace}/{rec.target_name}"
+    live_hpa = (oom_state or {}).get("hpa") or None
+    live_anns = (oom_state or {}).get("annotations") or {}
+    carried = ({_hpa.HPA_ANCHOR_ANNOTATION: live_anns[_hpa.HPA_ANCHOR_ANNOTATION]}
+               if _hpa.HPA_ANCHOR_ANNOTATION in live_anns else {})
+    if rc.hpa_mode == _hpa.IGNORE:
+        return payload, None, [], {}
+    prev_res = (oom_state or {}).get("containers") or {}
+    bounds = ResourceBounds.from_config(
+        cpu_cap_mult=rc.cpu_limit_multiplier, mem_cap_mult=rc.memory_limit_multiplier,
+        min_cpu_limit_m=cfg.min_cpu_limit_m, min_memory_limit_mi=cfg.min_memory_limit_mi, rc=rc)
+    found = list(autoscalers.get((rec.namespace, rec.target_kind, rec.target_name)) or [])
+
+    def _unknown(reason: str, *, all_if_none: bool = False):
+        scaled = ({e.get("resource") for e in (live_hpa or {}).get("metrics") or []}
+                  | {m.resource for a in found for m in a.utilization_metrics()})
+        scaled.discard(None)
+        if not scaled and all_if_none:
+            scaled = {"cpu", "memory"}
+        states = _hpa_container_states(rec, payload, prev_res)
+        moves = _hpa.hold_requests(states, scaled)
+        _log.warning(
+            "  [hpa] %s: %s — holding the %s request(s) at their current values and keeping "
+            "spec.hpa unchanged until the autoscaler state is known",
+            who, reason, "/".join(sorted(scaled)) or "(no)",
+            extra={"namespace": rec.namespace, "workload": rec.target_name, "status": "hpa-unknown"})
+        return _hpa_apply_moves(payload, moves, bounds), live_hpa, [], carried
+
+    if rec.namespace in failed_namespaces:
+        return _unknown("autoscaler discovery failed or was not permitted in this namespace "
+                        "(see the earlier [hpa] warning)", all_if_none=True)
+    if rc.hpa_target_min > rc.hpa_target_max:
+        return _unknown(f"effective hpaTargetMin ({rc.hpa_target_min}) > hpaTargetMax "
+                        f"({rc.hpa_target_max}) after the helm<ns<workload merge; fix the "
+                        f"conflicting annotation")
+    owned = [a for a in found if a.owner]
+    if owned:
+        a = owned[0]
+        return _unknown(f"HPA {a.name} is generated by {a.owner[0]}/{a.owner[1]}, so its target "
+                        f"cannot be adjusted on the HPA itself; enable the matching scaler "
+                        f"adapter in config.hpaAdapters")
+    # minReplicas == maxReplicas: the autoscaler does not scale horizontally,
+    # so there is no scale point to keep — as if there were no HPA.
+    live_found = []
+    for a in found:
+        if a.min_replicas is not None and a.max_replicas is not None and a.min_replicas == a.max_replicas:
+            key = (a.namespace, a.kind, a.name)
+            if key not in _HPA_STATIC_LOGGED:
+                _HPA_STATIC_LOGGED.add(key)
+                _log.info("  [hpa] %s %s/%s: minReplicas == maxReplicas (%d) — not horizontally "
+                          "scaling; sized as if there were no autoscaler",
+                          who, a.kind, a.name, a.min_replicas)
+        else:
+            live_found.append(a)
+    found = live_found
+    if not found:
+        return payload, None, [], {}
+    if len(found) > 1:
+        return _unknown("more than one autoscaler targets this workload ("
+                        + ", ".join(f"{a.kind}/{a.name}" for a in found)
+                        + "); keep one autoscaler per workload")
+    a = found[0]
+    if not a.metrics:
+        return payload, None, [], {}
+
+    states = _hpa_container_states(rec, payload, prev_res, pod_requests)
+    plan = _hpa.plan_autoscaler(a, states, rc, cr_hpa=live_hpa,
+                                anchors=_hpa.parse_anchor(live_anns), oom_memory_up=oom_memory_up)
+    new_payload = _hpa_apply_moves(payload, plan.requests, bounds)
 
     final = {
         e["name"]: {
@@ -707,17 +803,9 @@ def _apply_hpa(
         else:
             _log.warning("  [hpa] %s %s/%s: %s", who, a.kind, a.name, note)
     for mp in plan.metrics:
-        text = (f"  [hpa] {who} {mp.autoscaler_kind}/{mp.autoscaler_name} {mp.resource}: "
-                f"target {mp.old_target}% -> {mp.new_target}% ({mp.detail})")
-        if mp.needs_autoscaler_change and not cfg.hpa_webhook_enabled:
-            _log.warning(
-                "%s — the autoscaler's own target is %d%% and webhook.hpa.enabled is false, "
-                "so it is NOT applied: set it to %d%% by hand or enable the webhook's HPA "
-                "mutation", text, mp.live_target, mp.new_target,
-                extra={"namespace": rec.namespace, "workload": rec.target_name,
-                       "status": "hpa-not-applied"})
-        else:
-            _log.info(text, extra={"namespace": rec.namespace, "workload": rec.target_name})
+        _log.info("  [hpa] %s %s/%s %s: target %d%% -> %d%% (%s)", who, mp.autoscaler_kind,
+                  mp.autoscaler_name, mp.resource, mp.old_target, mp.new_target, mp.detail,
+                  extra={"namespace": rec.namespace, "workload": rec.target_name})
     anchor = plan.anchor_annotation()
     return (new_payload, plan.section(), plan.metrics,
             {_hpa.HPA_ANCHOR_ANNOTATION: anchor} if anchor else {})

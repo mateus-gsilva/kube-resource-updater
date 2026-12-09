@@ -13436,9 +13436,10 @@ def section_hpa_discovery() -> None:
     failed = set()
     with _LogCapture("src.hpa") as cap:
         found = H.discover_autoscalers(api, ["acme", "globex"], failed, adapters=[A.KEDA])
-    _check("[keda-denied] a 403 skips the adapter loudly, once; HPAs are still discovered",
+    _check("[keda-denied] a 403 skips the adapter loudly, once; HPAs are still discovered; the namespaces "
+           "are unknown (403 is not absent)",
            (failed, sorted(k[2] for k in found), cap.text.count("not allowed to list")),
-           (set(), ["g", "web"], 1))
+           ({"acme", "globex"}, ["g", "web"], 1))
     api = _hpa_api(hpas={"acme": [_hpa_obj()]})
     H.discover_autoscalers(api, ["acme"], set())
     _check("[no-adapters] no adapter configured: the ScaledObject API is never asked",
@@ -13842,7 +13843,7 @@ def section_hpa_planning() -> None:
 
 def _hpa_entries(*, containers, prom_by_container, hpa_lookup, state=None, mode="adjust",
                  failed=(), annotations=None, webhook=False, cfg_fn=None, name="web",
-                 target_kind="Deployment", skip_containers=()):
+                 target_kind="Deployment", skip_containers=(), pod_requests=None, usage_fn=None):
     """Run `_build_entries` for one workload with Prometheus mocked per container."""
     from types import SimpleNamespace
     from src.workload import WorkloadRecommendation as _WRec
@@ -13861,11 +13862,14 @@ def _hpa_entries(*, containers, prom_by_container, hpa_lookup, state=None, mode=
     def _prom(container, _rec, _url, _rc):
         return SimpleNamespace(**prom_by_container[container.container_name])
 
-    with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", side_effect=_prom):
+    usage = usage_fn if usage_fn is not None else (lambda *_a: None)
+    with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", side_effect=_prom), \
+            patch("src.writeback_webhook._hpa_query_usage", side_effect=usage):
         entries, held = _build_entries(
             [(rec, cfg)],
             oom_state_lookup={("acme", name): state} if state else None,
-            hpa_lookup=hpa_lookup, hpa_failed_namespaces=set(failed))
+            hpa_lookup=hpa_lookup, hpa_failed_namespaces=set(failed),
+            pod_requests_lookup=pod_requests)
     return entries, rec, cfg
 
 
@@ -13903,8 +13907,8 @@ def section_hpa_writeback() -> None:
     from src import hpa as H
     from src.workload import ContainerRecommendation as _CRec
     from src.writeback_webhook import (
-        _direct_apply_body, _direct_unchanged, _mr_description, _render_cr_doc,
-        fetch_oom_state,
+        _direct_apply_body, _direct_unchanged, _log_hpa_manual_summary, _mr_description,
+        _render_cr_doc, fetch_oom_state,
     )
 
     def _tmpl(cpu="1000m"):
@@ -14093,9 +14097,10 @@ def section_hpa_writeback() -> None:
     with _LogCapture("src.writeback_webhook") as cap:
         entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(800)},
                                    hpa_lookup=_hpa_lookup(owned))
-    _check("[owned] a generated HPA with no adapter: warned, never given spec.hpa, request still rightsized",
+    _check("[owned] a generated HPA with no adapter: warned, never given spec.hpa, its scaled resource held "
+           "(detail in section_hpa_unknown_state)",
            (entries[0].hpa, "config.hpaAdapters" in cap.text, entries[0].containers[0]["requests"]["cpu"]),
-           (None, True, "800m"))
+           (None, True, "1000m"))
 
     # ── cases the planner cannot decide ─────────────────────────────────
     entries, *_ = _hpa_entries(
@@ -14138,13 +14143,21 @@ def section_hpa_writeback() -> None:
     _check("[log] the log line shows old/new target and the scale-point math",
            all(t in cap.text for t in ("acme/web", "HorizontalPodAutoscaler/web", "70%", "88%",
                                        "anchored at 1000m x 70%", "scale point 700m -> 704m")), True)
-    _check("[log] a target that must change while HPA mutation is off is called out",
-           "webhook.hpa.enabled" in cap.text, True)
+    _check("[log] a per-workload line never repeats the manual-change warning (one summary per run)",
+           "webhook.hpa.enabled" in cap.text, False)
     with _LogCapture("src.writeback_webhook") as cap2:
         entries_on, *_ = _hpa_entries(
             containers=[app()], prom_by_container={"app": _hpa_prom(800, 500, 1600)},
             hpa_lookup=_hpa_lookup(_autoscaler()), webhook=True)
-    _check("[log] with HPA mutation on there is no such warning", "webhook.hpa.enabled" in cap2.text, False)
+        _log_hpa_manual_summary(entries_on)
+    _check("[log] with HPA mutation on there is no manual-change summary", "webhook.hpa.enabled" in cap2.text, False)
+    with _LogCapture("src.writeback_webhook") as cap3:
+        _log_hpa_manual_summary(entries + entries)
+    _check("[log] mutation off: ONE summary warning for the run, listing every target to change",
+           (cap3.text.count("must change"), cap3.text.count("HorizontalPodAutoscaler/web cpu 70% -> 88%")),
+           (1, 2))
+    _check("[log] nothing to change: no summary",
+           (lambda c: (_log_hpa_manual_summary([]), c.text)[1])(_LogCapture("src.writeback_webhook").__enter__()), "")
 
     e_off, e_on = entries[0], entries_on[0]
     desc_off = _mr_description([e_off], {}, "overrides")
@@ -14235,6 +14248,8 @@ def section_hpa_writeback() -> None:
                                hpa_lookup=_hpa_lookup(_autoscaler()), hpa_failed_namespaces=set())
     _check("[plumbing] write_back_webhook_all passes the discovered autoscalers into the build",
            "[hpa] acme/web" in cap.text, True)
+    _check("[plumbing] ...and emits the single manual-change summary (mutation is off)",
+           cap.text.count("must change"), 1)
 
     # ── a zero recommendation cannot be divided by ──────────────────────
     entries, *_ = _hpa_entries(
@@ -14353,6 +14368,125 @@ def _scaled_obj(name="web", ns="acme", triggers=None, annotations=None):
     if annotations is not None:
         obj["metadata"]["annotations"] = annotations
     return obj
+
+
+def _fake_pod(name, owner_kind, owner_name, containers, phase="Running", created="2026-01-01T00:00:00Z",
+              deleting=False):
+    """kubernetes-client-shaped pod. `containers`: {name: {"cpu": "100m", "memory": "64Mi"}}."""
+    from types import SimpleNamespace as NS
+    return NS(
+        metadata=NS(name=name, namespace="acme", owner_references=[NS(kind=owner_kind, name=owner_name)],
+                    creation_timestamp=created, deletion_timestamp="x" if deleting else None),
+        spec=NS(containers=[NS(name=n, resources=NS(requests=r, limits=None)) for n, r in containers.items()]),
+        status=NS(phase=phase, container_statuses=[]))
+
+
+def section_hpa_unknown_state() -> None:
+    """Unknown / ambiguous autoscaler state must not shrink the requests the
+    autoscaler scales on: they are held and the CR's spec.hpa is carried."""
+    _section("HPA-aware — unknown state holds the scaled resources; static HPAs; owned HPAs")
+
+    from src import hpa as H
+    from src import hpa_adapters as A
+    from src.workload import ContainerRecommendation as _CRec
+    import src.writeback_webhook as WW
+
+    def _tmpl(cpu="1000m"):
+        return {"requests": {"cpu": cpu, "memory": "256Mi"}, "limits": {"cpu": "2", "memory": "512Mi"}}
+    app = lambda: _CRec(container_name="app", template_resources=_tmpl())  # noqa: E731
+    live = {"containers": {"app": {"requests": {"cpu": "1000m", "memory": "256Mi"},
+                                   "limits": {"cpu": "2", "memory": "512Mi"}}},
+            "annotations": {"kube-resource-updater.io/hpa-anchor":
+                            '{"m":{"cpu":{"sp":70000,"src":70}},"ref":"HorizontalPodAutoscaler/web"}'},
+            "hpa": {"ref": {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "name": "web"},
+                    "metrics": [{"resource": "cpu", "averageUtilization": 70}]}}
+    prom = {"app": _hpa_prom(300, 200, 600, mem_req=128, mem_lim=256)}
+
+    def _held(**kw):
+        with _LogCapture("src.writeback_webhook") as cap:
+            entries, *_ = _hpa_entries(containers=[app()], prom_by_container=prom, **kw)
+        return entries[0], cap.text
+
+    # (a) the HPA list failed / was denied: unknown, not absent
+    e, log = _held(hpa_lookup={}, failed={"acme"}, state=live)
+    _check("[unknown] list failed: the autoscaler's resource (cpu) is held at the live CR value, not rightsized",
+           e.containers[0]["requests"]["cpu"], "1000m")
+    _check("[unknown] ...the other resource is sized as usual", e.containers[0]["requests"]["memory"], "128Mi")
+    _check("[unknown] ...spec.hpa and the anchor are carried unchanged",
+           (e.hpa, e.hpa_annotations), (live["hpa"], {"kube-resource-updater.io/hpa-anchor":
+                                                      live["annotations"]["kube-resource-updater.io/hpa-anchor"]}))
+    _check("[unknown] exactly one WARNING for the workload, naming the reason",
+           (log.count("[hpa] acme/web"), "discovery failed or was not permitted" in log), (1, True))
+    _check("[unknown] the held limit is never below the held request",
+           int(e.containers[0]["limits"]["cpu"].rstrip("m")) >= 1000, True)
+    e, log = _held(hpa_lookup={}, failed={"acme"})
+    _check("[unknown] no CR section to tell which resources are scaled: both cpu and memory are held "
+           "(at the pod-template value when there is no live CR)",
+           (e.containers[0]["requests"]["cpu"], e.containers[0]["requests"]["memory"], e.hpa),
+           ("1000m", "256Mi", None))
+
+    # (a) contradictory bounds
+    e, log = _held(hpa_lookup=_hpa_lookup(_autoscaler()), state=live,
+                   cfg_fn=lambda cfg: (setattr(cfg.resource, "hpa_target_min", 95),
+                                       setattr(cfg.resource, "hpa_target_max", 80)))
+    _check("[bounds] contradictory merged bounds: scaled resource held, spec.hpa carried, one warning",
+           (e.containers[0]["requests"]["cpu"], e.hpa, log.count("[hpa] acme/web")),
+           ("1000m", live["hpa"], 1))
+
+    # (b) two autoscalers
+    both = _hpa_lookup(_autoscaler(), _autoscaler(kind="ScaledObject", name="web-so"))
+    e, log = _held(hpa_lookup=both, state=live)
+    _check("[ambiguous] two autoscalers: scaled resource held, spec.hpa carried (not dropped), one warning",
+           (e.containers[0]["requests"]["cpu"], e.hpa, log.count("[hpa] acme/web"),
+            "more than one autoscaler" in log), ("1000m", live["hpa"], 1, True))
+
+    # (c) adapter denied -> namespace unknown (discovery) and the generated HPA is not swallowed
+    gen = _hpa_obj(name="keda-hpa-web", owner="web")
+    api = _hpa_api(hpas={"acme": [gen]}, keda_status=403)
+    failed: set = set()
+    found = H.discover_autoscalers(api, ["acme", "globex"], failed, adapters=[A.KEDA])
+    _check("[adapter-403] every namespace is unknown when an enabled adapter may not be listed", failed,
+           {"acme", "globex"})
+    gen_a = found[("acme", "Deployment", "web")][0]
+    _check("[adapter-403] the HPA the denied adapter generates is kept (flagged with its owner), not swallowed",
+           (gen_a.name, gen_a.owner), ("keda-hpa-web", ("ScaledObject", "web")))
+    api = _hpa_api(hpas={"acme": [_hpa_obj()]}, keda_status=404)
+    failed = set()
+    H.discover_autoscalers(api, ["acme"], failed, adapters=[A.KEDA])
+    _check("[adapter-404] an absent CRD is still just absent", failed, set())
+    api = _hpa_api(hpa_error=403)
+    failed = set()
+    H.discover_autoscalers(api, ["acme"], failed)
+    _check("[hpa-403] 403 on the HPA list is unknown, not absent", failed, {"acme"})
+
+    # generated HPA without a working adapter: its target cannot be adjusted -> hold
+    owned = _autoscaler(name="keda-hpa-web")
+    owned.owner = ("ScaledObject", "web")
+    e, log = _held(hpa_lookup=_hpa_lookup(owned), state=live)
+    _check("[owned] a generated HPA with no adapter: scaled resource held, warned once, spec.hpa carried",
+           (e.containers[0]["requests"]["cpu"], log.count("[hpa] acme/web"), "config.hpaAdapters" in log,
+            e.hpa), ("1000m", 1, True, live["hpa"]))
+
+    # ── (8) min == max is not horizontal scaling ────────────────────────
+    static = _autoscaler()
+    static.min_replicas = static.max_replicas = 3
+    WW._HPA_STATIC_LOGGED.clear()
+    with _LogCapture("src.writeback_webhook") as cap:
+        e, _ = _held(hpa_lookup=_hpa_lookup(static), state=live)[0], None
+        e2, *_ = _hpa_entries(containers=[app()], prom_by_container=prom, hpa_lookup=_hpa_lookup(static),
+                              state=live, name="web")
+    _check("[static] minReplicas == maxReplicas: sized as if there were no HPA (cpu 300m, no hpa section)",
+           (e.containers[0]["requests"]["cpu"], e.hpa, e.hpa_report), ("300m", None, []))
+    _check("[static] noted once per autoscaler per run", cap.text.count("minReplicas == maxReplicas"), 1)
+    sat = _autoscaler(saturated=True)
+    sat.min_replicas = sat.max_replicas = 10
+    e, _l = _held(hpa_lookup=_hpa_lookup(sat), state=live, mode="preserveUnlessUnderProvisioned")
+    _check("[static] ...so a static HPA at its max is not 'saturated' and does not clamp a preserve mode",
+           (e.containers[0]["requests"]["cpu"], e.hpa), ("300m", None))
+    kedaso = _autoscaler(kind="ScaledObject", name="so")
+    kedaso.min_replicas, kedaso.max_replicas = 0, 10
+    e, _l = _held(hpa_lookup=_hpa_lookup(kedaso))
+    _check("[static] scale-to-zero (min 0, max 10) is real horizontal scaling", e.hpa is not None, True)
 
 
 def section_hpa_webhook() -> None:
@@ -14879,6 +15013,7 @@ def main() -> int:
     section_hpa_discovery()
     section_hpa_planning()
     section_hpa_writeback()
+    section_hpa_unknown_state()
     section_hpa_webhook()
     section_hpa_chart()
     section_overrides_unit_file()

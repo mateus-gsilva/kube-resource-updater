@@ -273,7 +273,9 @@ def discover_autoscalers(
     """
     out: dict[tuple[str, str, str], list[Autoscaler]] = {}
     available = {a.id: True for a in adapters}
-    for ns in sorted(set(namespaces)):
+    denied = False
+    ns_list = sorted(set(namespaces))
+    for ns in ns_list:
         try:
             hpas = custom_objects_api.list_namespaced_custom_object(
                 group="autoscaling", version="v2", namespace=ns,
@@ -284,21 +286,12 @@ def discover_autoscalers(
             if failed_namespaces is not None:
                 failed_namespaces.add(ns)
             continue
-        generated: dict[tuple[str, str], dict] = {}
-        found: list[Autoscaler] = []
-        for h in hpas:
-            owned = next(((ad.id, ad.owns_hpa(h)) for ad in adapters if ad.owns_hpa(h)), None)
-            if owned:
-                generated[owned] = h
-                continue
-            a = parse_hpa(h)
-            if a is not None:
-                found.append(a)
+        adapter_objs: dict[str, list] = {}
         for ad in adapters:
             if not available[ad.id]:
                 continue
             try:
-                objs = custom_objects_api.list_namespaced_custom_object(
+                adapter_objs[ad.id] = custom_objects_api.list_namespaced_custom_object(
                     group=ad.group, version=ad.version, namespace=ns,
                     plural=ad.plural).get("items") or []
             except Exception as exc:
@@ -307,17 +300,33 @@ def discover_autoscalers(
                     available[ad.id] = False
                     _log.info("[hpa] adapter %r: %s CRD not installed — skipped", ad.id, ad.kind)
                 elif status == 403:
+                    # Not allowed is not the same as not there: the workloads
+                    # this adapter's objects scale are unknown, in every namespace.
                     available[ad.id] = False
-                    _log.warning("[hpa] adapter %r: not allowed to list %s (RBAC) — skipped; "
-                                 "workloads it scales are sized without target adjustment",
-                                 ad.id, ad.plural)
+                    denied = True
+                    _log.warning("[hpa] adapter %r: not allowed to list %s (RBAC) — autoscalers it "
+                                 "generates are unknown this sync; the resources they scale are "
+                                 "held at their current values", ad.id, ad.plural)
                 else:
                     _log.warning("[hpa] adapter %r: failed to list %s in %s: %s — autoscalers "
                                  "there are unknown this sync", ad.id, ad.plural, ns, exc)
                     if failed_namespaces is not None:
                         failed_namespaces.add(ns)
+        generated: dict[tuple[str, str], dict] = {}
+        found: list[Autoscaler] = []
+        for h in hpas:
+            # Only a working adapter stands for the HPAs it generates; with
+            # the adapter absent or denied they stay visible, flagged by owner.
+            owned = next(((ad.id, ad.owns_hpa(h)) for ad in adapters
+                          if available[ad.id] and ad.owns_hpa(h)), None)
+            if owned:
+                generated[owned] = h
                 continue
-            for obj in objs:
+            a = parse_hpa(h)
+            if a is not None:
+                found.append(a)
+        for ad in adapters:
+            for obj in adapter_objs.get(ad.id, []):
                 name = (obj.get("metadata") or {}).get("name")
                 a = ad.parse(obj, generated.get((ad.id, name)))
                 if a is not None:
@@ -326,6 +335,8 @@ def discover_autoscalers(
         for a in found:
             a.namespace = a.namespace or ns
             out.setdefault((ns, a.target_kind, a.target_name), []).append(a)
+    if denied and failed_namespaces is not None:
+        failed_namespaces.update(ns_list)
     return out
 
 
@@ -365,6 +376,13 @@ class ContainerState:
     baseline: dict = field(default_factory=dict)
     new: dict = field(default_factory=dict)
     usage: dict = field(default_factory=dict)
+    # What to hold a request at when it must not move: the live CR value, else
+    # the pod template's. Absent = the baseline.
+    held: dict = field(default_factory=dict)
+
+    def hold_value(self, resource: str):
+        v = self.held.get(resource, self.baseline.get(resource))
+        return v or None
 
 
 @dataclass
@@ -504,6 +522,18 @@ def _decide_request(mode, sp, t0, p0, p1, usage, saturated, tmin, tmax, headroom
     return p1, ""
 
 
+def hold_requests(containers: list[ContainerState], resources) -> dict:
+    """`{container: {resource: held value | None}}` holding the given resources
+    of every container the pipeline recommended a request for at its held
+    value (None = the pod has no such request: drop it)."""
+    out: dict = {}
+    for c in containers:
+        for r in sorted(resources):
+            if c.new.get(r) is not None:
+                out.setdefault(c.name, {})[r] = c.hold_value(r)
+    return out
+
+
 def _quantize(resource: str, value: float, *, up: bool) -> int:
     if resource == "cpu":
         n = int(value) + (1 if up and value > int(value) else 0)
@@ -613,12 +643,12 @@ def plan_autoscaler(
             for c in scope_c:
                 if cur[c.name].get(r) is None:
                     continue
-                base = c.baseline.get(r) or None
+                base = c.hold_value(r)
                 cur[c.name][r] = base
                 plan.requests.setdefault(c.name, {})[r] = base
             if m.kind == UTILIZATION and m.target is not None:
                 t0 = cr_targets.get(key, m.target)
-                held = sum(c.baseline.get(r) or 0 for c in scope_c)
+                held = sum(c.hold_value(r) or 0 for c in scope_c)
                 plan.metrics.append(MetricPlan(
                     r, m.container, a.kind, a.name, t0, t0, m.target, held, held, "skipped",
                     "held", "hpaSkipScaledResources: request not rightsized",
