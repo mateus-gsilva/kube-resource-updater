@@ -398,6 +398,13 @@ def merge(*layers: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for layer in layers:
         if layer:
+            # A generic `limitPolicy` in a more specific layer replaces the
+            # per-resource policies of the layers below it (the more specific
+            # layer wins), unless this same layer sets them itself.
+            if "limitPolicy" in layer:
+                for key in ("cpuLimitPolicy", "memoryLimitPolicy"):
+                    if key not in layer:
+                        out.pop(key, None)
             out.update(layer)
     return out
 
