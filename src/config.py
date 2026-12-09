@@ -369,8 +369,8 @@ class Config:
     include_namespaces: list[str] = field(default_factory=list)
     exclude_namespaces: list[str] = field(default_factory=list)
     default_enabled: bool = False
-    # Namespace the release runs in (chart-injected). Never selected through
-    # the lists / defaultEnabled — the webhook excludes it from admission.
+    # Namespace the release runs in (chart-injected). Never managed, even when
+    # annotated — the webhook excludes it from admission.
     release_namespace: str = ""
 
     @property
@@ -481,8 +481,8 @@ class Config:
         for entry in self.include_namespaces:
             if entry in _never:
                 _log.warning(
-                    "[config] config.includeNamespaces lists %r, which is never selected "
-                    "by config (system / release namespace) — the entry has no effect.", entry)
+                    "[config] config.includeNamespaces lists %r, which is never managed "
+                    "(system / release namespace) — the entry has no effect.", entry)
 
         # ── (3) Out-of-range numerics ─────────────────────────────────────
         for attr, label, low, high in [

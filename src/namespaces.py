@@ -6,8 +6,10 @@ webhook (`src/webhook_cache.py`), so the two can never disagree about scope.
 
 A namespace is managed when ALL of these hold, checked in this order:
 
-  1. it is not force-excluded: `kube-system` always; the release namespace
-     when it would be selected only through the config lists;
+  1. it is not force-excluded: `kube-system` and the release namespace are
+     never managed, whatever the annotation or the lists say (the webhook's own
+     namespaceSelector excludes the release namespace, so managing it would write
+     CRs nothing applies);
   2. it does not match `excludeNamespaces` (always wins, over everything);
   3. it does not carry the annotation `kube-resource-updater.enabled: "false"`;
   4. at least one of: the annotation is `"true"`, the name matches
@@ -57,8 +59,8 @@ class NamespacePolicy:
     include: tuple[str, ...] = ()
     exclude: tuple[str, ...] = ()
     default_enabled: bool = False
-    # Force-excluded from the config-driven sources (lists, defaultEnabled).
-    # An explicit `enabled: "true"` annotation on it keeps working as before.
+    # Never managed, even when annotated; the sync logs one INFO line when it
+    # finds the annotation on it.
     release_namespace: str = ""
 
     @classmethod
@@ -76,13 +78,13 @@ class NamespacePolicy:
             return False, "force-excluded system namespace"
         if _matches(name, self.exclude):
             return False, "matches excludeNamespaces"
+        if self.release_namespace and name == self.release_namespace:
+            return False, "release namespace is never managed"
         annotated = _annotation_state(annotations)
         if annotated is False:
             return False, "annotated enabled=false"
         if annotated is True:
             return True, "annotated enabled=true"
-        if self.release_namespace and name == self.release_namespace:
-            return False, "release namespace is never selected by config"
         if _matches(name, self.include):
             return True, "matches includeNamespaces"
         if self.default_enabled:

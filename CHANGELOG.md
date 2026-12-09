@@ -13,9 +13,9 @@ names or `*` / `?` globs) opts namespaces in without a Namespace annotation, and
 managed except excluded ones and those annotated `kube-resource-updater.enabled:
 "false"`. A namespace is managed when it is annotated `"true"` OR listed in
 `includeNamespaces` (or `defaultEnabled`), AND is not excluded, AND is not
-annotated `"false"`. `kube-system` is never managed; the release namespace is
-never selected through the lists / `defaultEnabled` (an explicit annotation on it
-keeps working). Per-namespace annotation overrides still apply to included
+annotated `"false"`. `kube-system` and the release namespace are never managed,
+whatever the annotation or the lists say (the sync logs one INFO line when it finds the
+annotation on the release namespace). Per-namespace annotation overrides still apply to included
 namespaces. The sync and the admission webhook share one policy
 (`src/namespaces.py`) — the webhook gates in-process, since a
 `MutatingWebhookConfiguration` `namespaceSelector` cannot select on annotations
@@ -54,6 +54,13 @@ now carries a `checksum/config` annotation (sha256 of the rendered ConfigMap).
 **Fixed — an empty `enabled` annotation is "not set".** `kube-resource-updater.enabled: ""`
 was read as an explicit opt-out, so it switched a namespace off under `defaultEnabled` or
 `includeNamespaces`. Only an explicit false (`false` / `no` / `0`) opts out now.
+
+**Changed — the release namespace is never managed.** 0.2.0 trusted an
+`enabled: "true"` annotation on it in the sync, while the webhook never admitted pods
+there (its `namespaceSelector` excludes it), so the sync wrote CRs nothing applied. The
+sync and the webhook now agree: the release namespace is skipped even when annotated
+(one INFO line). In `direct` mode the CRs of an already-annotated release namespace
+are pruned on the next sync.
 
 **Docs — install from Git.** README section "Install from Git": Argo CD
 (multi-source `Application` with a `$values` file ref), Flux (`GitRepository` +

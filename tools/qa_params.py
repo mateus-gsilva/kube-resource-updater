@@ -121,6 +121,7 @@ Run:
 #   section_chart_bool_strings                     chart — string booleans branch like the Python side
 #   section_webhook_rolls_on_config_change         webhook — Deployment rolls when the ConfigMap changes
 #   section_namespace_policy_edges                 namespace policy — empty annotation is unset
+#   section_release_namespace_never_managed        release namespace — never managed, even when annotated
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13473,6 +13474,36 @@ def section_namespace_policy_edges() -> None:
            dflt.is_enabled("apps", {KEY: "false"}), False)
 
 
+def section_release_namespace_never_managed() -> None:
+    """The release namespace is never managed — by the sync or the webhook —
+    even when it carries `enabled: "true"` (the webhook selector excludes it, so
+    managing it in the sync would write CRs nothing applies)."""
+    _section("release namespace — never managed, even when annotated")
+
+    from src.discovery import list_enabled_namespaces
+    from src.namespaces import NamespacePolicy
+
+    KEY = "kube-resource-updater.enabled"
+    rel = NamespacePolicy(release_namespace="kru", include=("*",), default_enabled=True)
+    _check("[release] annotated true is still never managed", rel.is_enabled("kru", {KEY: "true"}), False)
+    _check("[release] never managed by the lists / defaultEnabled either", rel.is_enabled("kru", {}), False)
+    _check("[release] the decision names the reason",
+           "release namespace" in rel.decide("kru", {KEY: "true"})[1], True)
+
+    def _ns(name, annotations=None):
+        m = MagicMock()
+        m.metadata.name = name
+        m.metadata.annotations = annotations
+        return m
+    api = MagicMock()
+    api.list_namespace.return_value.items = [_ns("kru", {KEY: "true"}), _ns("apps", {KEY: "true"})]
+    with patch("src.discovery._log") as dlog:
+        got = list_enabled_namespaces(core_api=api, policy=NamespacePolicy(release_namespace="kru"))
+    _check("[sync] annotated release namespace is skipped", [t.name for t in got], ["apps"])
+    infos = [c.args[0] % c.args[1:] for c in dlog.info.call_args_list]
+    _check("[sync] exactly one INFO line says why", sum("kru" in m and "release namespace" in m for m in infos), 1)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -13852,6 +13883,7 @@ def main() -> int:
     section_chart_bool_strings()
     section_webhook_rolls_on_config_change()
     section_namespace_policy_edges()
+    section_release_namespace_never_managed()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

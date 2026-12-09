@@ -22,7 +22,7 @@ from kubernetes import client
 from kubernetes.client.rest import ApiException
 
 from . import log as _log_module
-from .namespaces import NamespacePolicy
+from .namespaces import NamespacePolicy, _annotation_state
 
 _log = _log_module.get(__name__)
 
@@ -88,6 +88,9 @@ def list_enabled_namespaces(
             continue
         annotations = dict(meta.annotations or {})
         enabled, reason = policy.decide(meta.name, annotations)
+        if not enabled and meta.name == policy.release_namespace and _annotation_state(annotations):
+            _log.info("[discovery] namespace %s is the release namespace — it is never managed, "
+                      "skipping despite its enabled annotation", meta.name)
         if not enabled:
             # DEBUG (was INFO until 1.22.9): a cluster with 100 namespaces
             # produces 95+ "not selected" lines per CronJob run, drowning

@@ -365,8 +365,8 @@ config:
   ## `kube-resource-updater.enabled: "true"` OR listed in includeNamespaces OR
   ## `defaultEnabled` is true — AND it is not listed in excludeNamespaces AND
   ## it is not annotated `enabled: "false"`. `excludeNamespaces` always wins.
-  ## `kube-system` is never managed; the release namespace is never selected by
-  ## these settings (annotating it explicitly still works). The sync and the
+  ## `kube-system` and the release namespace are never managed, whatever the
+  ## annotation or the lists say. The sync and the
   ## webhook apply the same rule. Entries are exact namespace names or globs
   ## (`*` = any characters, `?` = one character; no character classes).
   ## Per-namespace annotation overrides keep working for included namespaces.

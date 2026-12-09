@@ -111,7 +111,7 @@ The webhook short-circuits admission for namespaces that are not selected (see [
 
 The annotation is one of three ways to bring a namespace in. A namespace is **managed** when all of these hold:
 
-1. it is not force-excluded — `kube-system` always; the release namespace unless you annotate it `enabled: "true"` explicitly (it is never picked up by the lists below or by `defaultEnabled`);
+1. it is not force-excluded — `kube-system` and the release namespace are never managed, whatever the annotation or the lists say (the webhook's own `namespaceSelector` excludes the release namespace, so managing it would write CRs nothing applies; the sync logs one INFO line if it finds the annotation there);
 2. its name does not match `config.excludeNamespaces` — **always wins**, over the annotation too;
 3. it is not annotated `kube-resource-updater.enabled: "false"`;
 4. and at least one of: it is annotated `enabled: "true"`, its name matches `config.includeNamespaces`, or `config.defaultEnabled` is `true`.
@@ -965,7 +965,7 @@ See [Namespace selection](#namespace-selection) for the precise rule.
 | `includeNamespaces` | `INCLUDE_NAMESPACES` (CSV) | `[]` | Namespaces managed without a Namespace annotation; exact names or `*` / `?` globs |
 | `excludeNamespaces` | `EXCLUDE_NAMESPACES` (CSV) | `[]` | Namespaces never managed; always wins |
 | `defaultEnabled` | `DEFAULT_ENABLED` | `false` | Manage every namespace except excluded / opted-out ones |
-| `releaseNamespace` | `POD_NAMESPACE` | `""` | Chart-injected; never selected through the lists / `defaultEnabled` |
+| `releaseNamespace` | `POD_NAMESPACE` | `""` | Chart-injected; never managed, even when annotated |
 
 ### Prometheus
 
