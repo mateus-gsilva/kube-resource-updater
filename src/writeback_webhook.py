@@ -537,7 +537,7 @@ def _build_entries(
             # (resolver merged helm < ns < workload).
             dry_run=cfg.dry_run,
         ))
-    _runstats.end_workload()
+    _runstats.end_scopes()
     return out, held_report
 
 

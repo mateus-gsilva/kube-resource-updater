@@ -294,8 +294,17 @@ def flush_metrics(timeout_s: float | None = None) -> None:
     _bounded(lambda: provider.force_flush(int(t * 1000)), t + 1.0, "metrics-flush")
 
 
-def shutdown(timeout_s: float | None = None) -> None:
-    """Flush and stop every provider. Bounded, never raises, idempotent."""
+def shutdown(timeout_s: float | None = None,
+             extra: "list[tuple[str, Callable[[], Any]]] | None" = None) -> None:
+    """Flush and stop every provider. Bounded, never raises, idempotent.
+
+    Everything runs **in parallel** under ONE deadline (`timeout_s`, default
+    `KRU_TELEMETRY_FLUSH_TIMEOUT_SECONDS` = 5 s): a hanging trace collector
+    cannot eat the metrics' share, and the total time telemetry can add to the
+    end of a process is that budget plus a fraction of a second, whatever the
+    number of backends. `extra` are additional `(name, fn)` jobs (the sync's
+    Pushgateway push) that share the same deadline.
+    """
     with _state.lock:
         if not _state.initialized:
             return
@@ -305,15 +314,34 @@ def shutdown(timeout_s: float | None = None) -> None:
         _state.tracer = None
         _state.tracer_provider = None
         _state.meter_provider = None
-    deadline = time.monotonic() + t
+    jobs: list[tuple[str, Callable[[], Any]]] = list(extra or [])
     for provider, name in ((tp, "traces"), (mp, "metrics")):
-        if provider is None:
-            continue
-        remaining = max(0.1, deadline - time.monotonic())
-        _bounded(lambda p=provider: (p.force_flush(int(remaining * 1000)), p.shutdown()),
-                 remaining + 0.5, f"{name}-shutdown")
+        if provider is not None:
+            jobs.append((f"{name}-shutdown",
+                         lambda p=provider: (p.force_flush(int(t * 1000)), p.shutdown())))
+    _run_parallel(jobs, t)
     with _state.lock:
         _state.initialized = False
+
+
+def _run_parallel(jobs: "list[tuple[str, Callable[[], Any]]]", timeout_s: float) -> None:
+    """Run every job in its own daemon thread; give up on stragglers at the deadline."""
+    threads = []
+    for name, fn in jobs:
+        def _run(fn=fn, name=name) -> None:
+            try:
+                fn()
+            except Exception as exc:   # noqa: BLE001
+                _swallow(name, exc)
+        t = threading.Thread(target=_run, name=f"kru-telemetry-{name}", daemon=True)
+        t.start()
+        threads.append((name, t))
+    deadline = time.monotonic() + timeout_s
+    for name, t in threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+        if t.is_alive():
+            _log.warning("[telemetry] %s did not finish within %.1fs; dropping the rest "
+                         "(is the backend reachable?)", name, timeout_s)
 
 
 def reset_for_tests() -> None:

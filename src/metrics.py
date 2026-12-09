@@ -358,30 +358,52 @@ class Metrics:
         return generate_latest(self.registry)
 
     def push_to_gateway(self, gateway: str, job: str, grouping_key: dict[str, str] | None = None,
-                        timeout: float = 5.0, username: str = "", password: str = "") -> bool:
-        """POST (add) the registry to a Pushgateway. Bounded; returns success, never raises.
+                        timeout: float = 5.0, username: str = "", password: str = "", *,
+                        replace: bool = False, include: "set[str] | None" = None,
+                        exclude: "set[str] | None" = None) -> bool:
+        """Push (a view of) the registry to a Pushgateway. Bounded; returns success, never raises.
 
-        Add semantics (not PUT): a failed run does not push the last-success
-        timestamp, and the gateway must keep the previous value rather than
-        drop the whole group.
+        `replace=True` is PUT: the whole group is replaced, so a family this push
+        does not carry (a namespace that had workloads last run and none now)
+        disappears from the gateway. `replace=False` is POST (add): only the
+        families in the push change. `include` / `exclude` select families by
+        name (the family name has no `_total` suffix for counters).
         """
         try:
-            from prometheus_client import pushadd_to_gateway
+            from prometheus_client import pushadd_to_gateway, push_to_gateway
             from prometheus_client.exposition import basic_auth_handler
 
             handler = None
             if username:
                 def handler(url, method, timeout, headers, data):   # noqa: E306
                     return basic_auth_handler(url, method, timeout, headers, data, username, password)
-            kwargs: dict[str, Any] = {"job": job, "registry": self.registry,
+            kwargs: dict[str, Any] = {"job": job, "registry": _View(self.registry, include, exclude),
                                       "grouping_key": grouping_key or {}, "timeout": timeout}
             if handler is not None:
                 kwargs["handler"] = handler
-            pushadd_to_gateway(gateway, **kwargs)
+            (push_to_gateway if replace else pushadd_to_gateway)(gateway, **kwargs)
             return True
         except Exception as exc:   # noqa: BLE001
             _log.warning("[metrics] push to Pushgateway %s failed (ignored): %s", gateway, exc)
             return False
+
+
+class _View:
+    """A registry-shaped filter: exposes only the chosen metric families."""
+
+    def __init__(self, registry: Any, include: "set[str] | None", exclude: "set[str] | None") -> None:
+        self._registry, self._include, self._exclude = registry, include, exclude
+
+    def collect(self):
+        for family in self._registry.collect():
+            if self._include is not None and family.name not in self._include:
+                continue
+            if self._exclude is not None and family.name in self._exclude:
+                continue
+            yield family
+
+
+LAST_SUCCESS = "resource_updater_sync_last_success_timestamp_seconds"
 
 
 # --------------------------------------------------------------------------- #

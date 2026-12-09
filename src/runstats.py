@@ -130,8 +130,8 @@ def observed_sync(fn: Callable[[], int]) -> int:
     stats = RunStats(run_id=run_id)
     _current = stats
     _log_module.add_phase_hook(_phase_hook)
+    root = _telemetry.span("kru.sync.run", kru__run_id=run_id)   # first, so [run] carries the trace id
     _log.info("[run] id=%s", run_id)
-    root = _telemetry.span("kru.sync.run", kru__run_id=run_id)
     rc = 1
     try:
         rc = fn()
@@ -157,14 +157,15 @@ def _close_run(stats: RunStats, root, status: str) -> None:
              kru__namespaces=stats.namespaces,
              kru__workloads=sum(stats.discovered.values()),
              kru__duration_seconds=round(duration, 3))
-    root.end()
     _safe(_publish)(stats, status, duration)
+    # Logged while the root span is still current, so it carries the run's trace id.
     _log.info("[run-summary] %s",
               _summary_line(stats, status, duration),
               extra=_summary_fields(stats, status, duration))
-    _safe(_push)()
-    _telemetry.flush_metrics()
-    _telemetry.shutdown()
+    root.end()
+    push = _safe(_push_job)(status)
+    # One shared deadline for the Pushgateway push and every OTLP flush/shutdown.
+    _telemetry.shutdown(extra=[("pushgateway", push)] if push else None)
 
 
 def _outcome_totals(stats: RunStats) -> dict[str, int]:
@@ -313,6 +314,16 @@ def end_workload() -> None:
     stats._wl_span = None
     stats._wl_decisions = []
     stats._wl_skip = ""
+
+
+@_safe
+def end_scopes() -> None:
+    """End the current workload span AND its namespace span (call when a build loop is done,
+    so whatever runs next, e.g. write-back, is a child of the phase and not of a namespace)."""
+    end_workload()
+    if _current is not None:
+        _end_namespace(_current)
+        _current._ns_name = ""
 
 
 def _end_namespace(stats: RunStats) -> None:
@@ -583,11 +594,19 @@ def _publish_containers(m, stats: RunStats) -> None:
                   namespace=r.namespace, workload=r.workload, container=r.container)
 
 
-def _push() -> bool:
-    """Push the run's metrics to a Pushgateway when `KRU_PUSHGATEWAY_URL` is set."""
+def _push_job(status: str) -> "Callable[[], bool] | None":
+    """The Pushgateway push as a job for `telemetry.shutdown(extra=...)`, or None.
+
+    Two groups, so the gateway only ever describes the latest run:
+      - the run's metrics are PUT (replace the whole group): a family the run did
+        not produce (no workloads this time) is cleared, not left stale;
+      - `last_success_timestamp_seconds` is POSTed to its own group
+        (`kind="last_success"`), and only when the run succeeded, so a failed or
+        early-return run never erases it.
+    """
     url = (os.environ.get("KRU_PUSHGATEWAY_URL") or "").strip()
     if not url:
-        return False
+        return None
     grouping = {}
     for pair in (os.environ.get("KRU_PUSHGATEWAY_GROUPING") or "").split(","):
         if "=" in pair:
@@ -598,9 +617,20 @@ def _push() -> bool:
         timeout = float(os.environ.get("KRU_PUSHGATEWAY_TIMEOUT_SECONDS", "5"))
     except ValueError:
         timeout = 5.0
-    ok = _metrics.ensure("sync").push_to_gateway(
-        url, os.environ.get("KRU_PUSHGATEWAY_JOB") or "kube-resource-updater", grouping,
-        timeout=timeout, username=os.environ.get("KRU_PUSHGATEWAY_USERNAME", ""),
-        password=os.environ.get("KRU_PUSHGATEWAY_PASSWORD", ""))
-    _log.info("[metrics] Pushgateway push %s", "ok" if ok else "failed (ignored)")
-    return ok
+    settings = _telemetry._state.settings
+    budget = settings.flush_timeout_s if settings else _telemetry.DEFAULT_FLUSH_TIMEOUT_S
+    timeout = min(timeout, budget)   # a request never outlives the shared exit budget
+    job = os.environ.get("KRU_PUSHGATEWAY_JOB") or "kube-resource-updater"
+    auth = {"username": os.environ.get("KRU_PUSHGATEWAY_USERNAME", ""),
+            "password": os.environ.get("KRU_PUSHGATEWAY_PASSWORD", "")}
+    m = _metrics.ensure("sync")
+
+    def push() -> bool:
+        ok = m.push_to_gateway(url, job, grouping, timeout=timeout, replace=True,
+                               exclude={_metrics.LAST_SUCCESS}, **auth)
+        if ok and status == "success":
+            ok = m.push_to_gateway(url, job, {**grouping, "kind": "last_success"}, timeout=timeout,
+                                   include={_metrics.LAST_SUCCESS}, **auth)
+        _log.info("[metrics] Pushgateway push %s", "ok" if ok else "failed (ignored)")
+        return ok
+    return push

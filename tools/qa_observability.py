@@ -1102,25 +1102,28 @@ def section_sync_run_metrics() -> None:
            len({sp.context.trace_id for sp in exporter.get_finished_spans()}), 1)
     _check("[sync-run] run id is cleared from logs after the run", _log_module.get_run_id(), None)
 
-    # Pushgateway: only when configured, with add semantics and the configured grouping.
+    # Pushgateway: only when configured; the run's group is replaced (PUT), last success is added (POST).
     m, exporter = _fresh_sync()
-    with patch("prometheus_client.pushadd_to_gateway") as push:
+    with patch("prometheus_client.pushadd_to_gateway") as add, patch("prometheus_client.push_to_gateway") as put:
         runstats.observed_sync(lambda: 0)
-    _check("[sync-push] no Pushgateway configured: nothing pushed", push.call_count, 0)
+    _check("[sync-push] no Pushgateway configured: nothing pushed", (add.call_count, put.call_count), (0, 0))
     m, exporter = _fresh_sync()
     with patch.dict(os.environ, {"KRU_PUSHGATEWAY_URL": "http://pgw:9091", "KRU_PUSHGATEWAY_JOB": "kru",
                                  "KRU_PUSHGATEWAY_GROUPING": "cluster=c1, env=prod"}), \
-         patch("prometheus_client.pushadd_to_gateway") as push:
+         patch("prometheus_client.pushadd_to_gateway") as add, patch("prometheus_client.push_to_gateway") as put:
         runstats.observed_sync(lambda: 0)
-    _check("[sync-push] configured: pushed once at the end", push.call_count, 1)
-    kwargs = push.call_args.kwargs
+    _check("[sync-push] configured: the run is replaced once and last success added once",
+           (put.call_count, add.call_count), (1, 1))
+    kwargs = put.call_args.kwargs
     _check("[sync-push] job + grouping key honoured",
-           (push.call_args.args[0], kwargs["job"], kwargs["grouping_key"]),
+           (put.call_args.args[0], kwargs["job"], kwargs["grouping_key"]),
            ("http://pgw:9091", "kru", {"cluster": "c1", "env": "prod"}))
+    _check("[sync-push] last success has its own group", add.call_args.kwargs["grouping_key"],
+           {"cluster": "c1", "env": "prod", "kind": "last_success"})
     _check("[sync-push] push is bounded by a timeout", kwargs["timeout"], 5.0)
     m, exporter = _fresh_sync()
     with patch.dict(os.environ, {"KRU_PUSHGATEWAY_URL": "http://127.0.0.1:9"}), \
-         patch("prometheus_client.pushadd_to_gateway", side_effect=OSError("refused")):
+         patch("prometheus_client.push_to_gateway", side_effect=OSError("refused")):
         rc = runstats.observed_sync(lambda: 0)
     _check("[sync-push] an unreachable Pushgateway does not fail the run", rc, 0)
     # A span exporter that raises on every export and on shutdown: the sync still
@@ -1757,6 +1760,217 @@ def _with_catch(fn, caught: list) -> int:
         raise
 
 
+def _fake_server(kind="record"):
+    """Local HTTP server. kind="record": 200 to everything, captures (method, path, body).
+    kind="hang": accepts connections and never answers."""
+    import http.server
+    import socket
+    import threading
+    seen: list = []
+    if kind == "record":
+        class H(http.server.BaseHTTPRequestHandler):
+            def _do(self):
+                n = int(self.headers.get("Content-Length", 0))
+                seen.append((self.command, self.path, self.rfile.read(n).decode("utf-8", "replace")))
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            do_PUT = do_POST = do_GET = _do
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv.server_port, seen, srv.shutdown
+    lsock = socket.socket()
+    lsock.bind(("127.0.0.1", 0))
+    lsock.listen(64)
+    held: list = []
+    stop = threading.Event()
+
+    def accept():
+        lsock.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                held.append(lsock.accept()[0])
+            except OSError:
+                continue
+
+    threading.Thread(target=accept, daemon=True).start()
+
+    def close():
+        stop.set()
+        for c in held:
+            c.close()
+        lsock.close()
+    return lsock.getsockname()[1], seen, close
+
+
+def section_fix_pushgateway_semantics() -> None:
+    _section("fix — Pushgateway holds only the latest run; last success lives in its own group")
+    from src import runstats
+
+    port, seen, close = _fake_server()
+    env = {"KRU_PUSHGATEWAY_URL": f"http://127.0.0.1:{port}", "KRU_PUSHGATEWAY_JOB": "kru",
+           "KRU_PUSHGATEWAY_GROUPING": "release=kru,cluster=c1", "OTEL_SDK_DISABLED": "true"}
+    live = {("acme", "api"): {"containers": {}}}
+    from src.writeback_webhook import _build_entries
+    from src.health import NOT_HELD
+
+    def full_run() -> int:
+        with _log_module.phase_ctx("recommend"):
+            with patch("src.writeback_webhook._query_prom_values", return_value=_prom()), \
+                 patch("src.writeback_webhook.assess_container", return_value=NOT_HELD):
+                _build_entries([(_wl(), _cfg())], oom_state_lookup=live)
+        return 0
+
+    with patch.dict(os.environ, env):
+        _fresh_sync()
+        runstats.observed_sync(full_run)             # run 1: success, one workload
+        first = list(seen)
+        seen.clear()
+        _fresh_sync()
+        runstats.observed_sync(lambda: 0)            # run 2: early return, no workloads
+        second = list(seen)
+        seen.clear()
+        _fresh_sync()
+        runstats.observed_sync(lambda: 1)            # run 3: failed
+        third = list(seen)
+    close()
+
+    def body_of(reqs, method, needle):
+        return [b for m, p, b in reqs if m == method and needle in p]
+
+    put1 = [r for r in first if r[0] == "PUT"] or [("", "", "")]
+    _check("[pgw] a run's metrics replace the whole group (PUT)", len([r for r in first if r[0] == "PUT"]), 1)
+    _check("[pgw] grouping labels in the path", ("/job/kru" in put1[0][1], "/cluster/c1" in put1[0][1]), (True, True))
+    _check("[pgw] run 1 body carries its workload family",
+           "resource_updater_sync_workloads{" in put1[0][2], True)
+    _check("[pgw] last_success is NOT in the replaced group",
+           "last_success_timestamp" in put1[0][2], False)
+    post1 = [r for r in first if r[0] == "POST"] or [("", "", "")]
+    _check("[pgw] a successful run POSTs last_success to its own group (kind=last_success)",
+           (len(post1), "kind/last_success" in (post1[0][1] if post1 else "")), (1, True))
+    _check("[pgw] ...and only that metric", ("last_success_timestamp_seconds" in post1[0][2],
+                                             "resource_updater_sync_workloads" in post1[0][2]), (True, False))
+    put2 = [r for r in second if r[0] == "PUT"]
+    _check("[pgw] an early-return run still PUTs, so run 1's workload family is cleared",
+           (len(put2), "resource_updater_sync_workloads{" in (put2[0][2] if put2 else "x")), (1, False))
+    _check("[pgw] a failed run PUTs its metrics but never touches last_success",
+           ([r[0] for r in third], "run_success 0.0" in (third[0][2] if third else "")), (["PUT"], True))
+
+
+def section_fix_flush_budget_and_span_tree() -> None:
+    _section("fix — bounded exit flush, trace ids on run lines, namespace spans closed before write-back")
+    from src import runstats, telemetry
+    from src.health import NOT_HELD
+    from src.writeback_webhook import PruneScope, WebhookEntry, _build_entries, write_back_webhook_all
+
+    # ── span tree: write-back is a child of the phase, not of the last namespace ──
+    m, exporter = _fresh_sync()
+    entry = WebhookEntry(namespace="acme", cr_name="api", selector_labels={"app": "api"},
+                         containers=[{"name": "web", "requests": {"cpu": "200m", "memory": "256Mi"}}])
+    api = MagicMock()
+    buf, restore = _capture_json_logs()
+
+    def body() -> int:
+        with _log_module.phase_ctx("recommend"):
+            with patch("src.writeback_webhook._query_prom_values", return_value=_prom()), \
+                 patch("src.writeback_webhook.assess_container", return_value=NOT_HELD):
+                _build_entries([(_wl(), _cfg()), (_wl(ns="globex"), _cfg())])
+            with patch("src.writeback_webhook._build_entries", return_value=([entry], [])), \
+                 patch("src.writeback_webhook._ssa_apply", return_value={"metadata": {"uid": "u"}}), \
+                 patch("src.writeback_webhook._emit_change_event"), \
+                 patch("src.writeback_webhook._prune_orphan_crs", return_value=[]), \
+                 patch("src.writeback_webhook.subprocess.run", return_value=MagicMock(returncode=0)):
+                write_back_webhook_all([(_wl(), _cfg())], MagicMock(), None, "a", "a@b",
+                                       writeback_mode="direct", custom_objects_api=api,
+                                       core_v1_api=MagicMock(), prune_scope=PruneScope())
+                from src.writeback_webhook import _run
+                with runstats.writeback("gitops"):
+                    _run(["git", "status"])
+        return 0
+
+    try:
+        runstats.observed_sync(body)
+    finally:
+        restore()
+    spans = {}
+    for sp in exporter.get_finished_spans():
+        spans.setdefault(sp.name, []).append(sp)
+    phase = spans["kru.sync.recommend"][0]
+    wb = spans["kru.writeback.direct"][0]
+    _check("[tree] write-back is a child of the recommend phase (not of the last namespace)",
+           wb.parent.span_id, phase.context.span_id)
+    gitwb = spans["kru.writeback.gitops"][0]
+    _check("[tree] git spans are children of their write-back span",
+           spans["kru.git.status"][0].parent.span_id, gitwb.context.span_id)
+    _check("[tree] namespace spans still hang off the phase",
+           {sp.parent.span_id for sp in spans["kru.sync.namespace"]}, {phase.context.span_id})
+    _check("[tree] every namespace span ended before write-back started",
+           all(sp.end_time <= wb.start_time for sp in spans["kru.sync.namespace"]), True)
+
+    # ── [run] / [run-summary] carry the run's trace id ───────────────────────
+    root = spans["kru.sync.run"][0]
+    want = format(root.context.trace_id, "032x")
+    lines = [json.loads(ln) for ln in buf.getvalue().splitlines() if ln.startswith("{")]
+    run_line = [ln for ln in lines if ln["message"].startswith("[run] ")]
+    summ_line = [ln for ln in lines if ln["message"].startswith("[run-summary]")]
+    _check("[trace-ids] [run] line carries the trace id", [ln.get("trace_id") for ln in run_line], [want])
+    _check("[trace-ids] [run-summary] line carries the trace id", [ln.get("trace_id") for ln in summ_line], [want])
+    telemetry.shutdown()
+    _reset_telemetry()
+
+    # ── a hanging collector + gateway: the sync's exit is bounded ─────────────
+    hang_port, _s, hang_close = _fake_server("hang")
+    env = {"OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{hang_port}", "OTEL_EXPORTER_OTLP_TIMEOUT": "1000",
+           "OTEL_METRICS_EXPORTER": "otlp", "KRU_TELEMETRY_FLUSH_TIMEOUT_SECONDS": "2",
+           "KRU_PUSHGATEWAY_URL": f"http://127.0.0.1:{hang_port}", "KRU_PUSHGATEWAY_TIMEOUT_SECONDS": "30"}
+    with patch.dict(os.environ, env):
+        _reset_telemetry()
+        _clear_prom_caches()
+        t0 = time.monotonic()
+        rc = runstats.observed_sync(lambda: 0)
+        elapsed = time.monotonic() - t0
+    hang_close()
+    _check("[hang] collector + gateway accept and never answer: the sync still returns 0", rc, 0)
+    _check("[hang] total telemetry time at exit stays inside the flush budget (2s + 1s slack)", elapsed < 3.0, True)
+    _reset_telemetry()
+
+    # ── ...and the webhook's admissions do not feel it ───────────────────────
+    from src.webhook_cache import ContainerOverride, ResourceOverride
+    from src.webhook_server import _Metrics, _make_mutate_handler
+    hang_port, _s, hang_close = _fake_server("hang")
+    env = {"OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{hang_port}", "OTEL_EXPORTER_OTLP_TIMEOUT": "1000",
+           "KRU_TELEMETRY_FLUSH_TIMEOUT_SECONDS": "2"}
+    with patch.dict(os.environ, env):
+        _reset_telemetry()
+        from src import metrics
+        metrics.configure("webhook", strict=True)
+        telemetry.init("webhook")
+        ro = ResourceOverride("acme", "api", {"app": "api"},
+                              (ContainerOverride("api", {"cpu": "100m"}, {}),))
+        cr_cache, ns_cache = MagicMock(), MagicMock()
+        cr_cache.ready.return_value = ns_cache.ready.return_value = ns_cache.is_enabled.return_value = True
+        cr_cache.lookup.return_value = [ro]
+        handler = _make_mutate_handler(cr_cache, ns_cache, _Metrics(), None)
+        worst = 0.0
+        t0 = time.monotonic()
+        for _ in range(300):
+            a = time.perf_counter()
+            _admit(handler, _review())
+            worst = max(worst, time.perf_counter() - a)
+        total = time.monotonic() - t0
+        t1 = time.monotonic()
+        telemetry.shutdown()
+        shut = time.monotonic() - t1
+    hang_close()
+    _check("[hang] 300 admissions against a hanging collector: no single one slower than 100ms", worst < 0.1, True)
+    _check("[hang] ...and the batch finished in under 3s", total < 3.0, True)
+    _check("[hang] webhook shutdown is bounded by the flush budget", shut < 3.0, True)
+    _reset_telemetry()
+
+
 def run() -> int:
     """Run every observability section; returns the failure count."""
     section_telemetry_settings()
@@ -1777,6 +1991,8 @@ def run() -> int:
     section_dashboard()
     section_docs_cover_the_surface()
     section_fix_token_never_reaches_telemetry()
+    section_fix_pushgateway_semantics()
+    section_fix_flush_budget_and_span_tree()
     return _failures
 
 
