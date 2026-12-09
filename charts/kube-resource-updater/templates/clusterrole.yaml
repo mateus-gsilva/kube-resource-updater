@@ -43,12 +43,15 @@ rules:
   - apiGroups: ["batch"]
     resources: ["cronjobs"]
     verbs: ["get", "list"]
-  {{- if .Values.config.oomDetectionEnabled }}
+  {{- if or .Values.config.oomDetectionEnabled (ne (.Values.config.hpaMode | default "ignore") "ignore") .Values.rbac.autoscalerRead }}
   # OOM-aware. Slow-path lists pods at sync time to scan
   # `containerStatuses[*].lastState.terminated.reason == "OOMKilled"`
   # events on opted-in workloads. Pods listed namespace-scoped (only
   # opted-in namespaces are checked); `list` cluster-wide is the
-  # simplest grant. Read-only — sync never modifies pods.
+  # simplest grant. Read-only — sync never modifies pods. The HPA-aware step
+  # also reads a running pod's requests (autoscaler utilization sums every
+  # container of the pod, injected ones included), so the grant is rendered
+  # for it as well.
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list"]

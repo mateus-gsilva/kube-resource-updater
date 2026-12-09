@@ -13588,8 +13588,8 @@ def section_hpa_planning() -> None:
 
     plan, _ = _hpa_plan(containers=[_hc("app", 1000, 500, None)])
     m = plan.metrics[0]
-    _check("[adjust-oob] unknown usage: bound accepted unchecked, request untouched",
-           (m.new_target, m.new_request, "headroom not checked" in m.detail), (90, 500, True))
+    _check("[adjust-oob] unknown usage: the request is held, never accepted unchecked",
+           (m.new_target, m.new_request, m.request_action), (70, 1000, "held-usage-unknown"))
 
     plan, _ = _hpa_plan(containers=[_hc("app", 1000, 500, 450)], scale_point_headroom=0.0)
     _check("[adjust-oob] headroom is configurable (0 -> 450m x 100 / 90 = 500m, no raise)",
@@ -14489,6 +14489,155 @@ def section_hpa_unknown_state() -> None:
     _check("[static] scale-to-zero (min 0, max 10) is real horizontal scaling", e.hpa is not None, True)
 
 
+def section_hpa_running_pods() -> None:
+    """The pod-level request sum comes from a running pod (injected sidecars
+    included); usage of containers the tool does not size is read too."""
+    _section("HPA-aware — running-pod sums (injected containers), unmanaged-container usage")
+
+    from kubernetes.client.rest import ApiException
+    from src import hpa as H
+    from src.workload import ContainerRecommendation as _CRec
+    import src.writeback_webhook as WW
+
+    M = 1024 * 1024
+    # ── pod listing: one list shared with OOM detection ─────────────────
+    api = MagicMock()
+    ok = [_fake_pod("web-1", "ReplicaSet", "web-79c8d8d8f", {"app": {"cpu": "600m", "memory": "256Mi"}})]
+    api.list_namespaced_pod.side_effect = lambda ns: (
+        (_ for _ in ()).throw(ApiException(status=403)) if ns == "bad" else MagicMock(items=ok))
+    pods, failed = WW.list_pods(api, ["acme", "bad", "acme"])
+    _check("[pods] listed once per namespace; a failing namespace is reported, not guessed",
+           (sorted(pods), failed, api.list_namespaced_pod.call_count), (["acme"], {"bad"}, 2))
+    api2 = MagicMock()
+    oom_pod = _fake_pod("web-2", "ReplicaSet", "web-79c8d8d8f", {"app": {"cpu": "1", "memory": "1Gi"}})
+    from types import SimpleNamespace as NS
+    oom_pod.status.container_statuses = [NS(name="app", last_state=NS(terminated=NS(
+        reason="OOMKilled", finished_at="2026-10-15T00:00:00Z")))]
+    oom_pod.spec.containers[0].resources.limits = {"memory": "1Gi"}
+    ev = WW.detect_oom_events(api2, ["acme"], {("acme", "web")}, pods_by_ns={"acme": [oom_pod]})
+    _check("[pods] OOM detection reuses the listed pods (no second API call) and still detects",
+           (api2.list_namespaced_pod.called, list(ev)), (False, [("acme", "web", "app")]))
+    ev = WW.detect_oom_events(api2, ["acme", "bad"], {("acme", "web")}, pods_by_ns={"acme": [oom_pod]})
+    _check("[pods] a namespace missing from the shared listing is skipped (already warned)",
+           api2.list_namespaced_pod.called, False)
+
+    # ── request lookup ──────────────────────────────────────────────────
+    pods_by_ns = {"acme": [
+        _fake_pod("web-old", "ReplicaSet", "web-aaa", {"app": {"cpu": "1000m"}}, created="2026-01-01T00:00:00Z"),
+        _fake_pod("web-new", "ReplicaSet", "web-bbb",
+                  {"app": {"cpu": "600m", "memory": "256Mi"}, "istio": {"cpu": "400m", "memory": "128Mi"}},
+                  created="2026-02-01T00:00:00Z"),
+        _fake_pod("web-pend", "ReplicaSet", "web-ccc", {"app": {"cpu": "9"}}, phase="Pending",
+                  created="2026-03-01T00:00:00Z"),
+        _fake_pod("web-term", "ReplicaSet", "web-ddd", {"app": {"cpu": "8"}}, deleting=True,
+                  created="2026-03-02T00:00:00Z"),
+        _fake_pod("db-0", "StatefulSet", "db", {"pg": {"cpu": "2"}}),
+        _fake_pod("other-1", "ReplicaSet", "other-eee", {"x": {"cpu": "1"}}),
+    ]}
+    look = WW.build_pod_requests_lookup(pods_by_ns, {("acme", "web"), ("acme", "db")})
+    _check("[lookup] the newest Running, non-terminating pod of the workload; injected container included",
+           look[("acme", "web")],
+           {"app": {"cpu": 600, "memory": 256 * M}, "istio": {"cpu": 400, "memory": 128 * M}})
+    _check("[lookup] StatefulSet pods map to their workload; workloads that were not asked for are absent",
+           (look[("acme", "db")], ("acme", "other") in look), ({"pg": {"cpu": 2000, "memory": None}}, False))
+
+    def _tmpl(cpu="600m"):
+        return {"requests": {"cpu": cpu, "memory": "256Mi"}, "limits": {"cpu": "2", "memory": "512Mi"}}
+    app = lambda: _CRec(container_name="app", template_resources=_tmpl())  # noqa: E731
+    prom = {"app": _hpa_prom(500, 300, 1600)}
+    pod = {"app": {"cpu": 600, "memory": 256 * M}, "istio": {"cpu": 400, "memory": 128 * M}}
+
+    # ── injected sidecar: the HPA sums the sidecar's request too ────────
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container=prom,
+                               hpa_lookup=_hpa_lookup(_autoscaler()),
+                               pod_requests={("acme", "web"): pod})
+    e = entries[0]
+    m = e.hpa_report[0]
+    _check("[injected] the pod sum includes the sidecar the workload spec does not list (600m + 400m)",
+           (m.old_request, m.new_request), (1000, 900))
+    _check("[injected] ...so the target is round(1000 x 70 / 900) = 78, not the 84 the spec alone would give",
+           e.hpa["metrics"][0]["averageUtilization"], 78)
+    _check("[injected] only the managed container is in the CR", [c["name"] for c in e.containers], ["app"])
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(300, 200, 1600)},
+                               hpa_lookup=_hpa_lookup(_autoscaler()), mode="preserve",
+                               pod_requests={("acme", "web"): pod})
+    _check("[injected] preserve clamps the pod SUM: the managed container absorbs it beside the fixed sidecar",
+           (entries[0].containers[0]["requests"]["cpu"], entries[0].hpa_report[0].new_request),
+           ("374m", 774))
+
+    # running pods differ from the live CR mid-rollout: the pod is what the HPA sees
+    live = {"containers": {"app": {"requests": {"cpu": "500m", "memory": "256Mi"},
+                                   "limits": {"cpu": "2", "memory": "512Mi"}}}}
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container=prom,
+                               hpa_lookup=_hpa_lookup(_autoscaler()), state=live,
+                               pod_requests={("acme", "web"): pod})
+    _check("[window] the baseline is what the pod actually runs (600m), not the CR that is still rolling out (500m)",
+           entries[0].hpa_report[0].old_request, 1000)
+
+    # no running pod readable -> unknown -> hold
+    with _LogCapture("src.writeback_webhook") as cap:
+        entries, *_ = _hpa_entries(containers=[app()], prom_by_container=prom,
+                                   hpa_lookup=_hpa_lookup(_autoscaler()), pod_requests={})
+    _check("[no-pod] pods were listed but none of the workload is running/readable: scaled resource held, "
+           "one warning, no spec.hpa invented",
+           (entries[0].containers[0]["requests"]["cpu"], entries[0].hpa,
+            cap.text.count("[hpa] acme/web"), "no running pod" in cap.text), ("600m", None, 1, True))
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container=prom,
+                               hpa_lookup=_hpa_lookup(_autoscaler()), pod_requests=None)
+    _check("[no-pod] callers that give no pod listing at all fall back to the CR / pod template baseline",
+           (entries[0].hpa_report[0].old_request, entries[0].hpa_report[0].new_request), (600, 500))
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container=prom, hpa_lookup={}, pod_requests={})
+    _check("[no-pod] no autoscaler: the missing pod does not matter", entries[0].containers[0]["requests"]["cpu"],
+           "500m")
+
+    # ── usage of containers the tool does not size ──────────────────────
+    side = _CRec(container_name="side", template_resources=_tmpl("400m"))
+    two = [_CRec(container_name="app", template_resources=_tmpl("600m")), side]
+    calls: list = []
+
+    def _usage(cfg, rec, container, resource):
+        calls.append((container, resource))
+        return {"side": 380, "istio": 150}.get(container)
+    p2 = {"app": _hpa_prom(150, 100, 600), "side": _hpa_prom(100, 50, 400)}
+    entries, *_ = _hpa_entries(containers=two, prom_by_container=p2, skip_containers=["side"],
+                               hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90)])),
+                               usage_fn=_usage)
+    e = entries[0]
+    _check("[usage] the skipped container's usage is queried (same percentile / window), by name",
+           ("side", "cpu") in calls, True)
+    _check("[usage] ...and included: 100m + 380m of usage x 1.2 needs the pod request raised (app 150m -> 240m)",
+           (e.containers[0]["requests"]["cpu"], e.hpa_report[0].request_action),
+           ("240m", "raised-for-headroom"))
+    entries, *_ = _hpa_entries(containers=two, prom_by_container=p2, skip_containers=["side"],
+                               hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90)])),
+                               usage_fn=lambda *a: None)
+    e = entries[0]
+    _check("[usage] still unknown after the query: the scaled resource is held, not accepted unchecked "
+           "(app stays 600m instead of dropping to 150m)",
+           (e.containers[0]["requests"]["cpu"], e.hpa_report[0].request_action), ("600m", "held-usage-unknown"))
+    _check("[usage] ...and the target stays at the anchor's", e.hpa["metrics"][0]["averageUtilization"], 90)
+    calls.clear()
+    _hpa_entries(containers=two, prom_by_container=p2, skip_containers=["side"], mode="preserve",
+                 hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90)])), usage_fn=_usage)
+    _check("[usage] the preserve modes do not need usage: nothing is queried", calls, [])
+    calls.clear()
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(150, 100, 600)},
+                               hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90)])),
+                               pod_requests={("acme", "web"): {**pod, "app": {"cpu": 600, "memory": 256 * M}}},
+                               usage_fn=_usage)
+    _check("[usage] an injected container (not in the workload spec) is queried by its name",
+           ("istio", "cpu") in calls, True)
+    _check("[usage] ...100m + 150m of usage x 1.2 = 300m must stay under the 90% scale point of the pod",
+           entries[0].hpa_report[0].new_scale_point >= (100 + 150) * 1.2, True)
+
+    # planner: a managed container whose own usage is unknown holds too
+    cs = [_hc("app", 1000, 500, None)]
+    plan, _ = _hpa_plan(containers=cs, metrics=[H.HpaMetric("cpu", "Utilization", 90)], anchors=None)
+    _check("[planner] unknown usage out of bounds: request held (not accepted unchecked)",
+           (plan.metrics[0].new_request, plan.metrics[0].request_action, any("headroom" in n for n in plan.notes)),
+           (1000, "held-usage-unknown", True))
+
+
 def section_hpa_webhook() -> None:
     """Webhook side: spec.hpa parsing, the autoscaler lookup, JSONPatch for an
     HPA / KEDA ScaledObject, and the admission handler with its opt-in flag."""
@@ -14816,6 +14965,13 @@ def section_hpa_chart() -> None:
     _check("[rbac] an enabled adapter adds its own read grant (get/list/watch)",
            (rules["keda.sh"]["resources"], sorted(rules["keda.sh"]["verbs"])),
            (["scaledobjects"], ["get", "list", "watch"]))
+    def _pods_rule(extra):
+        d = _docs(extra, "templates/clusterrole.yaml")
+        return [r for r in d[0]["rules"] if r["apiGroups"] == [""] and r["resources"] == ["pods"]]
+    _check("[rbac] pods are read for the HPA-aware step even with OOM detection off",
+           (bool(_pods_rule("config.oomDetectionEnabled=false,config.hpaMode=adjust")),
+            bool(_pods_rule("config.oomDetectionEnabled=false,rbac.autoscalerRead=true"))), (True, True))
+    _check("[rbac] ...and not when neither needs them", _pods_rule("config.oomDetectionEnabled=false"), [])
     docs = _docs("config.hpaAdapters={keda}", "templates/clusterrole.yaml")
     _check("[rbac] hpaMode ignore (default): no autoscaler grants, adapters included",
            [r for r in docs[0]["rules"] if "autoscaling" in r["apiGroups"] or "keda.sh" in r["apiGroups"]], [])
@@ -15014,6 +15170,7 @@ def main() -> int:
     section_hpa_planning()
     section_hpa_writeback()
     section_hpa_unknown_state()
+    section_hpa_running_pods()
     section_hpa_webhook()
     section_hpa_chart()
     section_overrides_unit_file()

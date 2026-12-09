@@ -270,6 +270,7 @@ def write_back_webhook_all(
     adopt_foreign_crs: bool = False,
     hpa_lookup: dict | None = None,
     hpa_failed_namespaces: set[str] | None = None,
+    pod_requests_lookup: dict | None = None,
 ) -> list[tuple[str, list[str]]] | None:
     """Generate ResourceOverride CR files and commit them to the configured central repo.
 
@@ -317,6 +318,7 @@ def write_back_webhook_all(
         health_gate_lookup=health_gate_lookup,
         hpa_lookup=hpa_lookup,
         hpa_failed_namespaces=hpa_failed_namespaces,
+        pod_requests_lookup=pod_requests_lookup,
     )
     _log_hpa_manual_summary(entries)
     if held_report:
@@ -544,6 +546,7 @@ def _build_entries(
             autoscalers=autoscalers, failed_namespaces=hpa_failed,
             pod_requests=(pod_requests_lookup or {}).get((rec.namespace, rec.target_name))
             if pod_requests_lookup is not None else None,
+            pods_known=pod_requests_lookup is not None,
         )
         out.append(WebhookEntry(
             namespace=rec.namespace,
@@ -698,7 +701,7 @@ _HPA_STATIC_LOGGED: set[tuple] = set()
 def _apply_hpa(
     rec, cfg: Config, payload: list[dict], *,
     oom_state: dict | None, oom_memory_up: bool, autoscalers: dict, failed_namespaces: set[str],
-    pod_requests: dict | None = None,
+    pod_requests: dict | None = None, pods_known: bool = False,
 ) -> tuple[list[dict], dict | None, list, dict]:
     """HPA-aware step: `(payload, spec.hpa block | None, per-metric plans, CR annotations)`.
 
@@ -782,8 +785,18 @@ def _apply_hpa(
     a = found[0]
     if not a.metrics:
         return payload, None, [], {}
+    if pods_known and pod_requests is None:
+        return _unknown("no running pod of the workload could be read, so the pod-level request sum "
+                        "(including containers injected at admission) is unknown")
 
     states = _hpa_container_states(rec, payload, prev_res, pod_requests)
+    if rc.hpa_mode == _hpa.ADJUST:
+        # The headroom check needs the usage of EVERY container the metric is
+        # computed over — also the ones the tool does not size.
+        for resource in sorted({m.resource for m in a.utilization_metrics()}):
+            for st in states:
+                if st.new.get(resource) is None and st.usage.get(resource) is None and st.baseline.get(resource):
+                    st.usage[resource] = _hpa_query_usage(cfg, rec, st.name, resource)
     plan = _hpa.plan_autoscaler(a, states, rc, cr_hpa=live_hpa,
                                 anchors=_hpa.parse_anchor(live_anns), oom_memory_up=oom_memory_up)
     new_payload = _hpa_apply_moves(payload, plan.requests, bounds)
@@ -1811,10 +1824,61 @@ class OomEvent:
     trap_limit_bytes: int   # the limit that was killing the container
 
 
+def list_pods(core_v1_api, namespaces: list[str]) -> tuple[dict[str, list], set[str]]:
+    """`({namespace: [pod, ...]}, failed_namespaces)` — one listing per
+    namespace, shared by OOM detection and the HPA-aware step (which reads a
+    running pod's requests). A namespace that cannot be listed is reported,
+    never guessed."""
+    from kubernetes.client.rest import ApiException
+    pods: dict[str, list] = {}
+    failed: set[str] = set()
+    for ns in sorted(set(namespaces)):
+        try:
+            pods[ns] = list(core_v1_api.list_namespaced_pod(ns).items or [])
+        except ApiException as exc:
+            _log.warning("[pods] failed to list pods in %s: %s", ns, exc)
+            failed.add(ns)
+    return pods, failed
+
+
+def build_pod_requests_lookup(pods_by_ns: dict, workload_keys: set[tuple[str, str]]) -> dict:
+    """`{(ns, workload): {container: {"cpu": m | None, "memory": bytes | None}}}`
+    from the newest Running, non-terminating pod of each workload.
+
+    An autoscaler's utilization is computed over every container of the pod —
+    including ones injected at admission (service-mesh proxies and the like)
+    that the workload's own spec does not list — so the pod, not the spec, is
+    the source of the pod-level request sum. Init containers do not count.
+    """
+    out: dict = {}
+    for ns, pods in pods_by_ns.items():
+        best: dict = {}
+        for pod in pods:
+            if getattr(pod.status, "phase", None) != "Running" or pod.metadata.deletion_timestamp:
+                continue
+            wl = _resolve_workload_name_from_pod(pod)
+            if not wl or (ns, wl) not in workload_keys:
+                continue
+            created = str(pod.metadata.creation_timestamp or "")
+            if wl not in best or created > best[wl][0]:
+                best[wl] = (created, pod)
+        for wl, (_, pod) in best.items():
+            reqs = {}
+            for c in pod.spec.containers or []:
+                r = getattr(c.resources, "requests", None) or {}
+                reqs[c.name] = {
+                    "cpu": (_parse_cpu_m(str(r["cpu"])) or None) if r.get("cpu") else None,
+                    "memory": (_parse_memory_bytes(str(r["memory"])) or None) if r.get("memory") else None,
+                }
+            out[(ns, wl)] = reqs
+    return out
+
+
 def detect_oom_events(
     core_v1_api,
     namespaces: list[str],
     workload_keys: set[tuple[str, str]],
+    pods_by_ns: dict | None = None,
 ) -> dict[tuple[str, str, str], OomEvent]:
     """List pods in opted-in namespaces, scan `lastState.terminated`,
     and return the most-recent OOM per `(ns, workload, container)`.
@@ -1827,17 +1891,25 @@ def detect_oom_events(
     Pods are mapped to workload via ownerReferences (Deployment via
     ReplicaSet, StatefulSet directly, DaemonSet directly). Pods with
     no resolvable workload are skipped silently.
+
+    `pods_by_ns` is a listing already made by `list_pods` (shared with the
+    HPA-aware step); without it the pods are listed here.
     """
     from kubernetes.client.rest import ApiException
 
     events: dict[tuple[str, str, str], OomEvent] = {}
     for ns in sorted(set(namespaces)):
-        try:
-            result = core_v1_api.list_namespaced_pod(ns)
-        except ApiException as exc:
-            _log.warning("[oom] failed to list pods in %s: %s — skipping ns", ns, exc)
-            continue
-        for pod in result.items or []:
+        if pods_by_ns is not None:
+            if ns not in pods_by_ns:
+                continue   # its listing failed (already warned by `list_pods`)
+            items = pods_by_ns[ns]
+        else:
+            try:
+                items = core_v1_api.list_namespaced_pod(ns).items or []
+            except ApiException as exc:
+                _log.warning("[oom] failed to list pods in %s: %s — skipping ns", ns, exc)
+                continue
+        for pod in items:
             workload_name = _resolve_workload_name_from_pod(pod)
             if not workload_name:
                 continue

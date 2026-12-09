@@ -393,6 +393,15 @@ def cmd_sync(args: argparse.Namespace) -> int:
         oom_state_lookup = fetch_oom_state(co_api, opt_in_namespaces,
                                            failed_namespaces=live_state_failed)
 
+        # One pod listing, shared by OOM detection and the HPA-aware step
+        # (which reads a running pod's requests, injected containers included).
+        from src.writeback_webhook import list_pods
+        hpa_wanted = any(eff.resource.hpa_mode != "ignore" for _, eff in pairs)
+        core_v1 = client.CoreV1Api()
+        pods_by_ns: dict | None = None
+        if cfg.resource.oom_detection_enabled or hpa_wanted:
+            pods_by_ns, _pods_failed = list_pods(core_v1, opt_in_namespaces)
+
         if cfg.resource.oom_detection_enabled:
             from src.writeback_webhook import detect_oom_events
             from src.overrides import (
@@ -419,9 +428,9 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
             # Detection: scan pods. Limit to workloads we actually process
             # (filters out non-Deployment/StatefulSet/DaemonSet pods).
-            core_v1 = client.CoreV1Api()
             workload_keys = {(rec.namespace, rec.target_name) for rec, _ in pairs}
-            oom_events_lookup = detect_oom_events(core_v1, opt_in_namespaces, workload_keys)
+            oom_events_lookup = detect_oom_events(core_v1, opt_in_namespaces, workload_keys,
+                                                  pods_by_ns=pods_by_ns)
             if oom_events_lookup:
                 _log.info(
                     "[oom] detected %d fresh OOM event(s) across %d workload(s); "
@@ -475,6 +484,11 @@ def cmd_sync(args: argparse.Namespace) -> int:
         if hpa_lookup:
             _log.info("[hpa] %d workload(s) are scaled by an autoscaler",
                       len(hpa_lookup))
+        pod_requests_lookup = None
+        if hpa_wanted and pods_by_ns is not None:
+            from src.writeback_webhook import build_pod_requests_lookup
+            pod_requests_lookup = build_pod_requests_lookup(
+                pods_by_ns, {(rec.namespace, rec.target_name) for rec, _ in pairs})
 
         provider = None if cfg.is_direct else build_provider(
             repo_url=cfg.cr_writeback.repo_url,
@@ -509,6 +523,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 adopt_foreign_crs=cfg.direct_adopt_foreign_crs,
                 hpa_lookup=hpa_lookup,
                 hpa_failed_namespaces=hpa_failed,
+                pod_requests_lookup=pod_requests_lookup,
             )
         except GitPushError as exc:
             _log.error("[push] %s", exc)

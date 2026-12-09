@@ -515,6 +515,8 @@ def _decide_request(mode, sp, t0, p0, p1, usage, saturated, tmin, tmax, headroom
             bound = hi if needed > hi else lo
             # Idle-HPA rule: the target sits at the nearest bound, and the
             # scale point may drop only while it stays above observed usage.
+            if bound * p1 < sp and usage is None:
+                return p1, "usage-unknown"
             if usage is not None and bound * p1 < sp:
                 min_req = -(-int(usage * (1 + headroom) * 100) // bound)
                 if p1 < min_req:
@@ -576,7 +578,7 @@ def _scope_sums(containers: list[ContainerState], cur: dict, metric: HpaMetric):
         else:
             fixed += b
         u = c.usage.get(r)
-        usage = None if (usage is None or u is None or cur[c.name].get(r) is None) else usage + u
+        usage = None if (usage is None or u is None) else usage + u
     return (managed, fixed, p0, usage, tuple(c.name for c in scope)), ""
 
 
@@ -696,7 +698,21 @@ def plan_autoscaler(
         new_p1, action = _decide_request(
             rc.hpa_mode, sp, t0, p0, p1, usage, a.saturated, rc.hpa_target_min,
             rc.hpa_target_max, rc.hpa_scale_point_headroom, exempt)
-        if new_p1 != p1 and managed and _spread(cur, managed, r, fixed, new_p1):
+        if action == "usage-unknown":
+            # The headroom cannot be checked: hold the resource rather than
+            # accept the lower scale point unchecked.
+            by_name = {c.name: c for c in containers}
+            for c in managed:
+                hv = by_name[c].hold_value(r)
+                if hv:
+                    cur[c][r] = hv
+                    plan.requests.setdefault(c, {})[r] = hv
+            p1 = fixed + sum(cur[c][r] for c in managed)
+            action = "held-usage-unknown"
+            plan.notes.append(
+                f"{r}: observed usage of the pod's containers is unknown, so the scale-point "
+                f"headroom cannot be checked — the request is held at its current value")
+        elif new_p1 != p1 and managed and _spread(cur, managed, r, fixed, new_p1):
             for c in managed:
                 plan.requests.setdefault(c, {})[r] = cur[c][r]
             p1 = fixed + sum(cur[c][r] for c in managed)
@@ -779,7 +795,9 @@ def _describe(mp: MetricPlan, rc) -> None:
             why += "; usage unknown, headroom not checked"
     else:
         why = mp.branch
-    if mp.request_action == "moved-by-bounds":
+    if mp.request_action == "held-usage-unknown":
+        why += "; usage unknown, so the request is held (headroom cannot be checked)"
+    elif mp.request_action == "moved-by-bounds":
         why += "; a request bound or floor moved the request off the planned value"
     elif mp.request_action == "clamped":
         why += "; request clamped to keep the scale point in bounds (preserve)"
