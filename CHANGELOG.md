@@ -23,9 +23,11 @@ negative or non-numeric value is ignored with a warning.
 **Added — goal presets (`config.cpuGoal`, `config.memGoal`).** `savings`,
 `balanced` or `reliability` set a resource's request percentile and request
 margin (CPU p80/+5%, p90/+10%, p95/+20%; memory p85/+5%, p90/+10%,
-p99/+20%; `balanced` equals the defaults). An explicit percentile / request
-margin wins over the goal at the same layer; a more specific layer wins
-whichever it sets. Unknown goals fail startup (and the chart schema) and are
+p99/+20%; `balanced` matches the defaults while `marginFraction` stays
+`0.10`). An explicit percentile / request margin wins over the goal at the
+same layer; a more specific layer wins whichever it sets, including a
+`marginFraction` over a less specific goal's margin; `cpuGoal: ""` (or
+`none`) clears an inherited goal. Unknown goals fail startup (and the chart schema) and are
 ignored with a warning in annotations.
 
 **Changed — the chart renders `config.cpuPercentile` / `memPercentile` as

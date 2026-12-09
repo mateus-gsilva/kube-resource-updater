@@ -635,9 +635,11 @@ for one resource in a single word. Empty (the default) means no preset.
 
 Rationale:
 
-- `balanced` equals the built-in defaults (p90, +10%), so choosing it changes
-  nothing; it exists so a namespace can name the default explicitly and so a
-  workload can return to it under a namespace that picked another goal.
+- `balanced` matches the built-in defaults (p90, +10%) as long as
+  `marginFraction` stays at its default `0.10`. With another `marginFraction`
+  it is not a no-op: it pins the request margin at +10% (the goal wins over
+  `marginFraction` at the same layer). To return to plain defaults under an
+  inherited goal, clear it with `cpuGoal: ""` instead.
 - CPU is compressible: usage above the request is throttled (or borrowed from
   idle capacity), not killed, so `savings` can sit at p80. Memory is not, so
   its `savings` stays at p85 and `reliability` goes to p99.
@@ -657,13 +659,20 @@ Precedence, per knob (percentile, request margin):
    `cpuGoal: savings` overrides a namespace's `cpuPercentile: "0.70"`, and a
    workload's `cpuPercentile` overrides only the percentile of a namespace's
    goal (the goal's margin still applies).
-3. A goal sets the per-type request margin, so it wins over `marginFraction`,
-   which stays the fallback for whatever neither sets (the limit margins).
+3. A goal sets the per-type request margin. At the same layer it wins over
+   `marginFraction`; a `marginFraction` set at a MORE specific layer wins over
+   a less specific layer's goal margin (an explicit `cpuRequestMargin` still
+   wins over any `marginFraction`, as before). `marginFraction` stays the
+   fallback for whatever nothing else sets (the limit margins).
+4. `cpuGoal: ""` (or `"none"`) at a layer clears the goals of less specific
+   layers; their explicit percentile / margin values still apply, otherwise
+   the built-in default does.
 
 Since presets need an unset percentile to apply at the helm layer, the chart
 renders `cpuPercentile` / `memPercentile` as `""` (unset → the goal's value,
 else `0.90`). An unknown goal is rejected at startup in helm values (and by
-`values.schema.json`), and ignored with a warning in an annotation.
+`values.schema.json`), and ignored with a warning in an annotation; `""` and
+`none` mean "no goal" everywhere.
 
 ### Step 3 — Fallback to multiplier
 

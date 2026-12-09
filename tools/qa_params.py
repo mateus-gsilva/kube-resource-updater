@@ -13456,6 +13456,58 @@ def section_goal_presets() -> None:
     _check("[per-resource] cpu and memory goals resolve independently",
            (eff.cpu_percentile, eff.mem_percentile), (0.95, 0.85))
 
+    # ── marginFraction across layers ───────────────────────────────────
+    _check("[balanced] not a no-op when marginFraction differs: goal margin 0.10 wins",
+           (_RC.from_dict({"marginFraction": "0.20"}).effective_cpu_request_margin,
+            _RC.from_dict({"marginFraction": "0.20", "cpuGoal": "balanced"})
+            .effective_cpu_request_margin), (0.20, 0.10))
+    hg = _base_config()
+    hg.resource = _RC.from_dict({"cpuGoal": "reliability"})
+    eff = resolve_for_workload(hg, {}, {P + "marginFraction": "0.30"}).resource
+    _check("[layers] workload marginFraction beats a helm goal's request margin",
+           (eff.effective_cpu_request_margin, eff.cpu_percentile), (0.30, 0.95))
+    eff = resolve_for_workload(base, {P + "cpuGoal": "savings"},
+                               {P + "marginFraction": "0.30"}).resource
+    _check("[layers] workload marginFraction beats a namespace goal's request margin",
+           eff.effective_cpu_request_margin, 0.30)
+    eff = resolve_for_workload(base, {}, {P + "cpuGoal": "savings",
+                                          P + "marginFraction": "0.30"}).resource
+    _check("[layers] same layer: goal margin beats marginFraction",
+           eff.effective_cpu_request_margin, 0.05)
+    eff = resolve_for_workload(hg, {P + "marginFraction": "0.30"},
+                               {P + "cpuGoal": "savings"}).resource
+    _check("[layers] workload goal beats a namespace marginFraction",
+           eff.effective_cpu_request_margin, 0.05)
+    he = _base_config()
+    he.resource = _RC.from_dict({"cpuRequestMargin": "0.07"})
+    eff = resolve_for_workload(he, {}, {P + "marginFraction": "0.30"}).resource
+    _check("[layers] explicit helm cpuRequestMargin still beats a workload marginFraction "
+           "(unchanged semantics)", eff.effective_cpu_request_margin, 0.07)
+
+    # ── clearing an inherited goal ─────────────────────────────────────
+    eff = resolve_for_workload(base, {P + "cpuGoal": "reliability"}, {P + "cpuGoal": ""}).resource
+    _check("[clear] workload cpuGoal \"\" clears a namespace goal (defaults back)",
+           (eff.cpu_goal, eff.cpu_percentile, eff.effective_cpu_request_margin),
+           ("", 0.90, 0.10))
+    eff = resolve_for_workload(base, {P + "cpuGoal": "reliability"},
+                               {P + "cpuGoal": "none"}).resource
+    _check("[clear] 'none' clears too", (eff.cpu_goal, eff.cpu_percentile), ("", 0.90))
+    hx = _base_config()
+    hx.resource = _RC.from_dict({"cpuPercentile": "0.85", "marginFraction": "0.15"})
+    eff = resolve_for_workload(hx, {P + "cpuGoal": "reliability"}, {P + "cpuGoal": ""}).resource
+    _check("[clear] cleared goal falls back to the helm explicit percentile / marginFraction",
+           (eff.cpu_percentile, eff.effective_cpu_request_margin), (0.85, 0.15))
+    eff = resolve_for_workload(hg, {}, {P + "cpuGoal": "none"}).resource
+    _check("[clear] a workload can clear a helm-level goal",
+           (eff.cpu_goal, eff.cpu_percentile, eff.effective_cpu_request_margin),
+           ("", 0.90, 0.10))
+    eff = resolve_for_workload(base, {P + "cpuGoal": ""}, {P + "cpuGoal": "savings"}).resource
+    _check("[clear] a more specific goal still applies under a cleared namespace",
+           eff.cpu_percentile, 0.80)
+    _check("[clear] helm cpuGoal 'none' = no preset",
+           (_RC.from_dict({"cpuGoal": "none"}).cpu_goal,
+            _RC.from_dict({"cpuGoal": "none"}).cpu_percentile), ("", 0.90))
+
     tc = _ut.TestCase()
     with tc.assertLogs("src.overrides", "WARNING") as cm:
         eff = resolve_for_workload(base, {P + "cpuGoal": "savings"},
@@ -13493,7 +13545,7 @@ def section_goal_presets() -> None:
            ("0", "0", "0", "0"))
     _check("[chart] schema enumerates goal values",
            (props.get("cpuGoal", {}).get("enum"), props.get("memGoal", {}).get("enum")),
-           (["", "savings", "balanced", "reliability"],) * 2)
+           (["", "none", "savings", "balanced", "reliability"],) * 2)
     _check("[chart] schema declares the four thresholds",
            all(k in props for k in ("minCpuChangeM", "minCpuChangePercent",
                                     "minMemoryChangeMi", "minMemoryChangePercent")), True)

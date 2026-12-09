@@ -184,7 +184,10 @@ config:
   ##   memory: savings p85 +5%   balanced p90 +10%   reliability p99 +20%
   ## An explicit cpuPercentile / cpuRequestMargin (or mem*) wins over the goal
   ## at the same layer; a more specific layer (workload > namespace > helm)
-  ## wins whichever of the two it sets. Limits are not affected.
+  ## wins whichever of the two it sets (a more specific marginFraction beats a
+  ## less specific goal's margin; "" or "none" clears an inherited goal).
+  ## "balanced" matches the defaults only while marginFraction is 0.10.
+  ## Limits are not affected.
   ## Per-workload override: `kube-resource-updater.cpuGoal: "reliability"`.
   ## @param config.cpuGoal CPU recommendation goal preset (savings | balanced | reliability; empty = none)
   cpuGoal: ""

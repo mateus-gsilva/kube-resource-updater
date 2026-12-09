@@ -169,34 +169,88 @@ def _parse_percent_threshold(s: str) -> float:
 
 
 def _parse_goal(s: str) -> str:
+    """A goal name, or "" for "" / "none" (clears an inherited goal)."""
     v = (s or "").strip().lower()
+    if v in ("", "none"):
+        return ""
     if v not in GOALS:
-        raise ValueError(f"expected one of {', '.join(GOALS)}, got {s!r}")
+        raise ValueError(f"expected one of {', '.join(GOALS)} (or \"\" / none), got {s!r}")
     return v
 
 
-# Goal key → (preset table, percentile key, request-margin key) it expands to.
-_GOAL_KEYS: dict[str, tuple[str, str, str]] = {
-    "cpuGoal": ("cpu", "cpuPercentile", "cpuRequestMargin"),
-    "memGoal": ("mem", "memPercentile", "memRequestMargin"),
+# Goal key → (preset table, percentile key, request-margin key, attribute prefix).
+_GOAL_KEYS: dict[str, tuple[str, str, str, str]] = {
+    "cpuGoal": ("cpu", "cpuPercentile", "cpuRequestMargin", "cpu"),
+    "memGoal": ("mem", "memPercentile", "memRequestMargin", "mem"),
 }
 
+_DEFAULT_PERCENTILE = 0.90
 
-def _expand_goals(layer: Mapping[str, Any]) -> dict[str, Any]:
-    """Turn a layer's goal into the percentile / request margin it implies.
 
-    Runs per layer BEFORE the layers are merged, so an explicit value at the
-    same layer wins over the goal (`setdefault`), and a more specific layer
-    wins over a less specific one whichever of the two it sets.
+def _resolve_goal_knobs(base_rc, layers: list[Mapping[str, Any]]) -> dict[str, Any]:
+    """Resolve goal, percentile and request margin per resource across layers.
+
+    `layers` runs most specific first (workload, namespace, helm). Per knob,
+    the first layer that decides wins; within one layer an explicit value
+    beats the goal, and the goal beats that layer's `marginFraction`:
+
+      - percentile: explicit `<res>Percentile`, else a goal's preset;
+      - request margin: explicit `<res>RequestMargin`, else a goal's preset
+        unless a MORE specific layer set `marginFraction` (that fallback then
+        applies — a more specific layer wins over a less specific goal);
+      - a goal of "" (or "none") clears goals of less specific layers; their
+        explicit values still apply.
+
+    Returns ResourceConfig attribute overrides, only for resources where some
+    layer involves a goal (otherwise the plain merge already decided).
     """
-    out = dict(layer)
-    for goal_key, (table, pct_key, margin_key) in _GOAL_KEYS.items():
-        goal = layer.get(goal_key)
-        if not goal:
+    helm = layers[-1]
+    out: dict[str, Any] = {}
+    for goal_key, (table, pct_key, margin_key, attr) in _GOAL_KEYS.items():
+        if not any(goal_key in layer for layer in layers):
             continue
-        percentile, margin = GOAL_PRESETS[table][goal]
-        out.setdefault(pct_key, percentile)
-        out.setdefault(margin_key, margin)
+        helm_goal = bool(helm.get(goal_key))
+
+        goal = ""
+        for layer in layers:
+            if goal_key in layer:
+                goal = layer[goal_key]
+                break
+
+        pct = None
+        cleared = False
+        for layer in layers:
+            if pct_key in layer:
+                pct = layer[pct_key]
+                break
+            if goal_key in layer:
+                if not layer[goal_key]:
+                    cleared = True
+                elif not cleared:
+                    pct = GOAL_PRESETS[table][layer[goal_key]][0]
+                    break
+        if pct is None:
+            pct = _DEFAULT_PERCENTILE if helm_goal else getattr(base_rc, f"{attr}_percentile")
+
+        margin, found, cleared, mf_seen = None, False, False, False
+        for layer in layers:
+            if margin_key in layer:
+                margin, found = layer[margin_key], True
+                break
+            if goal_key in layer:
+                if not layer[goal_key]:
+                    cleared = True
+                elif not cleared and not mf_seen:
+                    margin, found = GOAL_PRESETS[table][layer[goal_key]][1], True
+                    break
+            if "marginFraction" in layer:
+                mf_seen = True
+        if not found:
+            margin = None if helm_goal else getattr(base_rc, f"{attr}_request_margin")
+
+        out[f"{attr}_goal"] = goal
+        out[f"{attr}_percentile"] = pct
+        out[f"{attr}_request_margin"] = margin
     return out
 
 
@@ -695,4 +749,9 @@ def resolve_for_workload(
         scope="workload",
         source=f"{namespace_name}/{workload_name}" if workload_name else "workload",
     )
-    return apply(base, merge(_expand_goals(ns_overrides), _expand_goals(wl_overrides)))
+    eff = apply(base, merge(ns_overrides, wl_overrides))
+    knobs = _resolve_goal_knobs(
+        base.resource, [wl_overrides, ns_overrides, base.resource.goal_layer])
+    if not knobs:
+        return eff
+    return dataclasses.replace(eff, resource=dataclasses.replace(eff.resource, **knobs))

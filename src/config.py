@@ -82,8 +82,8 @@ def _int_bound(val, default: int = 0, *, field: str = "") -> int:
 
 
 # Recommendation goal presets: (request percentile, request margin) per
-# resource. "balanced" equals the built-in defaults, so choosing it is a
-# no-op. CPU is compressible (a short peak above the request is throttled,
+# resource. "balanced" matches the built-in defaults while marginFraction
+# stays 0.10 (it pins the request margin at 0.10 otherwise). CPU is compressible (a short peak above the request is throttled,
 # not killed), so "savings" can sit lower than memory's; memory is not, so
 # "reliability" goes to p99. Limits are untouched — they come from
 # max_over_time, the limit margins and the OOM path.
@@ -95,10 +95,39 @@ GOALS: tuple[str, ...] = ("savings", "balanced", "reliability")
 
 
 def _goal(val) -> str:
-    """Normalise a goal value: trimmed, lower-case, "" when unset."""
+    """Normalise a goal value: trimmed, lower-case; unset or "none" → ""."""
     if val is None:
         return ""
-    return str(val).strip().lower()
+    v = str(val).strip().lower()
+    return "" if v == "none" else v
+
+
+# Keys of the helm layer the goal resolver needs, kept raw (explicit only).
+_GOAL_LAYER_KEYS = ("cpuGoal", "cpuPercentile", "cpuRequestMargin",
+                    "memGoal", "memPercentile", "memRequestMargin", "marginFraction")
+
+
+def _goal_layer(raw: dict) -> dict:
+    """The helm layer's explicitly-set goal-related keys, typed.
+
+    Lets the annotation resolver apply "explicit beats goal at a layer, more
+    specific layer wins" across helm, namespace and workload.
+    """
+    out: dict = {}
+    for key in _GOAL_LAYER_KEYS:
+        val = raw.get(key)
+        if val is None or (val == "" and not key.endswith("Goal")):
+            continue
+        if key.endswith("Goal"):
+            g = _goal(val)
+            if g in GOALS:
+                out[key] = g
+            continue
+        try:
+            out[key] = float(val)
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 def _float_or(val, default: float) -> float:
@@ -214,6 +243,8 @@ class ResourceConfig:
     min_cpu_change_percent: float = 0.0
     min_memory_change_mi: int = 0
     min_memory_change_percent: float = 0.0
+    # Explicitly-set goal-related keys of the helm layer (see `_goal_layer`).
+    goal_layer: dict = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def apply_thresholds_enabled(self) -> bool:
@@ -308,6 +339,7 @@ class ResourceConfig:
             min_memory_change_mi=_int_bound(
                 d.get("minMemoryChangeMi", 0) or 0, field="minMemoryChangeMi"),
             min_memory_change_percent=float(d.get("minMemoryChangePercent", 0) or 0),
+            goal_layer=_goal_layer(d),
         )
 
     @classmethod
@@ -363,6 +395,14 @@ class ResourceConfig:
             min_cpu_change_percent=float(env.get("MIN_CPU_CHANGE_PERCENT", "0") or 0),
             min_memory_change_mi=int(env.get("MIN_MEMORY_CHANGE_MI", "0") or 0),
             min_memory_change_percent=float(env.get("MIN_MEMORY_CHANGE_PERCENT", "0") or 0),
+            goal_layer=_goal_layer({
+                "cpuGoal": env.get("CPU_GOAL"), "memGoal": env.get("MEM_GOAL"),
+                "cpuPercentile": env.get("CPU_PERCENTILE") or None,
+                "memPercentile": env.get("MEM_PERCENTILE") or None,
+                "cpuRequestMargin": env.get("CPU_REQUEST_MARGIN") or None,
+                "memRequestMargin": env.get("MEM_REQUEST_MARGIN") or None,
+                "marginFraction": env.get("MARGIN_FRACTION") or None,
+            }),
         )
 
 
