@@ -33,6 +33,9 @@ from src.workload import list_workloads
 from src.writeback_webhook import (
     CR_NAME_MAX,
     _build_containers_payload,
+    _hpa_step_for,
+    build_pod_requests_lookup,
+    list_pods,
     cr_name_collisions,
     cr_name_for,
     detect_oom_events,
@@ -174,6 +177,24 @@ def run_explain(target: str, cfg, *, apps_api, batch_api, core_api, custom_api,
             notes.append(f"the Prometheus data-access check FAILED ({detail}); a sync would abort "
                          "before writing anything, and the values below may be empty or wrong")
 
+    # The HPA-aware step, with the sync's own discovery (autoscalers of this namespace,
+    # the requests of a running pod). A read that fails is reported, and the shared
+    # step then holds the scaled resources exactly as the sync would.
+    hpa_step, hpa_out = None, {}
+    if eff.resource.hpa_mode != "ignore":
+        from src.hpa import discover_for_workloads
+        hpa_failed: set[str] = set()
+        autoscalers = discover_for_workloads(custom_api, [(rec, eff)], hpa_failed)
+        pods_by_ns, pods_failed = list_pods(core_api, [namespace])
+        if hpa_failed:
+            notes.append("autoscaler discovery failed or is not permitted here: a sync would hold "
+                         "the scaled resources at their live values")
+        if pods_failed:
+            notes.append("the pods of the namespace could not be listed: a sync would hold the "
+                         "scaled resources (no running pod to read the request sum from)")
+        pod_lookup = build_pod_requests_lookup(pods_by_ns, {(namespace, rec.target_name)})
+        hpa_step = _hpa_step_for(rec, eff, oom_state, autoscalers, hpa_failed, set(), pod_lookup)
+
     for note in notes:
         print(f"NOTE: {note}", file=err if as_json else out)
     try:
@@ -183,6 +204,7 @@ def run_explain(target: str, cfg, *, apps_api, batch_api, core_api, custom_api,
                 oom_state=oom_state, oom_events=events, oom_eligible=policy.oom_eligible,
                 oom_floor_enabled=policy.oom_floor_enabled, oom_floor_reset=policy.oom_floor_reset,
                 health_gate_enabled=policy.health_gate_enabled,
+                hpa_step=hpa_step, hpa_out=hpa_out,
             )
     except Exception as exc:  # noqa: BLE001 — same isolation as the sync's per-workload build
         _decisions.abort(type(exc).__name__)
@@ -195,7 +217,7 @@ def run_explain(target: str, cfg, *, apps_api, batch_api, core_api, custom_api,
         for record in records:
             print(json.dumps(record, separators=(",", ":"), default=str), file=out)
         return 0
-    print(render(rec, eff, records, [], live=oom_state is not None), file=out)
+    print(render(rec, eff, records, [], live=oom_state is not None, hpa=hpa_out), file=out)
     return 0
 
 
@@ -228,6 +250,13 @@ def _stage_line(st: dict, resource: str) -> str:
         return f"      {name} {'HELD: ' + str(detail.get('reason')) if st['fired'] else 'passed'}"
     if st["stage"] == "source":
         return f"      {name} {detail.get('source')}: {_pair(st.get('after'), resource)}"
+    if st["stage"] == "hpa":
+        verdict = detail.get("action") or "?"
+        reason = f" ({detail['reason']})" if detail.get("reason") else ""
+        moved = "" if not st["fired"] else "  " + "; ".join(
+            f"{f} {_fmt((st.get('before') or {}).get(f), resource)} -> {_fmt((st.get('after') or {}).get(f), resource)}"
+            for f in ("request", "limit") if (st.get("before") or {}).get(f) != (st.get("after") or {}).get(f))
+        return f"      {name} {verdict}{reason}{moved}"
     if st["stage"] == "apply_threshold":
         if st["fired"]:
             return f"      {name} HELD (apply_threshold): {detail.get('reason')}; {_pair(st.get('after'), resource)}"
@@ -244,7 +273,21 @@ def _stage_line(st: dict, resource: str) -> str:
     return f"      {name} FIRED  {'; '.join(moves)}{note}"
 
 
-def render(rec, eff, records: list[dict], notes: list[str], *, live: bool) -> str:
+def _hpa_lines(hpa: dict | None) -> list[str]:
+    """The HPA-aware plan: what the autoscaler target would become, and why."""
+    if not hpa or hpa.get("outcome") in (None, "none", "ignore"):
+        return []
+    lines = ["", f"HPA-aware plan: {hpa['outcome']}"]
+    for mp in hpa.get("report") or []:
+        scope = f"{mp.resource}" + (f"/{mp.container}" if mp.container else "")
+        lines.append(f"  {mp.autoscaler_kind}/{mp.autoscaler_name} {scope}: target {mp.old_target}% -> "
+                     f"{mp.new_target}% (live {mp.live_target}%)  {mp.detail}")
+    if hpa.get("section"):
+        lines.append("  spec.hpa written to the CR: " + json.dumps(hpa["section"], separators=(",", ":")))
+    return lines
+
+
+def render(rec, eff, records: list[dict], notes: list[str], *, live: bool, hpa: dict | None = None) -> str:
     lines = [f"kube-resource-updater explain: {rec.namespace}/{rec.target_name} ({rec.target_kind})",
              "Read-only: nothing is written; this is the decision a sync would make now."]
     lines += [f"NOTE: {n}" for n in notes]
@@ -253,6 +296,7 @@ def render(rec, eff, records: list[dict], notes: list[str], *, live: bool) -> st
     if not records:
         lines.append("No container produced a decision (all skipped by skipContainers, or the "
                      "workload was skipped by a config check; see the warnings above).")
+        lines += _hpa_lines(hpa)
         return "\n".join(lines)
     containers = list(dict.fromkeys(r["container"] for r in records))
     for container in containers:
@@ -293,4 +337,5 @@ def render(rec, eff, records: list[dict], notes: list[str], *, live: bool) -> st
                 written = f"{em['request'] or '—'} / {em['limit'] or '—'}" if em else "—"
                 lines.append(f"    result           {_pair({'request': r['recommended_request'], 'limit': r['recommended_limit']}, res)}"
                              f"  [{outcome}, {verdict}]  written: request/limit = {written}")
+    lines += _hpa_lines(hpa)
     return "\n".join(lines)

@@ -247,10 +247,19 @@ is rightsized as before.
   With webhook mutation off one summary warning lists the targets to set by hand.
   All overridable per namespace / workload (`kube-resource-updater.hpa*`),
   with malformed annotations dropped with a warning.
-- The HPA step runs last in the pipeline (after OOM, growOnly / shrinkOnly,
-  `maxChangePercent`, cooldown and floors); the hard invariants (min / max
-  request, `limits >= requests`) are re-applied after it and the target is
-  derived from the request that ends up in the CR.
+- The HPA step is step 6b of the clamp order: after OOM, growOnly / shrinkOnly,
+  `maxChangePercent`, cooldown, the ceilings / floors and the limit policy, and
+  before the apply thresholds. The deadband therefore compares the request the
+  step leaves (a request lifted for headroom counts), and a workload the
+  thresholds hold keeps its live requests, its autoscaler target and its anchor.
+  The hard invariants are re-applied after it through the same tail as every
+  other value: the limit follows a raised request under `compute`
+  (`raiseLimitsIfNeeded` raises it, `keepLimits` clamps the request), and a
+  `max*` ceiling lowers the request instead of being exceeded. The target is
+  derived from the request that ends up in the CR. A failure in the step is
+  isolated to its workload. It shows up as an `hpa` stage in the decision
+  records, in `resource_updater_sync_hpa_workloads`, in spans around the
+  autoscaler discovery and the pod read, and in `explain`.
 - New optional `spec.hpa` on `ResourceOverride` (autoscaler `ref` + target
   `averageUtilization` per metric), written in gitops and direct mode. The sync
   never patches an autoscaler. Logs and the MR description show old / new target

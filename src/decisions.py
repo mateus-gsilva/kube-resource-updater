@@ -44,6 +44,7 @@ from typing import Any, Iterator
 
 from . import log as _log_module
 from . import runstats as _runstats
+from .hpa import metric_key
 
 _log = _log_module.get(__name__)
 
@@ -70,6 +71,7 @@ STAGES = (
     "limit_covers_request", # 5a' limit >= request
     "cpu_limit_policy",     # 5b  emitCpuLimits=false drops limits.cpu
     "limit_passthrough",    #     limits the policy keeps from the template are not emitted
+    "hpa",                  # 6b  HPA-aware step: autoscaler target kept in step with the request
     "apply_threshold",      # 7   workload-wide deadband: held (kept live values) or written
 )
 
@@ -234,6 +236,34 @@ class ContainerDecision:
                      detail={"held": held, "reason": reason})
         if held:
             self.outcome, self.reason = "held", "apply_threshold"
+
+    def hpa(self, journal, entry: dict | None = None) -> None:
+        """The HPA-aware step's verdict for the workload and the values it left.
+
+        `detail`: `action` (a value of `writeback_webhook.HPA_OUTCOMES`), `reason`
+        for a hold on unknown autoscaler state, the autoscaler, and per metric the
+        target and scale-point anchor going in and coming out. Not evaluated when
+        the workload has no autoscaler in play or `hpaMode` is `ignore`.
+        """
+        outcome = getattr(journal, "outcome", "none")
+        if outcome in ("none", "ignore"):
+            self._record("hpa", None, evaluated=False)
+            return
+        metrics = []
+        for mp in getattr(journal, "plan", None) or []:
+            metrics.append({"resource": mp.resource, "container": mp.container,
+                            "action": mp.request_action or mp.branch,
+                            "target_in": mp.old_target, "target_out": mp.new_target,
+                            "live_target": mp.live_target,
+                            "anchor_in": (((getattr(journal, "anchor_in", None) or {}).get("m") or {})
+                                          .get(metric_key(mp.resource, mp.container)) or {}).get("sp"),
+                            "anchor_out": mp.anchor_sp or None})
+        detail = {"action": outcome, "reason": getattr(journal, "reason", "") or None,
+                  "autoscaler": getattr(journal, "autoscaler", "") or None, "metrics": metrics or None}
+        after = None
+        if entry is not None:
+            after = flatten({"requests": entry.get("requests"), "limits": entry.get("limits")})
+        self._record("hpa", after, evaluated=True, detail=detail)
 
     def fail(self, error_type: str) -> None:
         """The workload's computation raised: nothing was emitted for this container."""

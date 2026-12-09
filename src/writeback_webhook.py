@@ -624,6 +624,7 @@ def _build_entries(
         floor_enabled = floor_enabled_lookup.get(wl_key, True)
         floor_reset = floor_reset_lookup.get(wl_key, False)
 
+        hpa_out: dict = {}
         try:
             if getattr(rec, "resolve_failed", False):
                 # `cmd_sync` could not resolve this workload's overrides (already
@@ -637,6 +638,9 @@ def _build_entries(
                 oom_floor_enabled=floor_enabled,
                 oom_floor_reset=floor_reset,
                 health_gate_enabled=gate_lookup.get(wl_key, True),
+                hpa_step=_hpa_step_for(rec, cfg, oom_state, autoscalers, hpa_failed, hpa_unreadable,
+                                       pod_requests_lookup),
+                hpa_out=hpa_out,
             )
         except Exception as exc:  # noqa: BLE001 — isolate one workload from the run
             # Telemetry about the failure must never break the isolation itself.
@@ -667,21 +671,10 @@ def _build_entries(
         )
         if not containers_payload:
             continue
-        # HPA-aware step: last in the pipeline, after OOM / grow-shrink / the
-        # change cap / floors, so it sees the request those steps settled on.
-        containers_payload, hpa_section, hpa_report, hpa_annotations = _apply_hpa(
-            rec, cfg, containers_payload,
-            oom_state=oom_state,
-            oom_memory_up=bool(wl_events) or any(
-                k.startswith(OOM_FLOOR_PREFIX) for k in oom_annotations),
-            oom_containers={c["name"] for c in containers_payload
-                            if c["name"] in wl_events or floor_annotation_key(c["name"]) in oom_annotations},
-            unreadable_namespaces=hpa_unreadable,
-            autoscalers=autoscalers, failed_namespaces=hpa_failed,
-            pod_requests=(pod_requests_lookup or {}).get((rec.namespace, rec.target_name))
-            if pod_requests_lookup is not None else None,
-            pods_known=pod_requests_lookup is not None,
-        )
+        hpa_section = hpa_out.get("section")
+        hpa_report = hpa_out.get("report") or []
+        hpa_annotations = hpa_out.get("annotations") or {}
+        _runstats.hpa_outcome(rec.namespace, hpa_out.get("outcome", "none"))
         out.append(WebhookEntry(
             namespace=rec.namespace,
             cr_name=cr_name,
@@ -704,6 +697,22 @@ def _build_entries(
         ))
     _runstats.end_scopes()
     return out, held_report
+
+
+def _hpa_step_for(rec, cfg, oom_state, autoscalers, failed_namespaces, unreadable_namespaces,
+                  pod_requests_lookup):
+    """The HPA step of one workload as the callable `_build_containers_payload` runs."""
+    def step(payload, *, oom_memory_up, oom_containers):
+        return _apply_hpa(
+            rec, cfg, payload,
+            oom_state=oom_state, oom_memory_up=oom_memory_up, oom_containers=oom_containers,
+            unreadable_namespaces=unreadable_namespaces,
+            autoscalers=autoscalers, failed_namespaces=failed_namespaces,
+            pod_requests=(pod_requests_lookup or {}).get((rec.namespace, rec.target_name))
+            if pod_requests_lookup is not None else None,
+            pods_known=pod_requests_lookup is not None,
+        )
+    return step
 
 
 def _hpa_container_states(rec, payload: list[dict], prev_res: dict, pod_requests: dict | None = None) -> list:
@@ -752,34 +761,42 @@ def _hpa_container_states(rec, payload: list[dict], prev_res: dict, pod_requests
     return states
 
 
-def _hpa_settle_container(entry: dict, bounds: ResourceBounds) -> dict:
+def _hpa_settle_container(entry: dict, bounds: ResourceBounds, *, rc, template: dict | None,
+                          live: dict | None) -> dict | None:
     """Re-apply the hard invariants to one container after the HPA step moved
-    a request: min floors, max request bounds, and limits >= requests (the
-    limit rises to the request — a request above its limit is invalid and
-    admission policies reject it)."""
-    res = _enforce_floors({"requests": dict(entry.get("requests") or {}),
-                           "limits": dict(entry.get("limits") or {})}, bounds)
-    req, lim = dict(res.get("requests") or {}), dict(res.get("limits") or {})
-    if bounds.max_cpu_request_m and "cpu" in req and _parse_cpu_m(req["cpu"]) > bounds.max_cpu_request_m:
-        req["cpu"] = f"{bounds.max_cpu_request_m}m"
-    if (bounds.max_memory_request_mi and "memory" in req
-            and _parse_memory_bytes(req["memory"]) > bounds.max_memory_request_mi * _MIB):
-        req["memory"] = _fmt_memory(str(bounds.max_memory_request_mi * _MIB))
-    for key, parse in (("cpu", _parse_cpu_m), ("memory", _parse_memory_bytes)):
-        if key in req and key in lim and parse(lim[key]) < parse(req[key]):
-            lim[key] = req[key]
-    out: dict = {"name": entry["name"]}
-    if req:
-        out["requests"] = req
-    if lim or "limits" in entry:
-        out["limits"] = lim
-    return out
+    a request, through the SAME tail every other value goes through
+    (`_finalize_resources`): ceilings, floors, the limit policy, limit >= request,
+    `emitCpuLimits`. A request the HPA step raised therefore never leaves a limit
+    below it (the limit follows under `compute` and `raiseLimitsIfNeeded`,
+    bounded by the ceilings; under `keepLimits` the request is clamped to the kept
+    limit), and a ceiling lowers the request instead of being exceeded. Returns the
+    CR entry in emitted form, or None when nothing is left."""
+    cpu_lp, mem_lp = rc.effective_cpu_limit_policy, rc.effective_memory_limit_policy
+    res = {"requests": dict(entry.get("requests") or {}),
+           "limits": dict(entry.get("limits") or {})}
+    oom_limit = (_parse_memory_bytes(res["limits"]["memory"]) if res["limits"].get("memory") else 0)
+    # Under `compute` the limit FOLLOWS a request the HPA step raised (a request
+    # above its limit is rejected at admission). The ceilings in the shared tail
+    # then still win: a limit ceiling below the request lowers the request. The
+    # other policies decide the limit themselves (`raiseLimitsIfNeeded` raises it,
+    # `keepLimits` clamps the request to the kept limit).
+    for key, parse, policy in (("cpu", _parse_cpu_m, cpu_lp), ("memory", _parse_memory_bytes, mem_lp)):
+        req, lim = res["requests"].get(key), res["limits"].get(key)
+        if policy == _LP_COMPUTE and req and lim and parse(lim) < parse(req):
+            res["limits"][key] = req
+    res, _pre, passthrough, _notes = _finalize_resources(
+        res, bounds=bounds, rc=rc, cpu_lp=cpu_lp, mem_lp=mem_lp,
+        lp_live=live, lp_template=template or {}, oom_limit_bytes=oom_limit)
+    managed = cpu_lp != _LP_COMPUTE or mem_lp != _LP_COMPUTE
+    return _payload_entry(entry["name"], res, rc.emit_cpu_limits,
+                          lp_passthrough=passthrough if managed else None)
 
 
-def _hpa_apply_moves(payload: list[dict], moves: dict, bounds: ResourceBounds,
+def _hpa_apply_moves(payload: list[dict], moves: dict, settle,
                      oom_containers=()) -> list[dict]:
     """Apply `{container: {resource: value | None}}` request moves to the
-    payload (None drops the request) and re-settle the hard invariants.
+    payload (None drops the request) and re-settle the hard invariants with
+    `settle(entry)`.
 
     OOM safety always wins: for a container with a fresh OOM or a sticky
     floor the memory request is never moved below what the pipeline settled
@@ -801,8 +818,8 @@ def _hpa_apply_moves(payload: list[dict], moves: dict, bounds: ResourceBounds,
                     entry["requests"]["cpu"] = f"{value}m"
                 else:
                     entry["requests"]["memory"] = _fmt_memory(str(value))
-            entry = _hpa_settle_container(entry, bounds)
-            if not entry.get("requests") and not entry.get("limits") and "limits" not in entry:
+            entry = settle(entry)
+            if entry is None:
                 continue
         new_payload.append(entry)
     return new_payload
@@ -853,13 +870,70 @@ def _log_hpa_manual_summary(entries: list, direct: bool = False) -> None:
 _HPA_STATIC_LOGGED: set[tuple] = set()
 
 
+def _hpa_workload_outcome(plan_metrics) -> str:
+    """One outcome for a workload from its per-metric plans (the most intrusive wins)."""
+    seen = set()
+    for mp in plan_metrics:
+        if mp.request_action == "raised-for-headroom":
+            seen.add("raised_for_headroom")
+        elif mp.request_action == "clamped":
+            seen.add("clamped")
+        elif mp.request_action == "held":
+            seen.add("held_unknown")
+        branch = (mp.branch or "").replace("-", "_")
+        seen.add(branch if branch in _hpa.HPA_OUTCOMES else "skipped")
+    for name in ("held_unknown", "raised_for_headroom", "clamped", "bounded", "saturated_increase",
+                 "adjusted", "unusable", "skipped", "unchanged"):
+        if name in seen:
+            return name
+    return "none"
+
+
+class _HpaJournal:
+    """Log lines of one HPA step, held back until the caller knows whether the
+    run is the one that counts (`flush`) or only a probe (dropped)."""
+
+    def __init__(self) -> None:
+        self._lines: list[tuple] = []
+        # Fixed vocabulary (see HPA_OUTCOMES): what the step did for the workload.
+        self.outcome: str = "none"
+        self.reason: str = ""
+        self.autoscaler: str = ""
+        self.anchor_in: dict = {}
+        self.anchor_out: str = ""
+        self.plan: list = []
+
+    def _add(self, level: str, msg: str, args: tuple, kw: dict, once_key=None) -> None:
+        self._lines.append((level, msg, args, kw, once_key))
+
+    def info(self, msg: str, *args, **kw) -> None:
+        self._add("info", msg, args, kw)
+
+    def warning(self, msg: str, *args, **kw) -> None:
+        self._add("warning", msg, args, kw)
+
+    def once(self, key, level: str, msg: str, *args, **kw) -> None:
+        self._add(level, msg, args, kw, once_key=key)
+
+    def flush(self) -> None:
+        for level, msg, args, kw, once_key in self._lines:
+            if once_key is not None:
+                if once_key in _HPA_STATIC_LOGGED:
+                    continue
+                _HPA_STATIC_LOGGED.add(once_key)
+            getattr(_log, level)(msg, *args, **kw)
+        self._lines = []
+
+
 def _apply_hpa(
     rec, cfg: Config, payload: list[dict], *,
     oom_state: dict | None, oom_memory_up: bool, autoscalers: dict, failed_namespaces: set[str],
     pod_requests: dict | None = None, pods_known: bool = False,
     oom_containers=(), unreadable_namespaces=(),
-) -> tuple[list[dict], dict | None, list, dict]:
-    """HPA-aware step: `(payload, spec.hpa block | None, per-metric plans, CR annotations)`.
+) -> tuple[list[dict], dict | None, list, dict, "_HpaJournal"]:
+    """HPA-aware step: `(payload, spec.hpa block | None, per-metric plans, CR annotations,
+    journal)`; the journal holds the log lines, which the caller flushes only for the
+    run whose result is kept (a speculative run for the apply thresholds stays silent).
 
     Runs after every other pipeline step. It may move a request (the
     `preserve` modes, the idle-HPA headroom rule, `hpaSkipScaledResources`),
@@ -883,6 +957,7 @@ def _apply_hpa(
     """
     rc = cfg.resource
     who = f"{rec.namespace}/{rec.target_name}"
+    jl = _HpaJournal()
     live_hpa = (oom_state or {}).get("hpa") or None
     live_anns = (oom_state or {}).get("annotations") or {}
     carried = ({_hpa.HPA_ANCHOR_ANNOTATION: live_anns[_hpa.HPA_ANCHOR_ANNOTATION]}
@@ -900,14 +975,22 @@ def _apply_hpa(
         return carried
 
     if rc.hpa_mode == _hpa.IGNORE:
-        return payload, None, [], _carry_anchor()
+        jl.outcome = "ignore"
+        return payload, None, [], _carry_anchor(), jl
     prev_res = (oom_state or {}).get("containers") or {}
     bounds = ResourceBounds.from_config(
         cpu_cap_mult=rc.cpu_limit_multiplier, mem_cap_mult=rc.memory_limit_multiplier,
         min_cpu_limit_m=cfg.min_cpu_limit_m, min_memory_limit_mi=cfg.min_memory_limit_mi, rc=rc)
     found = list(autoscalers.get((rec.namespace, rec.target_kind, rec.target_name)) or [])
+    containers = {c.container_name: c for c in rec.containers}
 
-    def _unknown(reason: str, *, all_if_none: bool = False):
+    def _settle(entry: dict) -> dict | None:
+        c = containers.get(entry["name"])
+        return _hpa_settle_container(
+            entry, bounds, rc=rc, template=getattr(c, "template_resources", None) or {},
+            live=prev_res.get(entry["name"]))
+
+    def _unknown(reason: str, *, all_if_none: bool = False, code: str = "unknown"):
         scaled = ({e.get("resource") for e in (live_hpa or {}).get("metrics") or []}
                   | {m.resource for a in found for m in a.utilization_metrics()})
         scaled.discard(None)
@@ -915,55 +998,54 @@ def _apply_hpa(
             scaled = {"cpu", "memory"}
         states = _hpa_container_states(rec, payload, prev_res, pod_requests)
         moves = _hpa.hold_requests(states, scaled)
-        _log.warning(
+        jl.warning(
             "  [hpa] %s: %s — holding the %s request(s) at their current values and keeping "
             "spec.hpa unchanged until the autoscaler state is known",
             who, reason, "/".join(sorted(scaled)) or "(no)",
             extra={"namespace": rec.namespace, "workload": rec.target_name, "status": "hpa-unknown"})
-        return _hpa_apply_moves(payload, moves, bounds, oom_containers), live_hpa, [], carried
+        jl.outcome, jl.reason = "held_unknown", code
+        return _hpa_apply_moves(payload, moves, _settle, oom_containers), live_hpa, [], carried, jl
 
     if rec.namespace in unreadable_namespaces:
         return _unknown("the live ResourceOverrides could not be read, so the anchor and the "
-                        "baseline are unknown", all_if_none=True)
+                        "baseline are unknown", all_if_none=True, code="unreadable_live_state")
     if rec.namespace in failed_namespaces:
         return _unknown("autoscaler discovery failed or was not permitted in this namespace "
-                        "(see the earlier [hpa] warning)", all_if_none=True)
+                        "(see the earlier [hpa] warning)", all_if_none=True, code="discovery_failed")
     if rc.hpa_target_min > rc.hpa_target_max:
         return _unknown(f"effective hpaTargetMin ({rc.hpa_target_min}) > hpaTargetMax "
                         f"({rc.hpa_target_max}) after the helm<ns<workload merge; fix the "
-                        f"conflicting annotation")
+                        f"conflicting annotation", code="bounds_conflict")
     owned = [a for a in found if a.owner]
     if owned:
         a = owned[0]
         return _unknown(f"HPA {a.name} is generated by {a.owner[0]}/{a.owner[1]}, so its target "
                         f"cannot be adjusted on the HPA itself; enable the matching scaler "
-                        f"adapter in config.hpaAdapters")
+                        f"adapter in config.hpaAdapters", code="generated_without_adapter")
     # minReplicas == maxReplicas: the autoscaler does not scale horizontally,
     # so there is no scale point to keep — as if there were no HPA.
     live_found = []
     for a in found:
         if a.min_replicas is not None and a.max_replicas is not None and a.min_replicas == a.max_replicas:
             key = (a.namespace, a.kind, a.name)
-            if key not in _HPA_STATIC_LOGGED:
-                _HPA_STATIC_LOGGED.add(key)
-                _log.info("  [hpa] %s %s/%s: minReplicas == maxReplicas (%d) — not horizontally "
-                          "scaling; sized as if there were no autoscaler",
-                          who, a.kind, a.name, a.min_replicas)
+            jl.once(key, "info", "  [hpa] %s %s/%s: minReplicas == maxReplicas (%d) — not horizontally "
+                    "scaling; sized as if there were no autoscaler",
+                    who, a.kind, a.name, a.min_replicas)
         else:
             live_found.append(a)
     found = live_found
     if not found:
-        return payload, None, [], _carry_anchor()
+        return payload, None, [], _carry_anchor(), jl
     if len(found) > 1:
         return _unknown("more than one autoscaler targets this workload ("
                         + ", ".join(f"{a.kind}/{a.name}" for a in found)
-                        + "); keep one autoscaler per workload")
+                        + "); keep one autoscaler per workload", code="ambiguous_autoscalers")
     a = found[0]
     if not a.metrics:
-        return payload, None, [], _carry_anchor()
+        return payload, None, [], _carry_anchor(), jl
     if pods_known and pod_requests is None:
         return _unknown("no running pod of the workload could be read, so the pod-level request sum "
-                        "(including containers injected at admission) is unknown")
+                        "(including containers injected at admission) is unknown", code="no_running_pod")
 
     states = _hpa_container_states(rec, payload, prev_res, pod_requests)
     if rc.hpa_mode == _hpa.ADJUST:
@@ -975,12 +1057,14 @@ def _apply_hpa(
                     st.usage[resource] = _hpa_query_usage(cfg, rec, st.name, resource)
     stored = _hpa.parse_anchor(live_anns)
     if live_anns.get(_hpa.HPA_ANCHOR_ANNOTATION) and (not stored or stored.get("dropped")):
-        _log.warning("  [hpa] %s: the stored scale-point anchor is unreadable (%s) — re-anchoring on "
+        jl.warning("  [hpa] %s: the stored scale-point anchor is unreadable (%s) — re-anchoring on "
                      "the autoscaler's own target", who,
                      "malformed" if not stored else f"{stored['dropped']} malformed entr(ies) dropped")
     plan = _hpa.plan_autoscaler(a, states, rc, cr_hpa=live_hpa,
                                 anchors=stored, oom_memory_up=oom_memory_up)
-    new_payload = _hpa_apply_moves(payload, plan.requests, bounds, oom_containers)
+    jl.autoscaler = f"{a.kind}/{a.name}"
+    jl.anchor_in = dict(stored or {})
+    new_payload = _hpa_apply_moves(payload, plan.requests, _settle, oom_containers)
 
     final = {
         e["name"]: {
@@ -993,16 +1077,19 @@ def _apply_hpa(
 
     for note in plan.notes:
         if note.startswith("INFO "):
-            _log.info("  [hpa] %s %s/%s: %s", who, a.kind, a.name, note[5:])
+            jl.info("  [hpa] %s %s/%s: %s", who, a.kind, a.name, note[5:])
         else:
-            _log.warning("  [hpa] %s %s/%s: %s", who, a.kind, a.name, note)
+            jl.warning("  [hpa] %s %s/%s: %s", who, a.kind, a.name, note)
     for mp in plan.metrics:
-        _log.info("  [hpa] %s %s/%s %s: target %d%% -> %d%% (%s)", who, mp.autoscaler_kind,
-                  mp.autoscaler_name, mp.resource, mp.old_target, mp.new_target, mp.detail,
-                  extra={"namespace": rec.namespace, "workload": rec.target_name})
+        jl.info("  [hpa] %s %s/%s %s: target %d%% -> %d%% (%s)", who, mp.autoscaler_kind,
+                mp.autoscaler_name, mp.resource, mp.old_target, mp.new_target, mp.detail,
+                extra={"namespace": rec.namespace, "workload": rec.target_name})
     anchor = plan.anchor_annotation(now_epoch)
+    jl.outcome = _hpa_workload_outcome(plan.metrics)
+    jl.anchor_out = anchor or ""
+    jl.plan = plan.metrics
     return (new_payload, plan.section(), plan.metrics,
-            {_hpa.HPA_ANCHOR_ANNOTATION: anchor} if anchor else {})
+            {_hpa.HPA_ANCHOR_ANNOTATION: anchor} if anchor else {}, jl)
 
 
 def fetch_oom_floors(
@@ -1457,8 +1544,18 @@ def _build_containers_payload(
     oom_floor_enabled: bool = True,
     oom_floor_reset: bool = False,
     health_gate_enabled: bool = True,
+    hpa_step=None,
+    hpa_out: dict | None = None,
 ) -> tuple[list[dict], dict[str, str], dict[str, str]]:
     """Compute requests/limits for every container; apply OOM bump + floor + grow/shrink.
+
+    `hpa_step` (optional) is the HPA-aware step: `hpa_step(payload, oom_memory_up=,
+    oom_containers=)` returns `(payload, spec.hpa, per-metric plans, CR annotations,
+    journal)`. It runs on the value that would be written, BEFORE the apply
+    thresholds look at it (so a request it raises for headroom is what the deadband
+    compares), and again on the held values when the thresholds hold the workload
+    (so the target is derived from the request actually written and nothing moves).
+    Its results land in `hpa_out`.
 
     Returns `(payload, oom_annotations, held)`:
       - `payload`: the `containers[]` list for the CR's spec.
@@ -2088,6 +2185,41 @@ def _build_containers_payload(
             oom_driven = (bump_took_effect or floor_lands) and _memory_above(res, old_res)
             threshold_rows.append((c.container_name, wanted, oom_driven))
 
+    # ── (6b) HPA-aware step ────────────────────────────────────────────────
+    # Last guard before the deadband: it may move a request (preserve modes,
+    # headroom for an idle HPA, holds) and derives each autoscaler target from the
+    # request that ends up in the CR. The thresholds then compare THIS value.
+    hpa_state: dict = {}
+    if hpa_step is not None and payload:
+        floor_names = {c for c in out_floor
+                       if c in containers_by_name and (c in {p["name"] for p in payload} or c in prior_floor)}
+
+        def _run_hpa(pl: list[dict]):
+            return hpa_step(
+                pl,
+                oom_memory_up=bool(events) or bool(floor_names),
+                oom_containers={p["name"] for p in pl if p["name"] in events or p["name"] in floor_names})
+        hpa_state["payload"], *hpa_state["rest"], hpa_state["journal"] = _run_hpa(payload)
+        hpa_state["probe"] = bool(threshold_rows and prev_res_lookup)
+        if hpa_state["probe"]:
+            # A request the HPA step moved is the value the deadband must see.
+            pre = {p["name"]: p for p in payload}
+            post = {p["name"]: p for p in hpa_state["payload"]}
+            rows = []
+            for name, wanted, oom_driven in threshold_rows:
+                a_, b_ = pre.get(name), post.get(name)
+                if a_ is not None and b_ is not None and (
+                        (a_.get("requests") or {}) != (b_.get("requests") or {})
+                        or (a_.get("limits") or {}) != (b_.get("limits") or {})):
+                    wanted = {"requests": dict(b_.get("requests") or {}),
+                              "limits": dict(b_.get("limits") or {})}
+                rows.append((name, wanted, oom_driven))
+            threshold_rows = rows
+        for d in drs:
+            d.hpa(hpa_state["journal"], entry=next(
+                (p for p in hpa_state["payload"] if p["name"] == d.container), None))
+    threshold_held = False
+
     # ── (7) Apply thresholds (deadband) ───────────────────────────────────
     # Whole-workload decision: one container moving enough writes them all.
     # Exempt: no live CR yet (first write), a container or field added or
@@ -2132,6 +2264,7 @@ def _build_containers_payload(
                 )
                 held_payload.append(kept_entry if kept_entry is not None else p)
             payload = held_payload
+            threshold_held = True
             for p in payload:
                 if p["name"] in dr_by_name:
                     dr_by_name[p["name"]].threshold(evaluated=True, held=True, entry=p,
@@ -2145,6 +2278,20 @@ def _build_containers_payload(
     if not thresholds_ran:
         for d in drs:
             d.threshold(evaluated=False)
+
+    if hpa_state:
+        if threshold_held:
+            # The deadband kept the live requests: derive the HPA targets from THOSE
+            # (same requests, same anchor, so the target does not move).
+            hpa_state["payload"], *hpa_state["rest"], hpa_state["journal"] = _run_hpa(payload)
+            for d in drs:
+                d.hpa(hpa_state["journal"], entry=next(
+                    (p for p in hpa_state["payload"] if p["name"] == d.container), None))
+        payload = hpa_state["payload"]
+        hpa_state["journal"].flush()
+        if hpa_out is not None:
+            hpa_out["section"], hpa_out["report"], hpa_out["annotations"] = hpa_state["rest"]
+            hpa_out["outcome"] = hpa_state["journal"].outcome
 
     # Build the per-container annotation map. Only emit annotations for
     # containers that have non-empty state. The rules are:

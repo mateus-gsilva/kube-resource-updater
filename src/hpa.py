@@ -104,6 +104,13 @@ def config_errors(rc, adapter_ids=()) -> list[str]:
 # Discovery                                                                    #
 # --------------------------------------------------------------------------- #
 
+# Workload-level outcome of the HPA step in the sync. A fixed vocabulary: it is a
+# metric label value and a decision-record field, so nothing outside this tuple is
+# ever emitted (`other` takes anything unexpected).
+HPA_OUTCOMES = ("none", "ignore", "unchanged", "adjusted", "bounded", "clamped",
+                "raised_for_headroom", "saturated_increase", "skipped", "unusable",
+                "held_unknown", "other")
+
 HPA_KIND = "HorizontalPodAutoscaler"
 HPA_API_VERSION = "autoscaling/v2"
 

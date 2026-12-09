@@ -77,6 +77,7 @@ class RunStats:
     discovered: Counter = field(default_factory=Counter)            # ns -> workloads
     workloads: Counter = field(default_factory=Counter)             # (ns, outcome, reason)
     clamps: Counter = field(default_factory=Counter)                # (ns, stage)
+    hpa: Counter = field(default_factory=Counter)                   # (ns, outcome)
     issues: Counter = field(default_factory=Counter)                # (ns, issue)
     queries: Counter = field(default_factory=Counter)               # (kind, result)
     query_seconds: list = field(default_factory=list)               # (kind, seconds)
@@ -311,6 +312,17 @@ def workload_failed(exc: BaseException | None = None, reason: str = "workload_er
 def register_decision(decision) -> None:
     if _current is not None:
         _current._wl_decisions.append(decision)
+
+
+@_safe
+def hpa_outcome(namespace: str, outcome: str) -> None:
+    """Count what the HPA-aware step did for one workload (workloads with no
+    autoscaler in play are not counted). `outcome` is mapped onto the fixed
+    vocabulary `hpa.HPA_OUTCOMES`, so the label set stays bounded."""
+    from .hpa import HPA_OUTCOMES
+    if _current is None or outcome in ("none", "ignore"):
+        return
+    _current.hpa[(namespace, outcome if outcome in HPA_OUTCOMES else "other")] += 1
 
 
 @_safe
@@ -583,6 +595,8 @@ def _publish(stats: RunStats, status: str, duration: float) -> None:
         m.set("resource_updater_sync_workloads", n, namespace=ns, outcome=outcome, reason=reason)
     for (ns, stage), n in sorted(stats.clamps.items()):
         m.set("resource_updater_sync_clamps_fired", n, namespace=ns, stage=stage)
+    for (ns, outcome), n in sorted(stats.hpa.items()):
+        m.set("resource_updater_sync_hpa_workloads", n, namespace=ns, outcome=outcome)
     try:
         from . import prometheus as _prom
         for ns in sorted(_prom.query_error_namespaces()):

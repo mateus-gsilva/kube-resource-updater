@@ -147,6 +147,7 @@ Run:
 #   section_limit_policy_with_apply_thresholds     Integration — limit policy x apply thresholds x ceilings x isolation x preflight
 #   section_chart_createmr_bool_forms              chart — createMr credential gate parses booleans like the sync
 #   section_observability                          Observability (tools/qa_observability.py — bridged)
+#   section_integration_hpa_pipeline               integration — HPA step x thresholds x limit policy x ceilings x isolation x namespaces x RBAC
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -16501,6 +16502,236 @@ def section_observability() -> None:
     _check("[observability] tools/qa_observability.py suite green", n, 0)
 
 
+def section_integration_hpa_pipeline() -> None:
+    """HPA-aware step x apply thresholds x limit policy x ceilings x isolation x
+    namespace selection x RBAC."""
+    _section("integration — HPA step with thresholds, limit policy, ceilings, isolation, namespace selection, RBAC")
+
+    import asyncio
+    import json as _json_mod
+    from unittest.mock import AsyncMock
+    from src import decisions as _decisions
+    from src import hpa as H
+    from src.workload import ContainerRecommendation as _CRec
+    import src.writeback_webhook as _wb
+
+    def _tmpl(cpu="1000m", lim="2"):
+        return {"requests": {"cpu": cpu, "memory": "256Mi"},
+                "limits": {"cpu": lim, "memory": "512Mi"}}
+
+    app = lambda cpu="1000m", lim="2": _CRec(container_name="app", template_resources=_tmpl(cpu, lim))  # noqa: E731
+    thr = lambda c: (setattr(c.resource, "min_cpu_change_m", 5), setattr(c.resource, "min_cpu_change_percent", 10.0))  # noqa: E731
+    idle90 = lambda: _hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90)]))  # noqa: E731
+
+    # (a) the deadband compares the value AFTER the HPA step ----------------
+    # The deadband compares the request the HPA step leaves, not the pre-HPA one: Prometheus
+    # wants 69m over a live 100m (a 31m move, past a 25m threshold), but the step lifts it to
+    # 80m so the scale point keeps its headroom, and 100m -> 80m is only a 20m move.
+    live100 = {"containers": {"app": {"requests": {"cpu": "100m", "memory": "256Mi"},
+                                      "limits": {"cpu": "140m", "memory": "512Mi"}}}}
+    thr25 = lambda c: (setattr(c.resource, "min_cpu_change_m", 25),  # noqa: E731
+                       setattr(c.resource, "min_cpu_change_percent", 10.0))
+    with _decisions.capture() as sink:
+        entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(69, 60, cpu_lim=140)},
+                                   hpa_lookup=idle90(), state=live100, cfg_fn=thr25)
+    cpu_rec = [r for r in sink if r["resource"] == "cpu"][0]
+    _check("[thr+hpa] the deadband sees the request AFTER the HPA step (80m vs a live 100m = 20m < 25m): held",
+           (entries[0].containers[0]["requests"]["cpu"], cpu_rec["outcome"], cpu_rec["reason"]),
+           ("100m", "held", "apply_threshold"))
+    with _decisions.capture() as sink:
+        entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(69, 60, cpu_lim=140)},
+                                   hpa_lookup=idle90(), state=live100, cfg_fn=thr)
+    cpu_rec = [r for r in sink if r["resource"] == "cpu"][0]
+    _check("[thr+hpa] with a smaller deadband the HPA-raised 80m is what gets written",
+           (entries[0].containers[0]["requests"]["cpu"], cpu_rec["outcome"], cpu_rec["recommended_request"]),
+           ("80m", "emitted", 80))
+
+    # a hold under the deadband: same requests, same target, same anchor
+    first, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(800, 500, 1600)},
+                             hpa_lookup=_hpa_lookup(_autoscaler()))
+    e1 = first[0]
+    live_state = {"containers": {"app": {"requests": dict(e1.containers[0]["requests"]),
+                                         "limits": dict(e1.containers[0]["limits"])}},
+                  "annotations": dict(e1.hpa_annotations), "hpa": dict(e1.hpa)}
+    with _decisions.capture() as sink:
+        held, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(805, 500, 1610)},
+                                hpa_lookup=_hpa_lookup(_autoscaler()), state=live_state, cfg_fn=thr)
+    e2 = held[0]
+    rec2 = [r for r in sink if r["resource"] == "cpu"][0]
+    _check("[thr+hpa] held by the deadband: the live request is kept",
+           e2.containers[0]["requests"]["cpu"], e1.containers[0]["requests"]["cpu"])
+    _check("[thr+hpa] ...the autoscaler target does not move", e2.hpa, e1.hpa)
+    _check("[thr+hpa] ...and neither does the scale-point anchor",
+           H.parse_anchor(e2.hpa_annotations).get("m"), H.parse_anchor(e1.hpa_annotations).get("m"))
+    _check("[thr+hpa] ...recorded as held / apply_threshold",
+           (rec2["outcome"], rec2["reason"]), ("held", "apply_threshold"))
+
+    # (b) the per-workload isolation covers the HPA step ------------------------
+    _wb.reset_workload_build_errors()
+    with patch("src.hpa.plan_autoscaler", side_effect=RuntimeError("synthetic hpa failure")):
+        entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(800, 500, 1600)},
+                                   hpa_lookup=_hpa_lookup(_autoscaler()))
+    _check("[isolation] a failure in the HPA step is isolated to its workload: a dry-run placeholder",
+           (len(entries), entries[0].dry_run, entries[0].containers), (1, True, []))
+    _check("[isolation] ...and counted like any other workload error", _wb.workload_build_errors(), [("acme", "web")])
+    _wb.reset_workload_build_errors()
+
+    # (d) limit policy / ceilings after the HPA raises a request -----------------
+    big = lambda **kw: dict(prom_by_container={"app": _hpa_prom(500, 300, cpu_lim=600)},  # noqa: E731
+                            hpa_lookup=_hpa_lookup(_autoscaler()), mode="preserve", **kw)
+    entries, *_ = _hpa_entries(containers=[app(lim="600m")], **big(
+        cfg_fn=lambda c: setattr(c.resource, "limit_policy", "raiseLimitsIfNeeded")))
+    c = entries[0].containers[0]
+    _check("[hpa+raise] raiseLimitsIfNeeded: the HPA-raised request (774m) pulls the limit up with it",
+           (c["requests"]["cpu"], c["limits"]["cpu"]), ("774m", "774m"))
+    entries, *_ = _hpa_entries(containers=[app(lim="600m")], **big(
+        cfg_fn=lambda c: setattr(c.resource, "limit_policy", "keepLimits")))
+    e = entries[0]
+    c = e.containers[0]
+    _check("[hpa+keep] keepLimits: the request is clamped to the kept limit (600m), nothing exceeds it",
+           (c["requests"]["cpu"], "limits" in c), ("600m", False))
+    _check("[hpa+keep] ...and the HPA target is derived from the request that ends up in the CR",
+           (e.hpa_report[0].new_request, e.hpa["metrics"][0]["averageUtilization"]), (600, 90))
+    entries, *_ = _hpa_entries(containers=[app(lim="600m")], **big(
+        cfg_fn=lambda c: setattr(c.resource, "max_cpu_limit_m", 700)))
+    c = entries[0].containers[0]
+    _check("[hpa+ceiling] compute: the limit follows the HPA-raised request but a limit ceiling still wins "
+           "(request lowered to 700m, limit >= request)", (c["requests"]["cpu"], c["limits"]["cpu"]), ("700m", "700m"))
+
+    # (c) namespace selection reaches the HPA webhook path, like pods ------------
+    from src.namespaces import NamespacePolicy
+    from src.webhook_cache import HpaMetricOverride, HpaOverride, NamespaceCache
+    from src.webhook_server import _Metrics, _make_mutate_hpa_handler
+
+    def _ns_cache(policy, namespaces):
+        c = NamespaceCache(api=None, policy=policy)  # type: ignore[arg-type]
+        c._namespaces = {n: dict(a) for n, a in namespaces.items()}
+        c._ready.set()
+        return c
+
+    def _hpa_obj(ns):
+        return {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+                "metadata": {"name": "web", "namespace": ns},
+                "spec": {"minReplicas": 2, "maxReplicas": 10,
+                         "scaleTargetRef": {"kind": "Deployment", "name": "web"},
+                         "metrics": [{"type": "Resource", "resource": {"name": "cpu", "target": {
+                             "type": "Utilization", "averageUtilization": 70}}}]}}
+
+    def _admit_hpa(policy, ns, annotations):
+        crc = MagicMock()
+        crc.ready.return_value = True
+        crc.lookup_hpa.return_value = HpaOverride("HorizontalPodAutoscaler", "web",
+                                                  (HpaMetricOverride("cpu", 88, None),))
+        handler = _make_mutate_hpa_handler(crc, _ns_cache(policy, {ns: annotations}), _Metrics(), True)
+        req = MagicMock()
+        req.json = AsyncMock(return_value={"request": {"uid": "u", "operation": "UPDATE", "namespace": ns,
+                                                       "object": _hpa_obj(ns)}})
+        return "patch" in _json_mod.loads(asyncio.run(handler(req)).text)["response"]
+
+    on = {"kube-resource-updater.enabled": "true"}
+    _check("[hpa-ns] annotated namespace: patched",
+           _admit_hpa(NamespacePolicy(), "acme", on), True)
+    _check("[hpa-ns] unannotated namespace: left alone", _admit_hpa(NamespacePolicy(), "acme", {}), False)
+    _check("[hpa-ns] includeNamespaces selects it without an annotation",
+           _admit_hpa(NamespacePolicy(include=("ac*",)), "acme", {}), True)
+    _check("[hpa-ns] defaultEnabled selects every namespace",
+           _admit_hpa(NamespacePolicy(default_enabled=True), "acme", {}), True)
+    _check("[hpa-ns] excludeNamespaces wins over the annotation",
+           _admit_hpa(NamespacePolicy(exclude=("acme",)), "acme", on), False)
+    _check("[hpa-ns] annotated enabled=false opts out under defaultEnabled",
+           _admit_hpa(NamespacePolicy(default_enabled=True), "acme",
+                      {"kube-resource-updater.enabled": "false"}), False)
+    _check("[hpa-ns] the release namespace is never patched, even when annotated",
+           _admit_hpa(NamespacePolicy(release_namespace="acme"), "acme", on), False)
+    _check("[hpa-ns] kube-system is never patched",
+           _admit_hpa(NamespacePolicy(default_enabled=True), "kube-system", on), False)
+
+    # the sync discovers autoscalers only in the namespaces its policy selects
+    import argparse as _argparse
+    import main as _main
+    from types import SimpleNamespace as _Ns
+    from src.discovery import list_enabled_namespaces as _real_list
+    from src.workload import WorkloadRecommendation as _WRec
+    cfg = _base_config()
+    cfg.create_mr = False
+    cfg.writeback_mode = "direct"
+    cfg.prometheus_url = "http://prom:9090"
+    cfg.include_namespaces = ["acme"]
+    cfg.release_namespace = "kru"
+    cfg.resource.hpa_mode = "adjust"
+    fake_core = MagicMock()
+    fake_core.list_namespace.return_value = MagicMock(items=[
+        MagicMock(metadata=MagicMock(name_=None)) for _ in ()])
+    namespaces = []
+    for name in ("acme", "globex", "kru"):
+        meta = MagicMock()
+        meta.name = name
+        meta.annotations = {"kube-resource-updater.enabled": "true"} if name == "kru" else {}
+        meta.labels = {}
+        namespaces.append(MagicMock(metadata=meta))
+    fake_core.list_namespace.return_value = MagicMock(items=namespaces, metadata=MagicMock(_continue=None))
+    seen_pairs = {}
+
+    def _spy_discover(co_api, pairs, failed=None):
+        seen_pairs["ns"] = sorted({r.namespace for r, _c in pairs})
+        return {}
+    recs = [_WRec(name="web", namespace=n, target_kind="Deployment", target_name="web",
+                  containers=[_CRec(container_name="app")]) for n in ("acme", "globex", "kru")]
+    with patch("main.Config") as mcfg, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("main._prometheus_preflight", return_value=0), patch("main.client"), \
+         patch("main.list_enabled_namespaces",
+               side_effect=lambda policy=None: _real_list(core_api=fake_core, policy=policy)), \
+         patch("main.list_workloads", side_effect=lambda api, nss, **kw: [r for r in recs if r.namespace in nss]), \
+         patch("src.hpa.discover_for_workloads", side_effect=_spy_discover), \
+         patch("src.writeback_webhook.fetch_oom_state", return_value={}), \
+         patch("src.writeback_webhook.detect_oom_events", return_value={}), \
+         patch("src.writeback_webhook.list_pods", return_value=({}, set())), \
+         patch("main.write_back_webhook_all", return_value=None):
+        mcfg.load.return_value = cfg
+        _main.cmd_sync(_argparse.Namespace(mr=None))
+    _check("[hpa-ns] the sync reads autoscalers only in selected namespaces (not globex, not the release namespace)",
+           seen_pairs.get("ns"), ["acme"])
+
+    # (f) RBAC: the dry-run read-only cut and the autoscaler read gate both hold --
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    if helm:
+        base = ("config.crWriteback.repoUrl=https://x.git,config.crWriteback.path=overrides,"
+                "config.prometheusUrl=http://prom:9090,gitlab.token=qa")
+
+        def _role(*sets):
+            r = subprocess.run([helm, "template", "kru", _chart_dir(), "--set", base,
+                                *[a for s_ in sets for a in ("--set", s_)],
+                                "--show-only", "templates/clusterrole.yaml"], capture_output=True, text=True)
+            return r.stdout if r.returncode == 0 else "__ERR__" + r.stderr
+
+        def _verbs(text, resource):
+            import yaml as _yaml
+            doc = _yaml.safe_load(text)
+            return sorted({v for rule in doc.get("rules") or [] if resource in (rule.get("resources") or [])
+                           for v in rule.get("verbs") or []})
+        dry_hpa = _role("config.dryRun=true", "config.writebackMode=direct", "config.hpaMode=adjust")
+        _check("[rbac] dry run + hpaMode adjust: the autoscaler read is granted",
+               _verbs(dry_hpa, "horizontalpodautoscalers"), ["get", "list", "watch"])
+        _check("[rbac] ...but the sync still gets no write verb on resourceoverrides or events",
+               (_verbs(dry_hpa, "resourceoverrides"), _verbs(dry_hpa, "events")), (["get", "list"], []))
+        live_ignore = _role("config.dryRun=false", "config.writebackMode=direct")
+        _check("[rbac] live direct mode with hpaMode ignore: write verbs, no autoscaler read",
+               (_verbs(live_ignore, "resourceoverrides"), _verbs(live_ignore, "horizontalpodautoscalers")),
+               (["create", "delete", "get", "list", "patch"], []))
+        opt_in = _role("rbac.autoscalerRead=true")
+        _check("[rbac] rbac.autoscalerRead grants the read under a global ignore",
+               _verbs(opt_in, "horizontalpodautoscalers"), ["get", "list", "watch"])
+        _check("[rbac] the pods read is rendered for the HPA step even with OOM detection off",
+               _verbs(_role("config.oomDetectionEnabled=false", "config.hpaMode=adjust"), "pods"), ["get", "list"])
+        _check("[rbac] string booleans go through the bool helper (dryRun 'true' string = dry run)",
+               _verbs(subprocess.run([helm, "template", "kru", _chart_dir(), "--set", base,
+                                      "--set-string", "config.dryRun=true", "--set", "config.writebackMode=direct",
+                                      "--set", "config.hpaMode=adjust", "--show-only", "templates/clusterrole.yaml"],
+                                     capture_output=True, text=True).stdout, "resourceoverrides"), ["get", "list"])
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -19141,6 +19372,7 @@ def main() -> int:
     section_hpa_anchor_safety()
     section_hpa_webhook()
     section_hpa_chart()
+    section_integration_hpa_pipeline()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

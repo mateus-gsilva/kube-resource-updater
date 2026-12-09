@@ -1087,6 +1087,63 @@
       ]
     },
     {
+      "type": "timeseries",
+      "title": "HPA-aware step outcomes",
+      "id": 40,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Workloads whose HPA-aware step ran, by outcome (adjusted, bounded, clamped, raised_for_headroom, saturated_increase, unchanged, skipped, unusable, held_unknown). Workloads without an autoscaler are not counted. Fed by the sync's end-of-run push; gauges describe the LAST run.",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (outcome) (resource_updater_sync_hpa_workloads{namespace=~\"$namespace\"})",
+          "legendFormat": "{{outcome}}",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 38
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 15,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
       "type": "row",
       "title": "Recommended vs current (per container)",
       "id": 20,
@@ -1095,7 +1152,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 38
+        "y": 46
       },
       "panels": []
     },
@@ -1147,7 +1204,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 39
+        "y": 47
       },
       "fieldConfig": {
         "defaults": {
@@ -1227,7 +1284,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 39
+        "y": 47
       },
       "fieldConfig": {
         "defaults": {
@@ -1286,7 +1343,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 47
+        "y": 55
       },
       "fieldConfig": {
         "defaults": {},
@@ -1334,7 +1391,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 47
+        "y": 55
       },
       "fieldConfig": {
         "defaults": {},
@@ -1364,7 +1421,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 55
+        "y": 63
       },
       "panels": []
     },
@@ -1394,7 +1451,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 56
+        "y": 64
       },
       "fieldConfig": {
         "defaults": {
@@ -1452,7 +1509,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 56
+        "y": 64
       },
       "fieldConfig": {
         "defaults": {
@@ -1532,7 +1589,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 56
+        "y": 64
       },
       "fieldConfig": {
         "defaults": {
@@ -1590,7 +1647,7 @@
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 64
+        "y": 72
       },
       "fieldConfig": {
         "defaults": {
@@ -1648,7 +1705,7 @@
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 64
+        "y": 72
       },
       "fieldConfig": {
         "defaults": {
@@ -1716,7 +1773,7 @@
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 64
+        "y": 72
       },
       "fieldConfig": {
         "defaults": {
@@ -1785,7 +1842,7 @@
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 64
+        "y": 72
       },
       "fieldConfig": {
         "defaults": {
@@ -1825,7 +1882,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 72
+        "y": 80
       },
       "panels": []
     },
@@ -1866,7 +1923,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 73
+        "y": 81
       },
       "fieldConfig": {
         "defaults": {
@@ -1923,7 +1980,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 73
+        "y": 81
       },
       "fieldConfig": {
         "defaults": {
@@ -1991,7 +2048,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 73
+        "y": 81
       },
       "fieldConfig": {
         "defaults": {
@@ -2031,7 +2088,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 81
+        "y": 89
       },
       "panels": []
     },
@@ -2061,7 +2118,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 82
+        "y": 90
       },
       "fieldConfig": {
         "defaults": {
@@ -2125,7 +2182,7 @@
         "h": 4,
         "w": 18,
         "x": 6,
-        "y": 82
+        "y": 90
       },
       "fieldConfig": {
         "defaults": {

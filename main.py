@@ -37,6 +37,7 @@ from kubernetes import client
 
 from src import log as _log_module
 from src import runstats as _runstats
+from src import telemetry as _telemetry
 from src.config import Config
 from src.discovery import list_enabled_namespaces
 from src.k8s import load_config
@@ -569,7 +570,11 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         core_v1 = client.CoreV1Api()
         pods_by_ns: dict | None = None
         if cfg.resource.oom_detection_enabled or hpa_wanted:
-            pods_by_ns, _pods_failed = list_pods(core_v1, opt_in_namespaces)
+            with _telemetry.span("kru.k8s.list_pods", kru__namespaces=len(opt_in_namespaces)) as _sp:
+                pods_by_ns, _pods_failed = list_pods(core_v1, opt_in_namespaces)
+                _sp.set(kru__failed_namespaces=len(_pods_failed))
+            for _ns in sorted(_pods_failed):
+                _runstats.namespace_issue(_ns, "pods_unreadable")
 
         if cfg.resource.oom_detection_enabled:
             from src.writeback_webhook import detect_oom_events
@@ -636,7 +641,13 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         # namespaces holding a workload that is not on `hpaMode: ignore` are read.
         from src.hpa import discover_for_workloads
         hpa_failed: set[str] = set()
-        hpa_lookup = discover_for_workloads(co_api, pairs, hpa_failed)
+        with _telemetry.span("kru.hpa.discover_autoscalers",
+                             kru__namespaces=len({r.namespace for r, _c in pairs})) as _sp:
+            hpa_lookup = discover_for_workloads(co_api, pairs, hpa_failed)
+            _sp.set(kru__autoscaled_workloads=len(hpa_lookup or {}),
+                    kru__failed_namespaces=len(hpa_failed))
+        for _ns in sorted(hpa_failed):
+            _runstats.namespace_issue(_ns, "autoscalers_unreadable")
         if hpa_lookup:
             _log.info("[hpa] %d workload(s) are scaled by an autoscaler",
                       len(hpa_lookup))

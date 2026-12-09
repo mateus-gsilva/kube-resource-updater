@@ -850,8 +850,14 @@ Each step feeds the next; later steps win over earlier ones:
 5a'. limit >= request          — a limit below its request is raised to it
 5b. emitCpuLimits=false        — drop limits.cpu (wins over a CPU policy)
 6. OOM suppression detection   — floor/history only for bumps that survived
+6b. HPA-aware step            — keeps an autoscaler's scale point (request x
+                                 target); may raise / clamp a request, then the
+                                 same tail (5-5b) re-applies the hard invariants.
+                                 Runs on the value that would be written and
+                                 again on the held values when 7 holds
 7. apply thresholds (workload) — the value wanted (as in 4, then run through
-                                 5-5b, so AFTER the limit policy and in the
+                                 5-5b and 6b, so AFTER the limit policy and the
+                                 HPA step, and in the
                                  emitted form: a limit the policy only passes
                                  through from the template is not in the CR
                                  and is not compared) vs the live CR. No
@@ -1511,7 +1517,9 @@ which for a fresh anchor is `round(current_request x current_target / new_reques
 
 ### Where it sits in the pipeline
 
-The HPA step runs **last**, after OOM bump / sticky floor, growOnly / shrinkOnly, `maxChangePercent`, cooldown and the floors / ceilings, so it sees the request those steps settled on (a capped change moves the target accordingly; a cooldown keeps requests, so the target does not move). Only the `preserve` modes, the headroom rule and `hpaSkipScaledResources` ever change a request, and they only move it **toward the current one** except where a floor forces more. The hard invariants then run again: min / max request bounds win over the HPA clamp, and `limits >= requests` is restored by raising the limit to the request (a request above its limit is invalid and admission policies reject it). The target is always derived from the request that ends up in the CR; if a bound moved it off the plan the log says so.
+The HPA step is **step 6b** of the [operation order](#step-6--grow-only--shrink-only-modes): after OOM bump / sticky floor, growOnly / shrinkOnly, `maxChangePercent`, cooldown, the ceilings / floors and the limit policy, so it sees the request those steps settled on (a capped change moves the target accordingly; a cooldown keeps requests, so the target does not move), and **before** the apply thresholds, so the deadband compares the request the step leaves: a request it lifts for headroom is what the thresholds see, and a workload the thresholds hold keeps its live requests, its autoscaler target and its anchor (the step is derived again from those held requests, so nothing moves). Only the `preserve` modes, the headroom rule and `hpaSkipScaledResources` ever change a request, and they only move it **toward the current one** except where a floor forces more. The hard invariants then run again through the same tail as every other value (ceilings, floors, limit policy, `limit >= request`, `emitCpuLimits`): under `compute` the limit follows a request the step raised (a request above its limit is invalid and admission policies reject it), `raiseLimitsIfNeeded` raises it, `keepLimits` clamps the request to the kept limit, and a `max*` ceiling lowers the request instead of being exceeded. The target is always derived from the request that ends up in the CR; if a bound moved it off the plan the log says so. A failure anywhere in the step is isolated to its workload like any other computation error (`[workload-error]`, dry-run placeholder).
+
+The decision record carries an `hpa` stage (action, autoscaler, per metric the target and the scale-point anchor in and out), `sync_workloads` and `resource_updater_sync_hpa_workloads` count the outcome, the autoscaler discovery and the pod read are spans of the run, and `explain` prints the plan (see [Observability](#observability)). Namespace selection (`includeNamespaces`, `excludeNamespaces`, `defaultEnabled`, the release namespace) decides which namespaces the sync reads autoscalers in and which namespaces the `/mutate-hpa` webhook patches, exactly as for pods.
 
 ### The anchor: why targets do not drift
 
@@ -2120,6 +2128,7 @@ Alert on staleness, not on a single failed run:
 | `resource_updater_sync_namespaces` | gauge | — | Opted-in namespaces seen by the last run. |
 | `resource_updater_sync_workloads_discovered` | gauge | `namespace` | Workloads discovered per namespace in the last run. |
 | `resource_updater_sync_workloads` | gauge | `namespace`, `outcome`, `reason` | Workloads by outcome (updated \| unchanged \| held \| skipped \| error) and reason in the last run. |
+| `resource_updater_sync_hpa_workloads` | gauge | `namespace`, `outcome` | Workloads whose HPA-aware step ran, by outcome (`unchanged`, `adjusted`, `bounded`, `clamped`, `raised_for_headroom`, `saturated_increase`, `skipped`, `unusable`, `held_unknown`, `other`; a fixed vocabulary) in the last run. Workloads with no autoscaler in play are not counted. |
 | `resource_updater_sync_clamps_fired` | gauge | `namespace`, `stage` | Containers whose recommendation was changed by a guard/clamp stage in the last run. |
 | `resource_updater_sync_namespace_issues` | gauge | `namespace`, `issue` | Namespaces where discovery, the live-CR read or Prometheus queries failed in the last run. |
 | `resource_updater_sync_prometheus_queries` | gauge | `kind`, `result` | Prometheus instant queries issued in the last run. |
@@ -2250,7 +2259,7 @@ floors re-applied, also to values kept from the live CR; hard invariants win ove
 policy), `limit_policy` (5a, the limit policy's last word on the limit),
 `limit_covers_request` (5a', `limit >= request`), `cpu_limit_policy` (5b,
 `emitCpuLimits: false`), `limit_passthrough` (limits the policy keeps from the
-pod template are not emitted) and `apply_threshold` (7, the workload-wide
+pod template are not emitted), `hpa` (6b, the HPA-aware step: `detail.action` is one of `adjusted`, `bounded`, `clamped`, `raised_for_headroom`, `saturated_increase`, `unchanged`, `skipped`, `unusable`, `held_unknown` with a `reason` code; per metric the target and the anchor in and out; not evaluated without an autoscaler or with `hpaMode: ignore`) and `apply_threshold` (7, the workload-wide
 deadband: `fired` means the live values were kept, `detail.reason` says why; the
 container is then `held` / `apply_threshold`). A stage added by a later feature
 appears after these, in call order; a value that moves after the last recorded

@@ -147,6 +147,11 @@ CATALOG: tuple[Spec, ...] = (
     _g(PS + "clamps_fired",
        "Containers whose recommendation was changed by a guard/clamp stage in the last run.",
        ("namespace", "stage")),
+    _g(PS + "hpa_workloads",
+       "Workloads whose HPA-aware step ran, by outcome (unchanged | adjusted | bounded | clamped | "
+       "raised_for_headroom | saturated_increase | skipped | unusable | held_unknown | other) in the "
+       "last run. Workloads without an autoscaler in play are not counted.",
+       ("namespace", "outcome")),
     _g(PS + "namespace_issues",
        "Namespaces where discovery, the live-CR read or Prometheus queries failed in the last run.",
        ("namespace", "issue")),

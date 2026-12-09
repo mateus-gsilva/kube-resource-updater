@@ -2576,6 +2576,162 @@ def section_integration_explain() -> None:
            (seen.get("headers") or {}).get("X-Tenant-Id"), TENANT)
 
 
+def _hpa_autoscaler(target=70, name="api", ns="acme", metrics=None):
+    from src import hpa as H
+    return H.Autoscaler(
+        kind="HorizontalPodAutoscaler", name=name, namespace=ns, target_kind="Deployment",
+        target_name=name,
+        metrics=metrics if metrics is not None else [H.HpaMetric("cpu", "Utilization", target)],
+        min_replicas=2, max_replicas=10, current_replicas=3)
+
+
+def section_integration_hpa_observability() -> None:
+    _section("integration — HPA step in decision records, metrics, spans and explain")
+    from src import decisions, runstats, telemetry
+    from src import hpa as H
+    from src.health import NOT_HELD
+    from src.writeback_webhook import _build_entries
+
+    T = {"requests": {"cpu": "1000m", "memory": "256Mi"}, "limits": {"cpu": "2", "memory": "512Mi"}}
+    M = 1024 * 1024
+
+    def entries_for(pairs, lookup, failed=(), live=None, hpa_mode="adjust"):
+        cfgs = []
+        for rec, cfg in pairs:
+            cfg.resource.hpa_mode = hpa_mode
+            cfgs.append((rec, cfg))
+        with decisions.capture() as sink, \
+             patch("src.writeback_webhook._query_prom_values",
+                   return_value=_prom(cpu_req=800, cpu_lim=1600, mem_req=256 * M, mem_lim=512 * M)), \
+             patch("src.writeback_webhook.assess_container", return_value=NOT_HELD):
+            ents, _held = _build_entries(cfgs, oom_state_lookup=live, hpa_lookup=lookup,
+                                         hpa_failed_namespaces=set(failed))
+        return ents, list(sink)
+
+    # ── decision records ────────────────────────────────────────────────
+    ents, recs = entries_for([(_tpl_wl(template=T, containers=("web",), name="api"), _cfg())],
+                             {("acme", "Deployment", "api"): [_hpa_autoscaler(70)]})
+    cpu = _rec(recs, "cpu")
+    st = _stage(cpu, "hpa")
+    _check("[hpa-rec] the stage is in the record, evaluated, with its action",
+           (st["evaluated"], (st["detail"] or {}).get("action")), (True, "adjusted"))
+    m0 = ((st["detail"] or {}).get("metrics") or [{}])[0]
+    _check("[hpa-rec] target in/out and the anchor out are recorded",
+           (m0.get("resource"), m0.get("target_in"), m0.get("target_out"), m0.get("anchor_out")),
+           ("cpu", 70, 88, 70000))
+    _check("[hpa-rec] the stage sits between the limit stages and the deadband, no post_pipeline",
+           ([x["stage"] for x in cpu["stages"]], any(x["stage"] == "post_pipeline" for x in cpu["stages"])),
+           (list(decisions.STAGES), False))
+    _check("[hpa-rec] the record's final value is what the CR carries", cpu["recommended_request"],
+           int(ents[0].containers[0]["requests"]["cpu"][:-1]))
+    ents, recs = entries_for([(_tpl_wl(template=T, containers=("web",), name="api"), _cfg())],
+                             {("acme", "Deployment", "api"): [_hpa_autoscaler(70)]}, failed=("acme",))
+    st = _stage(_rec(recs, "cpu"), "hpa")
+    _check("[hpa-rec] unknown autoscaler state: held, with a fixed reason code",
+           ((st["detail"] or {}).get("action"), (st["detail"] or {}).get("reason")),
+           ("held_unknown", "discovery_failed"))
+    _, recs = entries_for([(_tpl_wl(template=T, containers=("web",), name="api"), _cfg())], {})
+    _check("[hpa-rec] no autoscaler: the stage is not evaluated",
+           _stage(_rec(recs, "cpu"), "hpa")["evaluated"], False)
+    _, recs = entries_for([(_tpl_wl(template=T, containers=("web",), name="api"), _cfg())],
+                          {("acme", "Deployment", "api"): [_hpa_autoscaler(70)]}, hpa_mode="ignore")
+    _check("[hpa-rec] hpaMode ignore: not evaluated", _stage(_rec(recs, "cpu"), "hpa")["evaluated"], False)
+
+    # ── metrics ────────────────────────────────────────────────────────
+    m, exporter = _fresh_sync()
+    pairs = [(_tpl_wl(template=T, containers=("web",), name="a"), _cfg()),
+             (_tpl_wl(template=T, containers=("web",), name="b"), _cfg()),
+             (_tpl_wl(template=T, containers=("web",), name="c"), _cfg()),
+             (_tpl_wl(ns="globex", template=T, containers=("web",), name="g"), _cfg())]
+    lookup = {("acme", "Deployment", "a"): [_hpa_autoscaler(70, name="a")],
+              ("acme", "Deployment", "b"): [_hpa_autoscaler(70, name="b"), _hpa_autoscaler(70, name="b2")]}
+    for _rec_, cfg in pairs:
+        cfg.resource.hpa_mode = "adjust"
+
+    def sync_body() -> int:
+        with _log_module.phase_ctx("recommend"):
+            with patch("src.writeback_webhook._query_prom_values",
+                       return_value=_prom(cpu_req=800, cpu_lim=1600, mem_req=256 * M, mem_lim=512 * M)), \
+                 patch("src.writeback_webhook.assess_container", return_value=NOT_HELD):
+                _build_entries(pairs, hpa_lookup={(r.namespace, "Deployment", r.target_name): v
+                                                  for (r, _c) in pairs for v in [lookup.get(
+                                                      (r.namespace, "Deployment", r.target_name))] if v})
+        return 0
+    with patch.dict(os.environ, {"OTEL_SDK_DISABLED": "true"}):
+        runstats.observed_sync(sync_body)
+    G = "resource_updater_sync_hpa_workloads"
+    _check("[hpa-metric] an adjusted workload is counted",
+           _gauge(m, G, namespace="acme", outcome="adjusted"), 1.0)
+    _check("[hpa-metric] an ambiguous autoscaler state is counted as held_unknown, apart from adjusted",
+           _gauge(m, G, namespace="acme", outcome="held_unknown"), 1.0)
+    series = [ln for ln in _series(m.render().decode()) if ln.startswith(G)]
+    outcomes = {re.search(r'outcome="([^"]+)"', ln).group(1) for ln in series}
+    _check("[hpa-metric] outcome label values come from the fixed vocabulary, workloads without an autoscaler are not counted",
+           (outcomes <= set(H.HPA_OUTCOMES), len(series)), (True, 2))
+    telemetry.shutdown()
+    _reset_telemetry()
+
+    # ── spans around the autoscaler list and the pod read ────────────────
+    import main as _main
+    from src.config import Config
+    from src.discovery import NamespaceTarget
+    m, exporter = _fresh_sync()
+    rec = _tpl_wl(template=T, containers=("web",), name="api")
+    cfg = _cfg()
+    cfg.resource.hpa_mode = "adjust"
+    with patch.object(_main.Config, "load", return_value=cfg), patch.object(_main, "load_config"), \
+         patch.object(_main, "list_enabled_namespaces",
+                      return_value=[NamespaceTarget(name="acme", annotations={})]), \
+         patch.object(_main, "list_workloads", return_value=[rec]), patch.object(_main, "client"), \
+         patch("src.writeback_webhook.fetch_oom_state", return_value={}), \
+         patch("src.writeback_webhook.detect_oom_events", return_value={}), \
+         patch("src.writeback_webhook.list_pods", return_value=({"acme": []}, set())), \
+         patch("src.hpa.discover_for_workloads", return_value={}), \
+         patch.object(_main, "build_provider"), patch.object(Config, "validate", return_value=None), \
+         patch.object(_main, "_prometheus_preflight", return_value=0), \
+         patch.object(_main, "write_back_webhook_all", return_value=None):
+        _main.cmd_sync(argparse_ns())
+    names = {sp.name for sp in exporter.get_finished_spans()}
+    _check("[hpa-span] the pod read and the autoscaler discovery are spans of the run",
+           ("kru.k8s.list_pods" in names, "kru.hpa.discover_autoscalers" in names), (True, True))
+    disc = [sp for sp in exporter.get_finished_spans() if sp.name == "kru.hpa.discover_autoscalers"][0]
+    _check("[hpa-span] ...with bounded attributes (counts only, no object names)",
+           sorted(disc.attributes), ["kru.autoscaled_workloads", "kru.failed_namespaces", "kru.namespaces"])
+    telemetry.shutdown()
+    _reset_telemetry()
+
+    # ── explain shows the plan ────────────────────────────────────────────
+    from src import explain
+    core = MagicMock()
+    core.read_namespace.return_value = MagicMock(
+        metadata=MagicMock(annotations={"kube-resource-updater.enabled": "true"}))
+    ecfg = _cfg()
+    ecfg.resource.hpa_mode = "adjust"
+    rec = _tpl_wl(template=T, containers=("web",), name="api")
+    out, err = io.StringIO(), io.StringIO()
+    pod = {"web": {"cpu": 1000, "memory": 256 * M}}
+    with patch("src.explain.list_workloads", return_value=[rec]), \
+         patch("src.explain.fetch_oom_state", return_value={}), \
+         patch("src.explain.detect_oom_events", return_value={}), \
+         patch("src.explain.probe_data_access", return_value=(True, "1 series", False)), \
+         patch("src.explain.list_pods", return_value=({"acme": []}, set())), \
+         patch("src.explain.build_pod_requests_lookup", return_value={("acme", "api"): pod}), \
+         patch("src.hpa.discover_for_workloads",
+               return_value={("acme", "Deployment", "api"): [_hpa_autoscaler(70)]}), \
+         patch("src.writeback_webhook._query_prom_values",
+               return_value=_prom(cpu_req=800, cpu_lim=1600, mem_req=256 * M, mem_lim=512 * M)), \
+         patch("src.writeback_webhook.assess_container", return_value=NOT_HELD):
+        rc = explain.run_explain("acme/api", ecfg, apps_api=MagicMock(), batch_api=MagicMock(), core_api=core,
+                                 custom_api=MagicMock(), as_json=False, out=out, err=err)
+    text = out.getvalue()
+    _check("[hpa-explain] explain prints the HPA plan with the target change",
+           (rc, "HPA-aware plan: adjusted" in text, "target 70% -> 88%" in text), (0, True, True))
+    _check("[hpa-explain] ...and the hpa guard line",
+           any(ln.strip().startswith("hpa ") and "adjusted" in ln for ln in text.splitlines()), True)
+    wrote = [c for c in core.method_calls if c[0].split(".")[0].startswith(("create", "patch", "replace", "delete"))]
+    _check("[hpa-explain] read-only: no write call on the cluster", wrote, [])
+
+
 def argparse_ns():
     import argparse
     return argparse.Namespace(mr=None, explain=None)
@@ -2701,6 +2857,7 @@ def run() -> int:
     section_integration_workload_outcomes()
     section_integration_prometheus_calls_and_secrets()
     section_integration_explain()
+    section_integration_hpa_observability()
     return _failures
 
 
