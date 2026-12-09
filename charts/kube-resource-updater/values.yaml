@@ -135,7 +135,14 @@ config:
   ## GitHub Enterprise Server alongside a custom gitApiUrl.
   gitProvider: ""
 
-  ## @param config.dryRun Skip git/MR operations (log only)
+  ## @param config.dryRun Skip git/MR operations and cluster writes (log only)
+  ## With `writebackMode: direct` the chart also drops the sync ServiceAccount's
+  ## create/patch/delete on `resourceoverrides` and create/patch on `events`: a
+  ## dry run only needs read access. This is the chart-level switch only — a
+  ## namespace / workload `dryRun: "false"` annotation cannot turn a dry-run
+  ## install live; set this to false and upgrade.
+  ## The webhook honours it too: it logs the autoRollout restarts it would do and
+  ## performs none. Existing ResourceOverrides are still applied at admission.
   dryRun: false
   ## Routing of write-back operations to git. `true` opens a GitLab MR;
   ## `false` pushes directly to the target branch. As of  this
@@ -177,10 +184,26 @@ config:
   ## GitLab Job logs, xterm-light). Set "never" to drop the escape sequences entirely (e.g. when
   ## piping through a non-ANSI-aware aggregator). JSON format already strips ANSI regardless.
   logColor: "auto"
-  ## @param config.cpuPercentile Percentile for CPU request estimation (prometheus source)
-  cpuPercentile: "0.90"
-  ## @param config.memPercentile Percentile for memory request estimation (prometheus source)
-  memPercentile: "0.90"
+  ## Recommendation goal per resource: "savings", "balanced" or "reliability"
+  ## (empty = no preset). A goal sets the request percentile and the per-type
+  ## request margin (cpuRequestMargin / memRequestMargin) of its resource:
+  ##   cpu:    savings p80 +5%   balanced p90 +10%   reliability p95 +20%
+  ##   memory: savings p85 +5%   balanced p90 +10%   reliability p99 +20%
+  ## An explicit cpuPercentile / cpuRequestMargin (or mem*) wins over the goal
+  ## at the same layer; a more specific layer (workload > namespace > helm)
+  ## wins whichever of the two it sets (a more specific marginFraction beats a
+  ## less specific goal's margin; "" or "none" clears an inherited goal).
+  ## "balanced" matches the defaults only while marginFraction is 0.10.
+  ## Limits are not affected.
+  ## Per-workload override: `kube-resource-updater.cpuGoal: "reliability"`.
+  ## @param config.cpuGoal CPU recommendation goal preset (savings | balanced | reliability; empty = none)
+  cpuGoal: ""
+  ## @param config.memGoal Memory recommendation goal preset (savings | balanced | reliability; empty = none)
+  memGoal: ""
+  ## @param config.cpuPercentile Percentile for CPU request estimation (empty = cpuGoal preset, else 0.90)
+  cpuPercentile: ""
+  ## @param config.memPercentile Percentile for memory request estimation (empty = memGoal preset, else 0.90)
+  memPercentile: ""
   ## @param config.cpuRequestWindow Lookback window for CPU request percentile
   cpuRequestWindow: "3d"
   ## @param config.memRequestWindow Lookback window for memory request percentile
@@ -238,6 +261,111 @@ config:
   ## override: `kube-resource-updater.cooldownHours: "24"`.
   ## @param config.cooldownHours Minimum hours between non-OOM changes of one workload (0 = disabled)
   cooldownHours: "0"
+  ## Apply thresholds (a deadband against noisy changes). A workload's
+  ## ResourceOverride changes only when, for at least one container, a CPU
+  ## request/limit moves by at least minCpuChangeM AND minCpuChangePercent,
+  ## or a memory request/limit moves by at least minMemoryChangeMi AND
+  ## minMemoryChangePercent (inclusive). Otherwise every container keeps its
+  ## current values. Always written: the first CR of a workload, a container
+  ## or field added/removed, OOM-driven memory growth. Measured on the value
+  ## the sync wants before maxChangePercent, so a smaller cap still moves in
+  ## capped steps. A resource whose two thresholds are 0 is NOT gated: set
+  ## both resources, or any change of the ungated one writes the workload
+  ## (warned at startup). All four 0 = disabled. Percents: 0-100.
+  ## Suggested start: 10m / 10% and 64Mi / 10%.
+  ## Per-workload override: `kube-resource-updater.minCpuChangeM: "20"`.
+  ## @param config.minCpuChangeM Minimum CPU change in millicores worth writing (0 = no unit threshold)
+  minCpuChangeM: "0"
+  ## @param config.minCpuChangePercent Minimum CPU change in percent of max(current, new) worth writing (0 = no percent threshold, at most 100)
+  minCpuChangePercent: "0"
+  ## @param config.minMemoryChangeMi Minimum memory change in MiB worth writing (0 = no unit threshold)
+  minMemoryChangeMi: "0"
+  ## @param config.minMemoryChangePercent Minimum memory change in percent of max(current, new) worth writing (0 = no percent threshold, at most 100)
+  minMemoryChangePercent: "0"
+
+  ## Limit policy — how a container's LIMIT is decided, separately from its
+  ## request. For runtimes that size themselves from the container limit when
+  ## they start (a JVM heap taken from the memory limit) and for admission
+  ## policies that require limits >= requests.
+  ##
+  ##   compute              (default) limits from the Prometheus peak /
+  ##                        multipliers, as always.
+  ##   raiseLimitsIfNeeded  start from the pod-template limit; only while the
+  ##                        new request exceeds it, raise it to
+  ##                        request x limitRaiseRatio (1.0-10.0).
+  ##   keepLimits           never emit a limit — the pod keeps its template
+  ##                        limit and the request is clamped to it.
+  ##
+  ## An OOM bump still raises the memory limit under either policy.
+  ## `emitCpuLimits: false` wins over a CPU policy. Per-workload overrides:
+  ## `kube-resource-updater.limitPolicy` / `.cpuLimitPolicy` /
+  ## `.memoryLimitPolicy` / `.limitRaiseRatio`. See docs/reference.md.
+  ## @param config.limitPolicy Limit policy for cpu and memory: "compute" | "raiseLimitsIfNeeded" | "keepLimits"
+  limitPolicy: compute
+  ## @param config.cpuLimitPolicy Per-resource override of limitPolicy for cpu ("" inherits)
+  cpuLimitPolicy: ""
+  ## @param config.memoryLimitPolicy Per-resource override of limitPolicy for memory ("" inherits)
+  memoryLimitPolicy: ""
+  ## @param config.limitRaiseRatio raiseLimitsIfNeeded: the raised limit is request x N (1.0 = the request itself; range 1.0-10.0)
+  limitRaiseRatio: "1.0"
+
+  ## HPA-aware rightsizing. A HorizontalPodAutoscaler with a `Utilization`
+  ## target scales on a percentage of the pod's REQUEST (scale point =
+  ## request x target), so lowering a request without touching the target
+  ## makes the workload scale out earlier. The sync reads the autoscalers
+  ## that target each workload (autoscaling/v2 HPAs; other scalers through
+  ## the optional adapters below) and keeps the scale point in place.
+  ##
+  ##   adjust            recompute the target; when the needed target is out
+  ##                     of [hpaTargetMin, hpaTargetMax] keep it at the nearest
+  ##                     bound and accept the lower scale point only while it
+  ##                     stays hpaScalePointHeadroom above observed usage,
+  ##                     else raise the request until it does
+  ##   preserve          never move the scale point: clamp the request so the
+  ##                     needed target stays in bounds
+  ##   preserveUnlessUnderProvisioned
+  ##                     preserve, but let requests grow when the HPA is
+  ##                     saturated at maxReplicas
+  ##   ignore (default)  size as if no autoscaler existed; no autoscaler is read
+  ##                     and no RBAC for it is rendered. To turn the feature on
+  ##                     set `hpaMode: adjust` (or `preserve`), or leave this at
+  ##                     `ignore` and set `rbac.autoscalerRead: true` so the
+  ##                     per-workload / per-namespace `kube-resource-updater.hpaMode`
+  ##                     annotation can opt workloads in
+  ##
+  ## Targets reach the autoscaler through the ResourceOverride's `spec.hpa`
+  ## and the webhook (`webhook.hpa.enabled`, off by default); without it the
+  ## sync logs and the MR description show the target to set by hand.
+  ## Per-workload / per-namespace overrides: `kube-resource-updater.hpaMode`,
+  ## `hpaTargetMin`, `hpaTargetMax`, `hpaSkipScaledResources`,
+  ## `hpaScalePointHeadroom`.
+  ## @param config.hpaMode How to treat an autoscaler on a Utilization target: adjust, preserve, preserveUnlessUnderProvisioned or ignore
+  hpaMode: ignore
+  ## @param config.hpaTargetMin Lowest target (percent) the tool will write to an autoscaler
+  hpaTargetMin: "50"
+  ## @param config.hpaTargetMax Highest target (percent) the tool will write to an autoscaler
+  hpaTargetMax: "90"
+  ## @param config.hpaSkipScaledResources Never rightsize the resources an autoscaler scales on
+  hpaSkipScaledResources: false
+  ## @param config.hpaScalePointHeadroom Fraction above observed usage the scale point must keep when the needed target is out of bounds
+  hpaScalePointHeadroom: "0.2"
+  ## @param config.hpaTargetDeadband A recomputed target within this many points of the one in effect is not written (0 = always follow)
+  hpaTargetDeadband: "2"
+  ## @param config.hpaRequestDeadbandPercent A request move the HPA step makes within this percent of the live request (and 5m CPU / 8Mi memory) is not made, so the request does not crawl every sync (0 = always follow). Enable the apply thresholds (config.minCpuChangeM ...) alongside hpaMode
+  hpaRequestDeadbandPercent: "2"
+  ## The scale-point anchor outlives its autoscaler (absent, no cpu/memory
+  ## metric, hpaMode ignore) for this many hours, so the same autoscaler
+  ## coming back keeps its scale point instead of being re-anchored.
+  ## @param config.hpaAnchorRetentionHours Hours the scale-point anchor is kept without its autoscaler (0 = no grace)
+  hpaAnchorRetentionHours: "168"
+  ## Optional scaler adapters: scalers that generate an HPA from their own
+  ## object, so the target must be adjusted on that object. Nothing is
+  ## enabled by default; an enabled adapter whose CRD is absent is skipped.
+  ## Known ids: `keda` (keda.sh ScaledObject cpu/memory triggers). Enabling an
+  ## id grants the sync (and, with webhook.hpa.enabled, the webhook rule)
+  ## read access to that scaler's objects.
+  ## @param config.hpaAdapters Scaler adapter ids to look for besides plain HPAs (e.g. [keda])
+  hpaAdapters: []
 
   ## OOM-aware. Detects `OOMKilled` events on opted-in
   ## workloads at sync time (slow-path only — 's webhook
@@ -356,6 +484,33 @@ config:
   ## @param config.skipContainers Comma-separated container names to skip cluster-wide
   skipContainers: ""
 
+  ## Namespace selection. A namespace is managed when it is annotated
+  ## `kube-resource-updater.enabled: "true"` OR listed in includeNamespaces OR
+  ## `defaultEnabled` is true — AND it is not listed in excludeNamespaces AND
+  ## it is not annotated `enabled: "false"`. `excludeNamespaces` always wins.
+  ## `kube-system` and the release namespace are never managed, whatever the
+  ## annotation or the lists say. The sync and the
+  ## webhook apply the same rule. Entries are exact namespace names or globs
+  ## (`*` = any characters, `?` = one character; no character classes).
+  ## Per-namespace annotation overrides keep working for included namespaces.
+  ##
+  ## Removing a namespace from the selection (dropped from includeNamespaces, added to
+  ## excludeNamespaces, or annotated `enabled: "false"`) deletes its ResourceOverrides on
+  ## the next sync (direct mode: deleted; gitops mode: file removed, the GitOps engine
+  ## deletes the CRs). Pods keep their resources until restarted, then revert to the
+  ## workload manifest. An EMPTY selection prunes nothing, on purpose, and the sync warns
+  ## when managed CRs remain.
+  ##
+  ## @param config.includeNamespaces Namespaces managed without a Namespace annotation (exact names or `*`/`?` globs)
+  includeNamespaces: []
+  ## @param config.excludeNamespaces Namespaces never managed, even when annotated or included (exact names or globs)
+  excludeNamespaces: []
+  ## @param config.defaultEnabled Manage every namespace except excluded / opted-out ones (cluster-wide, opt-out mode)
+  ## Pair it with excludeNamespaces for control-plane / platform namespaces. Under
+  ## `writebackMode: direct` this makes the sync ServiceAccount's cluster-wide
+  ## write grant apply to the whole cluster in practice.
+  defaultEnabled: false
+
   ## CR write-back target — REQUIRED in gitops mode (ignored when
   ## `writebackMode: direct`). The chart fails to install/upgrade when
   ## crWriteback.repoUrl or crWriteback.path is empty (Helm `required` template
@@ -391,6 +546,26 @@ config:
   ##
   ## @param config.prometheusUrl Prometheus URL (REQUIRED when cronjob.enabled)
   prometheusUrl: ""
+  ## Static request headers sent on EVERY Prometheus call (queries, scrape-interval
+  ## detection, the connectivity and sanity checks). The typical use is a tenant
+  ## id for a multi-tenant backend. PLAIN values only —
+  ## credentials belong in a Secret via `prometheus.*` below.
+  ##
+  ##     prometheusHeaders:
+  ##       X-Tenant-Id: acme
+  ##
+  ## Values must be STRINGS: quote numeric-looking ids (`"0042"` — an unquoted
+  ## 0042 is read by YAML as octal 34; the schema rejects it) and use
+  ## `--set-string` on the command line. No `Authorization` here.
+  ##
+  ## @param config.prometheusHeaders Plain (non-secret) HTTP headers sent with every Prometheus request, e.g. X-Tenant-Id
+  prometheusHeaders: {}
+  ## Data-access sanity query. Multi-tenant backends answer HTTP 200 with an
+  ## EMPTY result for a missing or wrong tenant, so the sync runs this query
+  ## first and aborts (writing nothing) when it returns no series. Set to ""
+  ## only for a backend that lacks that series.
+  ## @param config.prometheusSanityQuery PromQL that must return at least one series before a sync runs ("" disables the check)
+  prometheusSanityQuery: "count(container_memory_working_set_bytes)"
   ## @param config.gitlabUsername DEPRECATED — use git.username instead. Kept as a config-file
   ## alias so existing ConfigMaps that carry `gitlabUsername:` continue to work without operator
   ## action. The Python side reads git.username first, falls back to gitlabUsername.
@@ -464,6 +639,26 @@ git:
   ## @param git.appPrivateKeySecretKey Key within git.appPrivateKeySecret that holds the PEM private key.
   appPrivateKeySecretKey: privateKey
 
+## @section Prometheus credentials
+##
+## Credentials for a Prometheus that needs authentication. Always taken from an
+## EXISTING Secret (never inline): the chart renders `secretKeyRef` env vars
+## only, so no credential value is ever written into a ConfigMap or into
+## release values. Set at most one of bearer token / basic auth. Plain headers
+## (tenant ids) go in `config.prometheusHeaders`; `headersKey` is for headers
+## whose VALUE is secret.
+prometheus:
+  ## @param prometheus.existingSecret Existing Secret holding the Prometheus credentials (required when any *Key below is set)
+  existingSecret: ""
+  ## @param prometheus.bearerTokenKey Key in the Secret holding a bearer token (sent as `Authorization: Bearer <token>`)
+  bearerTokenKey: ""
+  ## @param prometheus.basicAuthUsernameKey Key in the Secret holding a basic-auth username
+  basicAuthUsernameKey: ""
+  ## @param prometheus.basicAuthPasswordKey Key in the Secret holding the basic-auth password (required with basicAuthUsernameKey)
+  basicAuthPasswordKey: ""
+  ## @param prometheus.headersKey Key in the Secret holding a JSON object of extra headers with secret values, e.g. {"X-Api-Key": "..."}; merged over config.prometheusHeaders
+  headersKey: ""
+
 ## @section GitLab credentials (DEPRECATED — use git: above for new installations)
 ##
 ## These values are kept for backward compatibility with existing deployments that set
@@ -498,6 +693,12 @@ serviceAccount:
 rbac:
   ## @param rbac.create Create the ClusterRole/Role + bindings the tool needs
   create: true
+  ## Read access to HorizontalPodAutoscalers (and enabled scaler adapters'
+  ## objects) for the sync even when `config.hpaMode` is `ignore`, so the
+  ## `kube-resource-updater.hpaMode` annotation can opt single namespaces or
+  ## workloads in. Rendered automatically when `config.hpaMode` is not `ignore`.
+  ## @param rbac.autoscalerRead Grant the sync read access to autoscalers under a global hpaMode ignore
+  autoscalerRead: false
 
 ## @section Pod Disruption Budget
 pdb:
@@ -599,6 +800,19 @@ resources:
     cpu: 500m
     memory: 256Mi
 
+## @section CustomResourceDefinition
+##
+## The `ResourceOverride` CRD is needed by BOTH components: the webhook reads the
+## CRs at admission, and the sync CronJob lists them in every mode (live-state
+## baseline for growOnly / shrinkOnly / cooldown / OOM floors, direct write-back,
+## dry run). It is therefore rendered independently of `webhook.enabled`.
+## Keeps `helm.sh/resource-policy: keep`, so `helm uninstall` never deletes it (and
+## with it every CR). The sync fails with one clear error when the CRD is absent.
+##
+## @param crds.install Render the ResourceOverride CRD (set false when another release or `kubectl apply` owns it)
+crds:
+  install: true
+
 ## @section Mutation Webhook
 ##
 ## When enabled, the chart deploys an additional Deployment that runs the in-cluster
@@ -667,32 +881,62 @@ webhook:
       cpu: 200m
       memory: 256Mi
 
-  ## TLS — handled by an in-process cert reconciler (src/webhook_cert.py).
-  ## On first start, the webhook pod generates a self-signed CA + serving cert,
-  ## stores them in a Secret, and patches the MutatingWebhookConfiguration's
-  ## caBundle. Renewal is automatic (30 days before expiry); rotation
-  ## triggers a pod restart so aiohttp picks up the new cert. No
-  ## cert-manager dependency. The chart-level Secret is created on demand by
-  ## the reconciler — there is no template for it here.
+  ## TLS — two modes, `webhook.tls.mode`:
   ##
-  ## The MWC/VWC templates intentionally do NOT render `caBundle`:
-  ## omitting the field means no GitOps engine owns it via SSA, so the
-  ## reconciler's injected value persists through every sync without a brief
-  ## fail-open window. Set `webhook.caBundle` ONLY when using an external PKI
-  ## (e.g. cert-manager ca-injector or a corporate CA) and you want the chart
-  ## to own the field — then configure the in-process reconciler not to
-  ## overwrite it. When set, the value is emitted into both the
-  ## MutatingWebhookConfiguration and ValidatingWebhookConfiguration.
-  ## @param webhook.caBundle Optional base64-encoded CA bundle for the webhook TLS cert (default empty → in-process reconciler owns it)
+  ##   self (default)    an in-process cert reconciler (src/webhook_cert.py)
+  ##                     generates a self-signed CA + serving cert on first
+  ##                     start, stores them in a Secret and patches the
+  ##                     MutatingWebhookConfiguration's caBundle. Renewal is
+  ##                     automatic (30 days before expiry); rotation restarts
+  ##                     the pod. No cert-manager dependency. The MWC/VWC
+  ##                     templates intentionally do NOT render `caBundle`, so
+  ##                     no GitOps engine owns it via SSA and the reconciler's
+  ##                     value persists without a fail-open window.
+  ##
+  ##   existingSecret    the serving cert is provided from OUTSIDE — e.g.
+  ##                     a certificate controller or a secret-sync operator —
+  ##                     as a generic `kubernetes.io/tls` Secret in the
+  ##                     release namespace. The chart mounts it
+  ##                     read-only and renders `webhook.tls.caBundle` into the
+  ##                     MutatingWebhookConfiguration (and the
+  ##                     ValidatingWebhookConfiguration when enabled). The
+  ##                     in-process reconciler then makes NO API call: it never
+  ##                     creates the Secret, never patches a caBundle, and the
+  ##                     chart drops every Secret and webhook-configuration
+  ##                     permission from the webhook's RBAC. A rotated Secret
+  ##                     is picked up without a restart: kubelet refreshes the
+  ##                     mounted volume (up to ~1-2 min) and the webhook
+  ##                     reloads the files into its live TLS context every
+  ##                     `reloadIntervalSeconds` — no reloader annotation, no
+  ##                     checksum, no coordinated restart of the replicas.
+  ##                     The cert must carry the DNS SAN
+  ##                     `<webhook-service>.<namespace>.svc`, and `tls.crt`
+  ##                     must hold the full chain. Keep `caBundle` in step with
+  ##                     the issuer's CA — a CA rotation is a chart upgrade.
+  ##                     The Secret must exist before the pod can start.
+  tls:
+    ## @param webhook.tls.mode Serving-cert source: "self" (in-process reconciler) | "existingSecret" (operator-provided kubernetes.io/tls Secret)
+    mode: self
+    ## @param webhook.tls.secretName existingSecret mode: name of the kubernetes.io/tls Secret (tls.crt + tls.key) to mount
+    secretName: ""
+    ## @param webhook.tls.caBundle existingSecret mode: base64-encoded PEM of the CA that signed the serving cert (rendered into the webhook configurations)
+    caBundle: ""
+    ## @param webhook.tls.reloadIntervalSeconds existingSecret mode: how often the webhook checks the mounted cert for rotation
+    reloadIntervalSeconds: 30
+
+  ## @param webhook.caBundle Legacy; only honoured in tls.mode "self" (default empty → the in-process reconciler owns the field, which also overwrites any value set here). For an externally managed cert use webhook.tls.mode=existingSecret + webhook.tls.caBundle.
   caBundle: ""
 
   ## namespaceSelector — only excludes hard-coded system namespaces.
   ##
   ## Opt-in lives in the **annotation** `kube-resource-updater.enabled: "true"`
-  ## on the Namespace. Annotations can't be used in a `LabelSelector`
-  ## (k8s API limitation), so the webhook itself reads the annotation through
-  ## a cached Namespace informer and short-circuits before computing any
-  ## patch. The matchExpressions below cover only the unconditional excludes
+  ## on the Namespace, or in `config.includeNamespaces` / `config.defaultEnabled`
+  ## (minus `config.excludeNamespaces`). Annotations and lists can't be used in a
+  ## `LabelSelector` (k8s API limitation), so the webhook itself applies the same
+  ## selection policy as the sync through a cached Namespace informer and
+  ## short-circuits before computing any patch. Narrow this selector only to
+  ## take namespaces out of the webhook's reach entirely: a namespace outside it
+  ## is never patched, even when selected by the policy. The matchExpressions below cover only the unconditional excludes
   ## (release namespace, kube-system) — every other namespace's request is
   ## handled in code with negligible cost (one map lookup per admission).
   ##
@@ -732,6 +976,19 @@ webhook:
   ## "no validation runs", same as having the chart toggle off. Audit-
   ## strict shops or clusters that don't want any extra admission
   ## webhook flip this to false.
+  ## Autoscaler target mutation (HPA-aware rightsizing). Opt-in. When on, the
+  ## webhook rewrites the cpu/memory `Utilization` targets of an HPA (and of
+  ## the objects of the adapters in `config.hpaAdapters`) at admission from the
+  ## matching ResourceOverride's `spec.hpa`. A separate webhook entry with
+  ## `failurePolicy: Ignore` (always — an outage must never block autoscaler
+  ## changes), matched by namespace + ref. The new target reaches an
+  ## autoscaler the next time it is created or updated; GitOps engines see the
+  ## difference in `spec.metrics` as drift (see docs/reference.md for the
+  ## Argo CD / Flux / kubectl handling).
+  hpa:
+    ## @param webhook.hpa.enabled Mutate autoscaler targets at admission from ResourceOverride spec.hpa
+    enabled: false
+
   validating:
     ## @param webhook.validating.enabled Reject CR creates/updates whose selector + container set overlaps an existing CR in the same namespace.
     enabled: true
@@ -789,6 +1046,16 @@ webhook:
 
   ## ServiceMonitor for the webhook's /metrics endpoint. The CronJob has no /metrics
   ## endpoint of its own, so this is webhook-specific.
+  ## Scrape / alert wiring for the webhook's `/metrics`. Everything here is an
+  ## OPTIONAL toggle for the Prometheus Operator CRDs; the endpoint itself is
+  ## always served and the Service always exposes it (port `http-metrics`), so
+  ## any Prometheus-compatible scraper works without these. Metric reference:
+  ## docs/reference.md#observability.
+  ##
+  ## Operators select monitors by label and silently ignore the rest: set
+  ## `labels` to whatever your Prometheus's serviceMonitorSelector /
+  ## podMonitorSelector / ruleSelector requires (e.g. `release: <stack>`).
+  ## Use ONE of serviceMonitor / podMonitor (both would scrape every pod twice).
   metrics:
     serviceMonitor:
       ## @param webhook.metrics.serviceMonitor.enabled Create a ServiceMonitor for /metrics
@@ -797,8 +1064,25 @@ webhook:
       namespace: ""
       ## @param webhook.metrics.serviceMonitor.interval Scrape interval
       interval: 30s
+      ## @param webhook.metrics.serviceMonitor.scrapeTimeout Scrape timeout (empty = the operator's default; must be < interval)
+      scrapeTimeout: ""
       ## @param webhook.metrics.serviceMonitor.labels Extra labels. Must match your Prometheus operator's serviceMonitorSelector — e.g. `release: kube-prometheus-stack` (the Helm release name of your kube-prometheus-stack install). Empty by default: with a strict selector the ServiceMonitor is silently NOT scraped until this is set.
       labels: {}
+      ## @param webhook.metrics.serviceMonitor.annotations Extra annotations on the ServiceMonitor
+      annotations: {}
+    podMonitor:
+      ## @param webhook.metrics.podMonitor.enabled Create a PodMonitor for /metrics (alternative to the ServiceMonitor: selects the webhook pods directly, no Service involved)
+      enabled: false
+      ## @param webhook.metrics.podMonitor.namespace Namespace for the PodMonitor (defaults to release namespace)
+      namespace: ""
+      ## @param webhook.metrics.podMonitor.interval Scrape interval
+      interval: 30s
+      ## @param webhook.metrics.podMonitor.scrapeTimeout Scrape timeout (empty = the operator's default; must be < interval)
+      scrapeTimeout: ""
+      ## @param webhook.metrics.podMonitor.labels Extra labels. Must match your Prometheus operator's podMonitorSelector. Empty by default: with a strict selector the PodMonitor is silently NOT scraped until this is set.
+      labels: {}
+      ## @param webhook.metrics.podMonitor.annotations Extra annotations on the PodMonitor
+      annotations: {}
     prometheusRule:
       ## @param webhook.metrics.prometheusRule.enabled Create a PrometheusRule with webhook alerting rules (requires prometheus-operator). Pairs with serviceMonitor.enabled — alerts on the webhook failing open (failurePolicy: Ignore) so a down webhook pages instead of silently admitting pods with chart-default resources.
       enabled: false
@@ -806,6 +1090,8 @@ webhook:
       namespace: ""
       ## @param webhook.metrics.prometheusRule.labels Extra labels for the PrometheusRule. Must match your Prometheus operator's ruleSelector — e.g. `release: kube-prometheus-stack`. Empty by default: with a strict selector the rules are silently NOT loaded until this is set.
       labels: {}
+      ## @param webhook.metrics.prometheusRule.annotations Extra annotations on the PrometheusRule
+      annotations: {}
 
   ## @param webhook.podDisruptionBudget.enabled Create a PDB for the webhook Deployment. Default false because the chart's `webhook.replicaCount: 1` default plus a PDB with `minAvailable: 1` would block every node drain involving the webhook pod (single replica can't satisfy the budget). Operators who bump replicaCount to >= 2 should flip this to true. Chart's validate.yaml fails install when PDB is on with replicaCount=1.
   ## @param webhook.podDisruptionBudget.minAvailable Minimum number of available webhook replicas
@@ -819,6 +1105,85 @@ webhook:
   tolerations: []
   ## @param webhook.affinity Affinity rules for webhook pods (empty = the chart applies soft anti-affinity by hostname)
   affinity: {}
+
+## @section Observability
+## Metrics, traces and decision logs. All of it is optional and off by default.
+## Only open standards are used: OpenTelemetry (OTLP over HTTP/protobuf, the
+## standard OTEL_* environment variables), the Prometheus text exposition
+## format / Pushgateway protocol, and JSON on stdout. Reference:
+## docs/reference.md#observability.
+##
+## Where each signal goes:
+##   webhook metrics   scraped from :metricsPort/metrics (see webhook.metrics.*)
+##   sync metrics      the CronJob lives for seconds, so it PUSHES at the end of
+##                     a run: to a Pushgateway (below), and/or over OTLP
+##   traces            OTLP/HTTP (both components), when otel.endpoint is set
+##   decision logs     stdout JSON, one line per container per resource
+## With networkPolicy.allowExternalEgress=false, allow the collector /
+## Pushgateway through networkPolicy.extraEgress.
+observability:
+  otel:
+    ## @param observability.otel.endpoint OTLP/HTTP collector base URL (e.g. `http://otel-collector:4318`), exported as OTEL_EXPORTER_OTLP_ENDPOINT. Empty (default) = OpenTelemetry fully off: the SDK is never started and no exporter is built. Only http/protobuf is supported.
+    endpoint: ""
+    ## @param observability.otel.serviceName OTEL_SERVICE_NAME for BOTH the sync and the webhook. Empty = `kube-resource-updater-sync` / `kube-resource-updater-webhook`.
+    serviceName: ""
+    ## @param observability.otel.resourceAttributes Extra resource attributes (map) merged into OTEL_RESOURCE_ATTRIBUTES, next to the chart-set `service.version` and `k8s.namespace.name`. Values must not contain commas.
+    resourceAttributes: {}
+    ## @param observability.otel.traces.enabled Export traces when an endpoint is set. false sets OTEL_TRACES_EXPORTER=none.
+    traces:
+      enabled: true
+    ## @param observability.otel.metrics.enabled Also push metrics over OTLP when an endpoint is set. Off by default: Prometheus scrape (webhook) and the Pushgateway (sync) are the primary paths, and many collectors do not ingest OTLP metrics. Leaving it off sets OTEL_METRICS_EXPORTER=none.
+    metrics:
+      enabled: false
+    ## @param observability.otel.tracesSampler OTEL_TRACES_SAMPLER (e.g. `parentbased_traceidratio`). Empty = the SDK default (parentbased_always_on). A busy cluster's webhook should sample.
+    tracesSampler: ""
+    ## @param observability.otel.tracesSamplerArg OTEL_TRACES_SAMPLER_ARG (e.g. `0.1`)
+    tracesSamplerArg: ""
+    ## @param observability.otel.timeoutMs OTEL_EXPORTER_OTLP_TIMEOUT in milliseconds (empty = 5000). Bounds every export; a dead collector can never stall a sync or an admission.
+    timeoutMs: ""
+    ## @param observability.otel.headers Extra OTLP request headers (map), rendered as OTEL_EXPORTER_OTLP_HEADERS — e.g. a tenant header `X-Scope-OrgID`. Plain value: use headersSecret for anything sensitive. Mutually exclusive with headersSecret.
+    headers: {}
+    ## @param observability.otel.headersSecret.name Secret holding the full OTEL_EXPORTER_OTLP_HEADERS string (`k1=v1,k2=v2`). Mutually exclusive with headers.
+    ## @param observability.otel.headersSecret.key Key inside that Secret
+    headersSecret:
+      name: ""
+      key: headers
+  metrics:
+    perContainer:
+      ## @param observability.metrics.perContainer.enabled Sync: publish the per-container decision gauges (current / raw Prometheus / recommended request and limit, delta, OOM bump) labelled namespace, workload, container, resource. Off by default: it is one series per container per resource per gauge.
+      enabled: false
+      ## @param observability.metrics.perContainer.maxSeries Hard cap on containers published per run (the rest are dropped with a warning)
+      maxSeries: 2000
+  pushgateway:
+    ## @param observability.pushgateway.url Sync: Pushgateway to push the run's metrics to at the end (e.g. `http://pushgateway:9091`). Empty = no push. The run's metrics replace the group (PUT) so nothing stale lingers; the last-success timestamp lives in its own `kind=last_success` group and is only written on success.
+    url: ""
+    ## @param observability.pushgateway.job Pushgateway `job` label
+    job: kube-resource-updater
+    ## @param observability.pushgateway.cluster Value of an extra `cluster` grouping label. Set it when several clusters push to one gateway.
+    cluster: ""
+    ## @param observability.pushgateway.grouping Extra grouping labels (map). The chart always groups by `release` (release name) and `release_namespace`, so two installs never replace each other's run; values must not contain commas or `=`.
+    grouping: {}
+    ## @param observability.pushgateway.timeoutSeconds Push timeout; a down gateway never fails the sync
+    timeoutSeconds: 5
+    ## @param observability.pushgateway.existingSecret Secret with basic-auth credentials for the gateway (keys usernameKey / passwordKey). Empty = no auth.
+    existingSecret: ""
+    ## @param observability.pushgateway.usernameKey Key of the username in existingSecret
+    usernameKey: username
+    ## @param observability.pushgateway.passwordKey Key of the password in existingSecret
+    passwordKey: password
+  decisionRecords:
+    ## @param observability.decisionRecords.enabled Sync: log one structured decision record per container per resource (inputs, every guard in order with before/after, final value). Pair with `config.logFormat: json`. Schema: docs/reference.md#decision-records.
+    enabled: false
+  dashboard:
+    ## @param observability.dashboard.enabled Render a ConfigMap holding the dashboard JSON (also shipped as dashboards/kube-resource-updater.json for provisioning elsewhere). Needs the `webhook.metrics.*` scrape and, for the run panels, the Pushgateway.
+    enabled: false
+    ## @param observability.dashboard.namespace Namespace of the ConfigMap (empty = release namespace). Set it to the namespace your dashboard sidecar watches.
+    namespace: ""
+    ## @param observability.dashboard.labels Labels on the ConfigMap. The default is the label the common dashboard sidecars select on; set the value to "" to drop it.
+    labels:
+      grafana_dashboard: "1"
+    ## @param observability.dashboard.annotations Annotations on the ConfigMap, e.g. a sidecar folder annotation `grafana_folder: Platform`
+    annotations: {}
 
 ## @section Extra configuration
 ## @param extraEnvVars Extra environment variables

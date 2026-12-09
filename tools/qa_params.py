@@ -114,6 +114,42 @@ Run:
 #   section_restart_query_retry                   restart-count query — retry once, distinguish query-error from no-series
 #   section_direct_delete_paths                   direct mode — every delete re-checks managed-by on the object
 #   section_gitops_unreadable_live_state          gitops — unreadable live CRs leave that namespace's file untouched
+#   section_apply_thresholds                      Apply thresholds — unit AND percent deadband per resource
+#   section_apply_threshold_oom_and_policies      Apply thresholds — OOM floors, ceilings, cooldown, policies
+#   section_apply_threshold_validation            Apply thresholds — validation (nan/inf, >100%, one resource gated)
+#   section_goal_presets                          Goal presets — cpuGoal / memGoal precedence
+#   section_effective_overrides_log               Effective-override log — thresholds + goal-derived margins
+#   section_ceilings_on_kept_values               Ceilings re-applied to values kept from the live CR
+#   section_namespace_selection                    namespace selection — includeNamespaces / excludeNamespaces / defaultEnabled
+#   section_crd_install_independent_of_webhook    crds.install — CRD independent of the webhook; absent CRD = one clear error
+#   section_dry_run_least_privilege_rbac           dryRun — least-privilege RBAC + code path never writes
+#   section_install_from_git                       install from git — vendored subchart + README paths
+#   section_chart_bool_strings                     chart — string booleans branch like the Python side
+#   section_webhook_rolls_on_config_change         webhook — Deployment rolls when the ConfigMap changes
+#   section_namespace_policy_edges                 namespace policy — empty annotation is unset
+#   section_release_namespace_never_managed        release namespace — never managed, even when annotated
+#   section_webhook_validates_namespace_config     webhook — namespace selection validated at start
+#   section_rollout_respects_namespace_policy      autoRollout — gated on the shared namespace policy
+#   section_webhook_dry_run_rollout                dryRun — the webhook never restarts workloads
+#   section_webhook_wiring_uses_policy             webhook wiring — the policy reaches the cache, the rollout trigger and admission
+#   section_empty_selection_warning                namespace selection — empty selection warns; removal documented
+#   section_release_docs_consistency               docs — release tag in the Git examples; crds.install upgrade note
+#   section_prometheus_auth_headers                Prometheus — request headers, auth, empty-tenant guard
+#   section_webhook_tls_existing_secret            Webhook TLS — existingSecret mode (chart render + reconciler no-op + reload)
+#   section_limit_policy                           limitPolicy — compute | raiseLimitsIfNeeded | keepLimits
+#   section_review_fix_1_ratio_and_workload_isolation  Review fix 1 — limitRaiseRatio hardening + per-workload error isolation
+#   section_review_fix_2_oom_bump_alignment        Review fix 2 — OOM bump target rounded up to a whole Mi
+#   section_review_fix_3_secret_hygiene            Review fix 3 — Prometheus credential validation + exception sanitising
+#   section_review_fix_4_6_prometheus_wire         Review fixes 4-6 — header schema, redirects, basic-auth strip, Authorization
+#   section_review_fix_7_tls_reload_atomicity      Review fix 7 — TLS hot reload atomicity + wiring behaviour
+#   section_review_wiring_behaviour                Wiring — cmd_sync / check-prometheus apply Prometheus access (behaviour)
+#   section_review_fix_8_sanity_query_and_retry    Review fix 8 — sanity query default + preflight retry/backoff
+#   section_limit_policy_with_apply_thresholds     Integration — limit policy x apply thresholds x ceilings x isolation x preflight
+#   section_chart_createmr_bool_forms              chart — createMr credential gate parses booleans like the sync
+#   section_observability                          Observability (tools/qa_observability.py — bridged)
+#   section_integration_hpa_pipeline               integration — HPA step x thresholds x limit policy x ceilings x isolation x namespaces x RBAC
+#   section_release_review_fixes                   release review — HPA webhook caBundle, existingSecret cert expiry, gitops keeps a skipped CR
+#   section_pipeline_fuzz                          Seeded pipeline fuzz + regressions (tools/qa_fuzz.py — bridged)
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -124,6 +160,13 @@ import sys
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+
+# Hermetic: the suite must never reach a real cluster. Point kubeconfig at a path
+# that does not exist and drop in-cluster hints, so a test that forgets to mock the
+# Kubernetes client fails the same way on a workstation as it does in CI.
+os.environ["KUBECONFIG"] = os.path.join(os.path.dirname(__file__), ".qa-no-kubeconfig")
+os.environ.pop("KUBERNETES_SERVICE_HOST", None)
+os.environ.pop("KUBERNETES_SERVICE_PORT", None)
 
 from src.config import Config, CrWritebackConfig, ResourceConfig
 # Note: `discover_prometheus_url` + `_get_local_apiserver_ips` were
@@ -6020,7 +6063,7 @@ def section_config_validate() -> None:
         )
         args = _argparse.Namespace(mr=True)  # --mr flag supplied
         # Mock Config.load() so cmd_sync uses our controlled config.
-        with patch("main.Config") as mock_cfg_cls,              patch("main._log_module.setup"),              patch("main.load_config"):
+        with patch("main.Config") as mock_cfg_cls,              patch("main._log_module.setup"),              patch("main.load_config"), patch("main._prometheus_preflight", return_value=0):
             mock_cfg_cls.load.return_value = cfg_no_token
             try:
                 _main.cmd_sync(args)
@@ -6044,7 +6087,7 @@ def section_config_validate() -> None:
             cr_writeback=_CRW(repo_url="https://x", path="overrides"),
         )
         args = _argparse.Namespace(mr=True)
-        with patch("main.Config") as mock_cfg_cls,              patch("main._log_module.setup"),              patch("main.load_config"),              patch("main.log_git_credentials_state"),              patch("main._log_global_config"),              patch("main._resolve_prometheus_url"),              patch("main.list_enabled_namespaces", return_value=[]):
+        with patch("main.Config") as mock_cfg_cls,              patch("main._log_module.setup"),              patch("main.load_config"), patch("main._prometheus_preflight", return_value=0),              patch("main.log_git_credentials_state"),              patch("main._log_global_config"),              patch("main._resolve_prometheus_url"),              patch("main.list_enabled_namespaces", return_value=[]),              patch("main._warn_if_managed_crs_remain"):
             mock_cfg_cls.load.return_value = cfg_with_token
             try:
                 _main.cmd_sync(args)
@@ -7840,13 +7883,13 @@ def section_trivial_log_and_defaults() -> None:
     import src.discovery
     disc_src = inspect.getsource(src.discovery)
     _check("[trivial-23] discovery.py logs the not-opted-in breadcrumb",
-           "not opted in, skipping" in disc_src, True)
+           "not selected (%s), skipping" in disc_src, True)
     _check("[trivial-23-debug] not-opted-in breadcrumb is DEBUG (not INFO) — "
            "1.22.9 demotion so 95+/100 cluster runs don't flood stdout",
-           '_log.debug("[discovery] namespace %s not opted in, skipping"' in disc_src,
+           '_log.debug("[discovery] namespace %s not selected (%s), skipping"' in disc_src,
            True)
     _check("[trivial-23-debug] no INFO-level not-opted-in breadcrumb remains",
-           '_log.info("[discovery] namespace %s not opted in, skipping"' in disc_src,
+           '_log.info("[discovery] namespace %s not selected (%s), skipping"' in disc_src,
            False)
 
     # ── #32 config.py default email no longer uses .local TLD ────────
@@ -10756,7 +10799,7 @@ def section_health_gate() -> None:
         def json(self) -> dict:
             return {"data": {"result": [{"value": [0, "7"]}]}}
 
-    def _fake_get(url, params=None, timeout=None):
+    def _fake_get(url, params=None, timeout=None, **_kw):
         captured.append((params or {}).get("query", ""))
         return _Resp()
 
@@ -11012,7 +11055,7 @@ def section_grow_shrink_baseline_always_fetched() -> None:
 
     with patch("main.Config") as mock_cfg_cls, \
          patch("main._log_module.setup"), \
-         patch("main.load_config"), \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), \
          patch("main.log_git_credentials_state"), \
          patch("main.list_enabled_namespaces",
                return_value=[_NsT(name="ns", annotations={})]), \
@@ -11727,7 +11770,7 @@ def section_writeback_direct_mode() -> None:
                 containers=[_CRec(container_name="app")])
     captured: dict = {}
     with patch("main.Config") as mock_cfg_cls, \
-         patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("main._log_module.setup"), patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), \
          patch("main.log_git_credentials_state") as git_log, \
          patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns", annotations={})]), \
          patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
@@ -12069,7 +12112,7 @@ def section_git_push_rejection() -> None:
     rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
                 containers=[_CRec(container_name="app")])
     with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), \
-         patch("main.load_config"), patch("main.log_git_credentials_state"), \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), patch("main.log_git_credentials_state"), \
          patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns", annotations={})]), \
          patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
          patch("main.build_provider"), \
@@ -12350,7 +12393,7 @@ def section_direct_prune_partial_failure() -> None:
             failed_namespaces.add("ns-broken")
         return recs
     with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), \
-         patch("main.load_config"), \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), \
          patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns", annotations={}),
                                                              _NsT(name="ns-broken", annotations={})]), \
          patch("main.list_workloads", side_effect=_fake_list), patch("main.client"), \
@@ -12425,7 +12468,7 @@ def section_direct_live_state_failure() -> None:
             failed_namespaces.add("ns-bad")
         return {}
     with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), \
-         patch("main.load_config"), \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), \
          patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns-bad", annotations={})]), \
          patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
          patch("src.writeback_webhook.fetch_oom_state", side_effect=_fake_fetch), \
@@ -12710,7 +12753,7 @@ def section_restart_query_retry() -> None:
     def _seq(*items):
         it = iter(items)
 
-        def _get(url, params=None, timeout=None):
+        def _get(url, params=None, timeout=None, **_kw):
             v = next(it)
             if isinstance(v, Exception):
                 raise v
@@ -12834,6 +12877,4027 @@ def section_gitops_unreadable_live_state() -> None:
            "overrides/ns-bad.resource-override.yaml" in removed, False)
     _check("[gitops-unreadable] genuine orphan file still pruned",
            "overrides/ns-gone.resource-override.yaml" in removed, True)
+
+
+def section_apply_thresholds() -> None:
+    """Apply thresholds — a deadband that keeps small moves out of the CR.
+
+    A workload's recommendation is written only when at least one container
+    has a CPU change passing BOTH `minCpuChangeM` AND `minCpuChangePercent`,
+    or a memory change passing BOTH `minMemoryChangeMi` AND
+    `minMemoryChangePercent` (each compared with ">="). Otherwise every
+    container keeps its live-CR values. Exempt: no live CR yet, structural
+    changes (a container or field added/removed), OOM-driven memory growth.
+    The comparison uses the pre-`maxChangePercent` target, so a cap smaller
+    than the threshold still lets the capped step through (no deadlock).
+    Held values still pass floors/ceilings — hard invariants always win.
+    """
+    _section("Apply thresholds — unit AND percent deadband per resource")
+
+    import unittest as _ut
+    from types import SimpleNamespace
+    from src.config import ResourceConfig as _RC
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback_webhook import OomEvent, _build_containers_payload
+
+    P = "kube-resource-updater."
+    M = 1024 * 1024
+
+    # ── Defaults, ConfigMap, env, hierarchy, validation ────────────────
+    rc0 = _RC()
+    _check("[default] all four thresholds 0 (disabled, current behaviour)",
+           (rc0.min_cpu_change_m, rc0.min_cpu_change_percent,
+            rc0.min_memory_change_mi, rc0.min_memory_change_percent), (0, 0.0, 0, 0.0))
+    rc1 = _RC.from_dict({"minCpuChangeM": "10", "minCpuChangePercent": "10",
+                         "minMemoryChangeMi": "64", "minMemoryChangePercent": "10"})
+    _check("[config] thresholds parsed from the ConfigMap",
+           (rc1.min_cpu_change_m, rc1.min_cpu_change_percent,
+            rc1.min_memory_change_mi, rc1.min_memory_change_percent), (10, 10.0, 64, 10.0))
+    with patch.dict(os.environ, {"MIN_CPU_CHANGE_M": "20", "MIN_CPU_CHANGE_PERCENT": "15",
+                                 "MIN_MEMORY_CHANGE_MI": "128",
+                                 "MIN_MEMORY_CHANGE_PERCENT": "5"}):
+        rc2 = _RC.from_env()
+    _check("[env] thresholds parsed from env",
+           (rc2.min_cpu_change_m, rc2.min_cpu_change_percent,
+            rc2.min_memory_change_mi, rc2.min_memory_change_percent), (20, 15.0, 128, 5.0))
+    eff = resolve_for_workload(
+        _base_config(),
+        {P + "minCpuChangeM": "50", P + "minMemoryChangePercent": "20"},
+        {P + "minCpuChangeM": "5"},
+    ).resource
+    _check("[hier] workload annotation beats namespace (minCpuChangeM)", eff.min_cpu_change_m, 5)
+    _check("[hier] namespace annotation applies when the workload is silent",
+           eff.min_memory_change_percent, 20.0)
+
+    tc = _ut.TestCase()
+    with tc.assertLogs("src.overrides", "WARNING") as cm:
+        eff = resolve_for_workload(_base_config(), {}, {
+            P + "minCpuChangeM": "10m",            # unit suffix: not an integer
+            P + "minMemoryChangeMi": "-64",        # negative
+            P + "minCpuChangePercent": "ten",      # not a number
+            P + "minMemoryChangePercent": "-1",    # negative
+        }).resource
+    _check("[parse-error] '10m' for minCpuChangeM ignored (stays 0)", eff.min_cpu_change_m, 0)
+    _check("[parse-error] negative minMemoryChangeMi ignored", eff.min_memory_change_mi, 0)
+    _check("[parse-error] non-numeric minCpuChangePercent ignored", eff.min_cpu_change_percent, 0.0)
+    _check("[parse-error] negative minMemoryChangePercent ignored",
+           eff.min_memory_change_percent, 0.0)
+    _check("[parse-error] each malformed annotation logs a warning",
+           sum(1 for m in cm.output if "minCpuChange" in m or "minMemoryChange" in m), 4)
+    for attr, label in (("min_cpu_change_m", "minCpuChangeM"),
+                        ("min_cpu_change_percent", "minCpuChangePercent"),
+                        ("min_memory_change_mi", "minMemoryChangeMi"),
+                        ("min_memory_change_percent", "minMemoryChangePercent")):
+        bad = _base_config()
+        bad.prometheus_url = "http://prom:9090"
+        bad.create_mr = False  # isolate the field under test from the token check
+        setattr(bad.resource, attr, -1)
+        try:
+            bad.validate()
+            rejected = False
+        except SystemExit:
+            rejected = True
+        _check(f"[validate] negative {label} rejected at startup", rejected, True)
+
+    # ── Through the payload builder ────────────────────────────────────
+    cfg = _base_config()
+    cfg.prometheus_url = "http://prom:9090"
+
+    def _set(cpu_m=0, cpu_pct=0.0, mem_mi=0, mem_pct=0.0, max_change=0.0):
+        cfg.resource.min_cpu_change_m = cpu_m
+        cfg.resource.min_cpu_change_percent = cpu_pct
+        cfg.resource.min_memory_change_mi = mem_mi
+        cfg.resource.min_memory_change_percent = mem_pct
+        cfg.resource.max_change_percent = max_change
+
+    def _prom(cpu_req, mem_req_mi, cpu_lim, mem_lim_mi):
+        return SimpleNamespace(cpu_request_m=cpu_req, memory_request_bytes=mem_req_mi * M,
+                               cpu_limit_m=cpu_lim, memory_limit_bytes=mem_lim_mi * M)
+
+    def _live(**containers):
+        return {"containers": {n: {"requests": dict(r[0]), "limits": dict(r[1])}
+                               for n, r in containers.items()}}
+
+    def _build(prom_by_container, state=None, events=None):
+        names = list(prom_by_container)
+        rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                    containers=[_CRec(container_name=n) for n in names])
+
+        def _q(c, *_a, **_k):
+            return prom_by_container[c.container_name]
+        with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", side_effect=_q):
+            payload, _a, _h = _build_containers_payload(
+                rec, cfg, oom_state=state, oom_events=events or {},
+                oom_eligible=True, health_gate_enabled=False,
+            )
+        return {p["name"]: p for p in payload}
+
+    cur = ({"cpu": "100m", "memory": "1Gi"}, {"cpu": "400m", "memory": "2Gi"})
+    live = _live(app=cur)
+    _set(cpu_m=10, cpu_pct=10, mem_mi=64, mem_pct=10)
+
+    # Percent = |new - old| / max(old, new): symmetric, so a move and its
+    # reverse are judged the same (no ratchet).
+    live90 = _live(app=({"cpu": "90m", "memory": "1Gi"}, {"cpu": "400m", "memory": "2Gi"}))
+    out = _build({"app": _prom(100, 1024, 400, 2048)}, state=live90)
+    _check("[boundary] 90m→100m: +10m and exactly 10% of max(old,new) → written",
+           out["app"]["requests"]["cpu"], "100m")
+    out = _build({"app": _prom(90, 1024, 400, 2048)}, state=live)
+    _check("[boundary] 100m→90m: the reverse move is also exactly 10% → written",
+           out["app"]["requests"]["cpu"], "90m")
+    out = _build({"app": _prom(109, 1024, 400, 2048)}, state=live)
+    _check("[boundary] cpu +9m just under → live values kept",
+           out["app"]["requests"]["cpu"], "100m")
+    out = _build({"app": _prom(110, 1024, 400, 2048)}, state=live)
+    _check("[symmetric] 100m→110m is 9.09% of 110 → held",
+           out["app"]["requests"]["cpu"], "100m")
+    live110 = _live(app=({"cpu": "110m", "memory": "1Gi"}, {"cpu": "400m", "memory": "2Gi"}))
+    out = _build({"app": _prom(100, 1024, 400, 2048)}, state=live110)
+    _check("[symmetric] 110m→100m is judged the same way → held (no upward ratchet)",
+           out["app"]["requests"]["cpu"], "110m")
+
+    big = _live(app=({"cpu": "1000m", "memory": "1Gi"}, {"cpu": "4000m", "memory": "2Gi"}))
+    out = _build({"app": _prom(1050, 1024, 4000, 2048)}, state=big)
+    _check("[unit-pass/percent-fail] +50m passes 10m but +5% fails 10% → held",
+           out["app"]["requests"]["cpu"], "1000m")
+    small = _live(app=({"cpu": "20m", "memory": "1Gi"}, {"cpu": "400m", "memory": "2Gi"}))
+    out = _build({"app": _prom(25, 1024, 400, 2048)}, state=small)
+    _check("[percent-pass/unit-fail] +25% passes 10% but +5m fails 10m → held",
+           out["app"]["requests"]["cpu"], "20m")
+
+    out = _build({"app": _prom(103, 1280, 400, 2048)}, state=live)
+    _check("[memory-only] memory +256Mi / +25% passes → memory written",
+           out["app"]["requests"]["memory"], "1280Mi")
+    _check("[memory-only] the whole container is written (small cpu move rides along)",
+           out["app"]["requests"]["cpu"], "103m")
+    out = _build({"app": _prom(100, 1074, 400, 2048)}, state=live)
+    _check("[memory] +50Mi (under 64Mi) held", out["app"]["requests"]["memory"], "1Gi")
+    out = _build({"app": _prom(100, 1024, 400, 2560)}, state=live)
+    _check("[limits] a limit change counts too (memory limit +512Mi / +25%)",
+           out["app"]["limits"]["memory"], "2560Mi")
+
+    two = _live(app=cur, side=({"cpu": "100m", "memory": "256Mi"},
+                               {"cpu": "200m", "memory": "512Mi"}))
+    out = _build({"app": _prom(200, 1024, 400, 2048), "side": _prom(102, 256, 200, 512)},
+                 state=two)
+    _check("[workload] one container passing writes the workload — passing container",
+           out["app"]["requests"]["cpu"], "200m")
+    _check("[workload] one container passing writes the workload — sibling's small move too",
+           out["side"]["requests"]["cpu"], "102m")
+    out = _build({"app": _prom(101, 1024, 400, 2048), "side": _prom(102, 256, 200, 512)},
+                 state=two)
+    _check("[workload] no container passing → every container keeps live values",
+           (out["app"]["requests"]["cpu"], out["side"]["requests"]["cpu"]), ("100m", "100m"))
+
+    _set(cpu_m=10, cpu_pct=10)  # memory thresholds 0 → memory not gated
+    out = _build({"app": _prom(101, 1030, 400, 2048)}, state=live)
+    _check("[ungated] a resource with both thresholds 0 is not gated (tiny memory move written)",
+           out["app"]["requests"]["memory"], "1030Mi")
+    _set(cpu_m=10, cpu_pct=10, mem_mi=64, mem_pct=10)
+
+    out = _build({"app": _prom(101, 1024, 400, 2048)}, state=None)
+    _check("[no-cr] first sync (no live CR) is always written",
+           out["app"]["requests"]["cpu"], "101m")
+    out = _build({"app": _prom(101, 1024, 400, 2048), "new": _prom(50, 64, 100, 128)},
+                 state=live)
+    _check("[structural] a container new to the CR forces the write",
+           ("new" in out, out["app"]["requests"]["cpu"]), (True, "101m"))
+    cfg.resource.emit_cpu_limits = False
+    out = _build({"app": _prom(101, 1024, 400, 2048)}, state=live)
+    _check("[structural] a removed field (emitCpuLimits=false drops limits.cpu) is written",
+           ("cpu" in out["app"].get("limits", {}), out["app"]["requests"]["cpu"]),
+           (False, "101m"))
+    cfg.resource.emit_cpu_limits = True
+
+    # OOM: trap 2Gi × 1.5 = 3Gi; cpu move alone would be held.
+    ev = OomEvent(namespace="ns", workload_name="api", container="app",
+                  finished_at="2026-12-01T00:00:00Z", trap_limit_bytes=2048 * M)
+    out = _build({"app": _prom(101, 1024, 400, 2048)}, state=live, events={"app": ev})
+    _check("[oom] a fresh OOM bump is never held by the deadband",
+           out["app"]["limits"]["memory"], "3Gi")
+
+    # Ceilings still win on held values: a new 395m ceiling moves the limit
+    # only 5m / 1.25% (under the thresholds) — the workload is held, yet the
+    # kept live limit is still clamped to the ceiling.
+    cfg.resource.max_cpu_limit_m = 395
+    out = _build({"app": _prom(101, 1024, 400, 2048)}, state=live)
+    _check("[ceiling] held values still clamped by maxCpuLimitM (hard invariant)",
+           (out["app"]["requests"]["cpu"], out["app"]["limits"]["cpu"]), ("100m", "395m"))
+    # A ceiling change that itself reaches the thresholds is written.
+    cfg.resource.max_cpu_limit_m = 300
+    out = _build({"app": _prom(101, 1024, 400, 2048)}, state=live)
+    _check("[ceiling] a ceiling-driven move past the thresholds is written",
+           (out["app"]["requests"]["cpu"], out["app"]["limits"]["cpu"]), ("101m", "300m"))
+    cfg.resource.max_cpu_limit_m = 0
+
+    # maxChangePercent smaller than the threshold must not deadlock.
+    _set(cpu_m=10, cpu_pct=10, mem_mi=64, mem_pct=10, max_change=5)
+    out = _build({"app": _prom(150, 1024, 400, 2048)}, state=live)
+    _check("[max-change] target +50% passes; written step is the capped +5%",
+           out["app"]["requests"]["cpu"], "105m")
+    out = _build({"app": _prom(108, 1024, 400, 2048)}, state=live)
+    _check("[max-change] target under the threshold stays held even with a cap set",
+           out["app"]["requests"]["cpu"], "100m")
+    _set()
+
+    # Disabled (all 0) → byte-for-byte the pre-feature result.
+    out = _build({"app": _prom(101, 1024, 400, 2048)}, state=live)
+    _check("[disabled] thresholds 0 → a 1m move is written as before",
+           out["app"]["requests"]["cpu"], "101m")
+
+
+def section_apply_threshold_oom_and_policies() -> None:
+    """Apply thresholds vs OOM floors, ceilings, cooldown, grow/shrink and holds.
+
+    - Floor vs ceiling resolves the same way on the written and the held path
+      (the ceiling caps OOM growth), so two syncs in a row give the same CR.
+    - A container counts as OOM-driven only when the bump / sticky floor
+      actually raises the EMITTED memory limit above the live one after every
+      clamp; a floor that cannot land (shrinkOnly, freeze, ceiling) does not
+      let its siblings bypass the deadband.
+    - Every exemption is paired with a control where the same small move is
+      held, so the asserts fail if the exemption (or the feature) is removed.
+    """
+    _section("Apply thresholds — OOM floors, ceilings, cooldown, policies")
+
+    import datetime as _dt
+    from types import SimpleNamespace
+    from src.health import HoldVerdict
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback_webhook import LAST_CHANGED_ANNOTATION, OomEvent, _build_containers_payload
+
+    M = 1024 * 1024
+    G = 1024 * M
+
+    def _cfg(**rc_attrs):
+        cfg = _base_config()
+        cfg.prometheus_url = "http://prom:9090"
+        cfg.resource.min_cpu_change_m = 10
+        cfg.resource.min_cpu_change_percent = 10
+        cfg.resource.min_memory_change_mi = 64
+        cfg.resource.min_memory_change_percent = 10
+        for k, v in rc_attrs.items():
+            setattr(cfg.resource, k, v)
+        return cfg
+
+    def _prom(cpu_req, mem_req_mi, cpu_lim, mem_lim_mi):
+        return SimpleNamespace(cpu_request_m=cpu_req, memory_request_bytes=mem_req_mi * M,
+                               cpu_limit_m=cpu_lim, memory_limit_bytes=mem_lim_mi * M)
+
+    def _res(rc_, rm, lc, lm):
+        return {"requests": {"cpu": rc_, "memory": rm}, "limits": {"cpu": lc, "memory": lm}}
+
+    def _build(cfg, prom_by, live, floor=None, events=None, anns=None, held=()):
+        rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                    containers=[_CRec(container_name=n) for n in prom_by])
+        state = {"containers": {n: {"requests": dict(r["requests"]), "limits": dict(r["limits"])}
+                                for n, r in live.items()},
+                 "floor": dict(floor or {}), "annotations": dict(anns or {})}
+
+        def _gate(_url, _ns, container, *_a, **_k):
+            if container in held:
+                return HoldVerdict(True, "crash-loop", "held for test")
+            from src.health import NOT_HELD
+            return NOT_HELD
+        with patch("src.writeback_webhook.assess_container", side_effect=_gate), \
+                patch("src.writeback_webhook._query_prom_values",
+                      side_effect=lambda c, *_a, **_k: prom_by[c.container_name]):
+            payload, _a, _h = _build_containers_payload(
+                rec, cfg, oom_state=state, oom_events=events or {}, oom_eligible=True,
+                health_gate_enabled=bool(held),
+            )
+        return {p["name"]: {"requests": p.get("requests", {}), "limits": p.get("limits", {})}
+                for p in payload}
+
+    # ── (1) floor vs ceiling: identical on both paths, stable across syncs ──
+    cfg = _cfg(max_memory_limit_mi=2048)
+    prom = {"app": _prom(101, 1024, 400, 2048)}
+    live1 = {"app": _res("100m", "1Gi", "400m", "3Gi")}
+    s1 = _build(cfg, prom, live1, floor={"app": 3 * G})
+    s2 = _build(cfg, prom, s1, floor={"app": 3 * G})
+    s3 = _build(cfg, prom, s2, floor={"app": 3 * G})
+    _check("[floor-vs-ceiling] maxMemoryLimitMi caps the sticky OOM floor",
+           s1["app"]["limits"]["memory"], "2Gi")
+    _check("[floor-vs-ceiling] second sync reproduces the first (no flip-flop)", s2, s1)
+    _check("[floor-vs-ceiling] third sync too", s3, s2)
+    cfg = _cfg(max_memory_request_mi=512)
+    live1 = {"app": _res("100m", "1Gi", "400m", "3Gi")}
+    s1 = _build(cfg, prom, live1, floor={"app": 3 * G})
+    s2 = _build(cfg, prom, s1, floor={"app": 3 * G})
+    _check("[floor-vs-ceiling] maxMemoryRequestMi caps the floor-scaled request",
+           s1["app"]["requests"]["memory"], "512Mi")
+    _check("[floor-vs-ceiling] request variant stable across syncs", s2, s1)
+
+    # ── (2) sticky floor: OOM-driven only when it lands ────────────────────
+    two_prom = {"app": _prom(101, 1024, 400, 2048), "side": _prom(102, 256, 200, 512)}
+    two_live = {"app": _res("100m", "1Gi", "400m", "2Gi"),
+                "side": _res("100m", "256Mi", "200m", "512Mi")}
+    out = _build(_cfg(), two_prom, two_live, floor={"app": 3 * G})
+    _check("[sticky-floor] floor above the live limit lands and is written",
+           out["app"]["limits"]["memory"], "3Gi")
+    _check("[sticky-floor] ...and carries the sibling's small move (OOM-driven exemption)",
+           out["side"]["requests"]["cpu"], "102m")
+    out = _build(_cfg(), two_prom, two_live)
+    _check("[sticky-floor control] without the floor the same moves are held",
+           (out["app"]["requests"]["cpu"], out["side"]["requests"]["cpu"]), ("100m", "100m"))
+    # Under shrinkOnly the sibling's small move is a DECREASE (allowed by
+    # the policy), so only the deadband can hold it.
+    shrink_prom = {"app": _prom(99, 1024, 400, 2048), "side": _prom(98, 256, 200, 512)}
+    cfg = _cfg()
+    cfg.shrink_only = True
+    out = _build(cfg, shrink_prom, two_live, floor={"app": 3 * G})
+    _check("[stuck-floor] shrinkOnly blocks the floor → sibling's small decrease held",
+           (out["app"]["limits"]["memory"], out["side"]["requests"]["cpu"]), ("2Gi", "100m"))
+    cfg = _cfg(min_cpu_change_m=0, min_cpu_change_percent=0, min_memory_change_mi=0,
+               min_memory_change_percent=0)
+    cfg.shrink_only = True
+    out = _build(cfg, shrink_prom, two_live, floor={"app": 3 * G})
+    _check("[stuck-floor control] the same decrease is written with thresholds off",
+           out["side"]["requests"]["cpu"], "98m")
+    cfg = _cfg()
+    cfg.grow_only = cfg.shrink_only = True
+    out = _build(cfg, two_prom, two_live, floor={"app": 3 * G})
+    _check("[stuck-floor] freeze (growOnly+shrinkOnly) → no OOM bypass, all held",
+           (out["app"]["limits"]["memory"], out["side"]["requests"]["cpu"]), ("2Gi", "100m"))
+    out = _build(_cfg(max_memory_limit_mi=2048), two_prom, two_live, floor={"app": 3 * G})
+    _check("[stuck-floor] floor capped back to the live limit by the ceiling → held",
+           out["side"]["requests"]["cpu"], "100m")
+
+    # ── fresh OOM bump vs control ─────────────────────────────────────────
+    ev = OomEvent(namespace="ns", workload_name="api", container="app",
+                  finished_at="2026-12-01T00:00:00Z", trap_limit_bytes=2 * G)
+    out = _build(_cfg(), two_prom, two_live, events={"app": ev})
+    _check("[oom-bump] fresh bump written with the sibling's small move",
+           (out["app"]["limits"]["memory"], out["side"]["requests"]["cpu"]), ("3Gi", "102m"))
+    cfg = _cfg()
+    cfg.shrink_only = True
+    out = _build(cfg, shrink_prom, two_live, events={"app": ev})
+    _check("[oom-bump] bump suppressed by shrinkOnly does not bypass the deadband",
+           out["side"]["requests"]["cpu"], "100m")
+
+    # ── cooldown ───────────────────────────────────────────────────────────
+    now = _dt.datetime(2026, 12, 9, 12, 0, 0, tzinfo=_dt.timezone.utc)
+    recent = {LAST_CHANGED_ANNOTATION: "2026-12-09T11:00:00Z"}
+    big = {"app": _prom(300, 2048, 1200, 4096), "side": _prom(300, 1024, 600, 2048)}
+    with patch("src.writeback_webhook._utcnow", return_value=now):
+        out = _build(_cfg(cooldown_hours=24), big, two_live, anns=recent)
+        _check("[cooldown] in cooldown a large wanted move is not written",
+               (out["app"]["requests"]["cpu"], out["side"]["requests"]["cpu"]), ("100m", "100m"))
+        out = _build(_cfg(cooldown_hours=24), big, two_live, anns=recent, events={"app": ev})
+        _check("[cooldown] a fresh OOM in cooldown is still written",
+               out["app"]["limits"]["memory"], "3Gi")
+        _check("[cooldown] ...siblings keep their cooled live values",
+               out["side"]["requests"]["cpu"], "100m")
+
+    # ── growOnly / shrinkOnly ────────────────────────────────────────────
+    down = {"app": _prom(50, 512, 200, 1024), "side": _prom(50, 128, 100, 256)}
+    cfg = _cfg()
+    cfg.grow_only = True
+    out = _build(cfg, down, two_live)
+    _check("[growOnly] a large decrease blocked by growOnly leaves live values",
+           out, {n: dict(r) for n, r in two_live.items()})
+    up = {"app": _prom(300, 1024, 400, 2048), "side": _prom(102, 256, 200, 512)}
+    cfg = _cfg()
+    cfg.shrink_only = True
+    out = _build(cfg, up, two_live)
+    _check("[shrinkOnly] a large increase blocked by shrinkOnly is not a passing change",
+           (out["app"]["requests"]["cpu"], out["side"]["requests"]["cpu"]), ("100m", "100m"))
+    cfg = _cfg()
+    cfg.grow_only = True
+    out = _build(cfg, up, two_live)
+    _check("[growOnly control] the same increase under growOnly passes",
+           (out["app"]["requests"]["cpu"], out["side"]["requests"]["cpu"]), ("300m", "102m"))
+
+    # ── sample-quality hold ──────────────────────────────────────────────
+    out = _build(_cfg(), {"app": _prom(300, 1024, 400, 2048), "side": _prom(102, 256, 200, 512)},
+                 two_live, held=("app",))
+    _check("[health-hold] held container's ignored move does not pass for its sibling",
+           (out["app"]["requests"]["cpu"], out["side"]["requests"]["cpu"]), ("100m", "100m"))
+
+    # ── hold path with floor + ceiling ───────────────────────────────────
+    out = _build(_cfg(min_cpu_request_m=105, max_cpu_limit_m=395),
+                 {"app": _prom(101, 1024, 400, 2048)},
+                 {"app": _res("100m", "1Gi", "400m", "2Gi")})
+    _check("[hold-path] held values raised to a floor and lowered to a ceiling",
+           (out["app"]["requests"]["cpu"], out["app"]["limits"]["cpu"]), ("105m", "395m"))
+
+    # ── discriminating exemptions (paired controls) ──────────────────────
+    small = {"app": _prom(101, 1024, 400, 2048)}
+    live_app = {"app": _res("100m", "1Gi", "400m", "2Gi")}
+    _check("[control] with a live CR the 1m move is held",
+           _build(_cfg(), small, live_app)["app"]["requests"]["cpu"], "100m")
+    rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                containers=[_CRec(container_name="app")])
+    with _no_health_gate(), patch("src.writeback_webhook._query_prom_values",
+                                  return_value=small["app"]):
+        p, _a, _h = _build_containers_payload(rec, _cfg(), oom_state=None, oom_events={},
+                                              oom_eligible=True, health_gate_enabled=False)
+    _check("[no-cr] the same 1m move with no live CR is written (exemption)",
+           p[0]["requests"]["cpu"], "101m")
+    out = _build(_cfg(), {"app": _prom(101, 1024, 400, 2048), "new": _prom(50, 64, 100, 128)},
+                 live_app)
+    _check("[structural] the same 1m move is written when a container is added",
+           out["app"]["requests"]["cpu"], "101m")
+    cfg = _cfg()
+    cfg.resource.emit_cpu_limits = False
+    _check("[structural] ...and when limits.cpu is dropped",
+           _build(cfg, small, live_app)["app"]["requests"]["cpu"], "101m")
+    _check("[disabled] the same 1m move with every threshold 0 is written",
+           _build(_cfg(min_cpu_change_m=0, min_cpu_change_percent=0, min_memory_change_mi=0,
+                       min_memory_change_percent=0), small, live_app)["app"]["requests"]["cpu"],
+           "101m")
+
+
+def section_apply_threshold_validation() -> None:
+    """Apply thresholds / guardrails — non-finite and out-of-range values.
+
+    nan/inf would hold a workload forever (no change ever reaches them) or
+    silently disable a guardrail. Percent thresholds are capped at 100: the
+    symmetric percent never exceeds it, so a larger value is a permanent hold.
+    A single gated resource leaves the other ungated — warned at startup.
+    """
+    _section("Apply thresholds — validation (nan/inf, >100%, one resource gated)")
+
+    import logging as _logging
+    import unittest as _ut
+    from src.config import ResourceConfig as _RC
+
+    P = "kube-resource-updater."
+    tc = _ut.TestCase()
+
+    for raw in ("nan", "inf", "-inf", "NaN", "150", "100.5"):
+        with tc.assertLogs("src.overrides", "WARNING"):
+            eff = resolve_for_workload(_base_config(), {}, {
+                P + "minCpuChangePercent": raw, P + "minMemoryChangePercent": raw}).resource
+        _check(f"[annotation] percent threshold {raw!r} ignored (warn), stays 0",
+               (eff.min_cpu_change_percent, eff.min_memory_change_percent), (0.0, 0.0))
+    eff = resolve_for_workload(_base_config(), {}, {P + "minCpuChangePercent": "100"}).resource
+    _check("[annotation] percent threshold 100 accepted (upper edge)",
+           eff.min_cpu_change_percent, 100.0)
+    for key, attr in (("marginFraction", "margin_fraction"),
+                      ("maxChangePercent", "max_change_percent"),
+                      ("cooldownHours", "cooldown_hours")):
+        with tc.assertLogs("src.overrides", "WARNING"):
+            eff = resolve_for_workload(_base_config(), {}, {P + key: "inf"}).resource
+        _check(f"[annotation] non-finite {key} ignored", getattr(eff, attr),
+               getattr(_RC(), attr))
+
+    def _rejected(cfg) -> bool:
+        try:
+            cfg.validate()
+            return False
+        except SystemExit:
+            return True
+
+    for attr in ("min_cpu_change_percent", "min_memory_change_percent",
+                 "max_change_percent", "cooldown_hours"):
+        for val in (float("nan"), float("inf")):
+            bad = _base_config()
+            bad.prometheus_url = "http://prom:9090"
+            bad.create_mr = False  # isolate the field under test from the token check
+            setattr(bad.resource, attr, val)
+            _check(f"[validate] {attr} = {val} rejected", _rejected(bad), True)
+    for attr in ("min_cpu_change_percent", "min_memory_change_percent"):
+        bad = _base_config()
+        bad.prometheus_url = "http://prom:9090"
+        bad.create_mr = False  # isolate the field under test from the token check
+        setattr(bad.resource, attr, 150.0)
+        _check(f"[validate] {attr} = 150 rejected (percent is at most 100)", _rejected(bad), True)
+
+    bad = _base_config()
+    bad.prometheus_url = "http://prom:9090"
+    bad.create_mr = False  # isolate the field under test from the token check
+    bad.resource = _RC.from_dict({"minCpuChangePercent": "nan"})
+    _check("[from_dict] 'nan' from the ConfigMap fails startup", _rejected(bad), True)
+    with patch.dict(os.environ, {"MIN_MEMORY_CHANGE_PERCENT": "inf"}):
+        bad = _base_config()
+        bad.prometheus_url = "http://prom:9090"
+        bad.create_mr = False  # isolate the field under test from the token check
+        bad.resource = _RC.from_env()
+    _check("[from_env] 'inf' from env fails startup", _rejected(bad), True)
+
+    good = _base_config()
+    good.prometheus_url = "http://prom:9090"
+    good.create_mr = False
+    _check("[control] a valid base config passes validate (rejections are the field's)",
+           _rejected(good), False)
+
+    def _warns(**attrs):
+        cfg = _base_config()
+        cfg.prometheus_url = "http://prom:9090"
+        cfg.create_mr = False
+        for k, v in attrs.items():
+            setattr(cfg.resource, k, v)
+        logger = _logging.getLogger("src.config")
+        with patch.object(logger, "warning") as w:
+            cfg.validate()
+        return " ".join(str(c.args[0]) % c.args[1:] for c in w.call_args_list)
+
+    msg = _warns(min_memory_change_mi=64, min_memory_change_percent=10)
+    _check("[ungated] only memory thresholds → startup warning names CPU as ungated",
+           "CPU" in msg and "ungated" in msg, True)
+    msg = _warns(min_cpu_change_m=10)
+    _check("[ungated] only CPU thresholds → startup warning names memory as ungated",
+           "memory" in msg and "ungated" in msg, True)
+    _check("[ungated] both resources gated → no warning",
+           "ungated" in _warns(min_cpu_change_m=10, min_memory_change_mi=64), False)
+    _check("[ungated] feature off → no warning", "ungated" in _warns(), False)
+
+
+def section_goal_presets() -> None:
+    """`cpuGoal` / `memGoal` — savings | balanced | reliability presets.
+
+    A goal sets the request percentile and the per-type request margin of
+    its resource. Explicit `<res>Percentile` / `<res>RequestMargin` win over
+    the goal at the same layer; a more specific layer (workload > namespace >
+    helm) wins over a less specific one whether it sets a goal or an explicit
+    value. `marginFraction` stays the fallback for whatever neither sets.
+    """
+    _section("Goal presets — cpuGoal / memGoal precedence")
+
+    import unittest as _ut
+    from src.config import GOAL_PRESETS, ResourceConfig as _RC
+
+    P = "kube-resource-updater."
+    _check("[presets] cpu table",
+           GOAL_PRESETS["cpu"],
+           {"savings": (0.80, 0.05), "balanced": (0.90, 0.10), "reliability": (0.95, 0.20)})
+    _check("[presets] memory table",
+           GOAL_PRESETS["mem"],
+           {"savings": (0.85, 0.05), "balanced": (0.90, 0.10), "reliability": (0.99, 0.20)})
+    rc = _RC()
+    _check("[default] no goal; percentile/margins unchanged",
+           (rc.cpu_goal, rc.mem_goal, rc.cpu_percentile, rc.effective_cpu_request_margin),
+           ("", "", 0.90, 0.10))
+    b = _RC.from_dict({"cpuGoal": "balanced", "memGoal": "balanced"})
+    _check("[balanced] equals the built-in defaults (switching to it is a no-op)",
+           (b.cpu_percentile, b.effective_cpu_request_margin,
+            b.mem_percentile, b.effective_mem_request_margin), (0.90, 0.10, 0.90, 0.10))
+
+    r = _RC.from_dict({"cpuGoal": "reliability", "memGoal": "savings"})
+    _check("[helm] cpuGoal=reliability → cpu p95 / +20%",
+           (r.cpu_percentile, r.effective_cpu_request_margin), (0.95, 0.20))
+    _check("[helm] memGoal=savings → mem p85 / +5%",
+           (r.mem_percentile, r.effective_mem_request_margin), (0.85, 0.05))
+    _check("[helm] goal does not touch limit margins (marginFraction fallback)",
+           (r.effective_cpu_limit_margin, r.effective_mem_limit_margin), (0.10, 0.10))
+    _check("[helm] goal value is case-insensitive",
+           _RC.from_dict({"cpuGoal": " Reliability "}).cpu_goal, "reliability")
+    e = _RC.from_dict({"cpuGoal": "reliability", "cpuPercentile": "0.85",
+                       "cpuRequestMargin": "0.0"})
+    _check("[helm] explicit cpuPercentile beats the goal at the same layer", e.cpu_percentile, 0.85)
+    _check("[helm] explicit cpuRequestMargin (even 0) beats the goal",
+           e.effective_cpu_request_margin, 0.0)
+    _check("[helm] empty cpuPercentile means unset (goal applies)",
+           _RC.from_dict({"cpuGoal": "savings", "cpuPercentile": ""}).cpu_percentile, 0.80)
+    _check("[helm] empty cpuPercentile without a goal → built-in 0.90",
+           _RC.from_dict({"cpuPercentile": ""}).cpu_percentile, 0.90)
+    _check("[helm] goal beats marginFraction for the request margin",
+           _RC.from_dict({"cpuGoal": "savings", "marginFraction": "0.30"})
+           .effective_cpu_request_margin, 0.05)
+    with patch.dict(os.environ, {"CPU_GOAL": "reliability", "MEM_GOAL": "savings"}):
+        envr = _RC.from_env()
+    _check("[env] CPU_GOAL / MEM_GOAL apply the presets",
+           (envr.cpu_percentile, envr.mem_percentile), (0.95, 0.85))
+    with patch.dict(os.environ, {"CPU_GOAL": "reliability", "CPU_PERCENTILE": "0.70"}):
+        envr = _RC.from_env()
+    _check("[env] explicit CPU_PERCENTILE beats CPU_GOAL", envr.cpu_percentile, 0.70)
+
+    # ── Annotation layers ──────────────────────────────────────────────
+    base = _base_config()
+    eff = resolve_for_workload(base, {}, {P + "cpuGoal": "reliability"}).resource
+    _check("[wl] workload cpuGoal → percentile + request margin",
+           (eff.cpu_percentile, eff.effective_cpu_request_margin, eff.cpu_goal),
+           (0.95, 0.20, "reliability"))
+    eff = resolve_for_workload(base, {}, {P + "cpuGoal": "reliability",
+                                          P + "cpuPercentile": "0.99"}).resource
+    _check("[wl] explicit percentile beats the goal on the same workload",
+           (eff.cpu_percentile, eff.effective_cpu_request_margin), (0.99, 0.20))
+    eff = resolve_for_workload(base, {P + "cpuPercentile": "0.70"},
+                               {P + "cpuGoal": "savings"}).resource
+    _check("[layers] workload goal beats a namespace explicit percentile",
+           eff.cpu_percentile, 0.80)
+    eff = resolve_for_workload(base, {P + "cpuGoal": "reliability"},
+                               {P + "cpuPercentile": "0.85"}).resource
+    _check("[layers] workload explicit percentile beats a namespace goal (margin from the goal)",
+           (eff.cpu_percentile, eff.effective_cpu_request_margin), (0.85, 0.20))
+    helm_explicit = _base_config()
+    helm_explicit.resource = _RC.from_dict({"cpuPercentile": "0.70"})
+    eff = resolve_for_workload(helm_explicit, {P + "cpuGoal": "reliability"}, {}).resource
+    _check("[layers] namespace goal beats a helm explicit percentile", eff.cpu_percentile, 0.95)
+    helm_goal = _base_config()
+    helm_goal.resource = _RC.from_dict({"memGoal": "reliability"})
+    eff = resolve_for_workload(helm_goal, {P + "memPercentile": "0.80"}, {}).resource
+    _check("[layers] namespace explicit percentile beats a helm goal; helm goal margin stays",
+           (eff.mem_percentile, eff.effective_mem_request_margin), (0.80, 0.20))
+    eff = resolve_for_workload(base, {P + "memGoal": "savings"}, {P + "cpuGoal": "reliability"}).resource
+    _check("[per-resource] cpu and memory goals resolve independently",
+           (eff.cpu_percentile, eff.mem_percentile), (0.95, 0.85))
+
+    # ── marginFraction across layers ───────────────────────────────────
+    _check("[balanced] not a no-op when marginFraction differs: goal margin 0.10 wins",
+           (_RC.from_dict({"marginFraction": "0.20"}).effective_cpu_request_margin,
+            _RC.from_dict({"marginFraction": "0.20", "cpuGoal": "balanced"})
+            .effective_cpu_request_margin), (0.20, 0.10))
+    hg = _base_config()
+    hg.resource = _RC.from_dict({"cpuGoal": "reliability"})
+    eff = resolve_for_workload(hg, {}, {P + "marginFraction": "0.30"}).resource
+    _check("[layers] workload marginFraction beats a helm goal's request margin",
+           (eff.effective_cpu_request_margin, eff.cpu_percentile), (0.30, 0.95))
+    eff = resolve_for_workload(base, {P + "cpuGoal": "savings"},
+                               {P + "marginFraction": "0.30"}).resource
+    _check("[layers] workload marginFraction beats a namespace goal's request margin",
+           eff.effective_cpu_request_margin, 0.30)
+    eff = resolve_for_workload(base, {}, {P + "cpuGoal": "savings",
+                                          P + "marginFraction": "0.30"}).resource
+    _check("[layers] same layer: goal margin beats marginFraction",
+           eff.effective_cpu_request_margin, 0.05)
+    eff = resolve_for_workload(hg, {P + "marginFraction": "0.30"},
+                               {P + "cpuGoal": "savings"}).resource
+    _check("[layers] workload goal beats a namespace marginFraction",
+           eff.effective_cpu_request_margin, 0.05)
+    he = _base_config()
+    he.resource = _RC.from_dict({"cpuRequestMargin": "0.07"})
+    eff = resolve_for_workload(he, {}, {P + "marginFraction": "0.30"}).resource
+    _check("[layers] explicit helm cpuRequestMargin still beats a workload marginFraction "
+           "(unchanged semantics)", eff.effective_cpu_request_margin, 0.07)
+
+    # ── clearing an inherited goal ─────────────────────────────────────
+    eff = resolve_for_workload(base, {P + "cpuGoal": "reliability"}, {P + "cpuGoal": ""}).resource
+    _check("[clear] workload cpuGoal \"\" clears a namespace goal (defaults back)",
+           (eff.cpu_goal, eff.cpu_percentile, eff.effective_cpu_request_margin),
+           ("", 0.90, 0.10))
+    eff = resolve_for_workload(base, {P + "cpuGoal": "reliability"},
+                               {P + "cpuGoal": "none"}).resource
+    _check("[clear] 'none' clears too", (eff.cpu_goal, eff.cpu_percentile), ("", 0.90))
+    hx = _base_config()
+    hx.resource = _RC.from_dict({"cpuPercentile": "0.85", "marginFraction": "0.15"})
+    eff = resolve_for_workload(hx, {P + "cpuGoal": "reliability"}, {P + "cpuGoal": ""}).resource
+    _check("[clear] cleared goal falls back to the helm explicit percentile / marginFraction",
+           (eff.cpu_percentile, eff.effective_cpu_request_margin), (0.85, 0.15))
+    eff = resolve_for_workload(hg, {}, {P + "cpuGoal": "none"}).resource
+    _check("[clear] a workload can clear a helm-level goal",
+           (eff.cpu_goal, eff.cpu_percentile, eff.effective_cpu_request_margin),
+           ("", 0.90, 0.10))
+    eff = resolve_for_workload(base, {P + "cpuGoal": ""}, {P + "cpuGoal": "savings"}).resource
+    _check("[clear] a more specific goal still applies under a cleared namespace",
+           eff.cpu_percentile, 0.80)
+    _check("[clear] helm cpuGoal 'none' = no preset",
+           (_RC.from_dict({"cpuGoal": "none"}).cpu_goal,
+            _RC.from_dict({"cpuGoal": "none"}).cpu_percentile), ("", 0.90))
+
+    tc = _ut.TestCase()
+    with tc.assertLogs("src.overrides", "WARNING") as cm:
+        eff = resolve_for_workload(base, {P + "cpuGoal": "savings"},
+                                   {P + "cpuGoal": "aggressive"}).resource
+    _check("[parse-error] unknown goal on the workload is ignored (namespace goal applies)",
+           (eff.cpu_goal, eff.cpu_percentile), ("savings", 0.80))
+    _check("[parse-error] unknown goal logs a warning naming the key",
+           any("cpuGoal" in m and "aggressive" in m for m in cm.output), True)
+    bad = _base_config()
+    bad.prometheus_url = "http://prom:9090"
+    bad.create_mr = False  # isolate the field under test from the token check
+    bad.resource.mem_goal = "cheap"
+    try:
+        bad.validate()
+        rejected = False
+    except SystemExit:
+        rejected = True
+    _check("[validate] unknown helm memGoal rejected at startup", rejected, True)
+
+    # ── Chart wiring ───────────────────────────────────────────────────
+    import json as _json
+    import yaml as _yaml
+    chart = _chart_dir()
+    with open(os.path.join(chart, "values.yaml")) as fh:
+        vals = (_yaml.safe_load(fh) or {}).get("config") or {}
+    with open(os.path.join(chart, "values.schema.json")) as fh:
+        props = (_json.load(fh)["properties"]["config"]["properties"])
+    _check("[chart] values.yaml leaves cpuPercentile/memPercentile empty (goal can apply)",
+           (vals.get("cpuPercentile"), vals.get("memPercentile")), ("", ""))
+    _check("[chart] values.yaml goals default empty",
+           (vals.get("cpuGoal"), vals.get("memGoal")), ("", ""))
+    _check("[chart] values.yaml thresholds default 0",
+           tuple(str(vals.get(k)) for k in ("minCpuChangeM", "minCpuChangePercent",
+                                            "minMemoryChangeMi", "minMemoryChangePercent")),
+           ("0", "0", "0", "0"))
+    _check("[chart] schema enumerates goal values",
+           (props.get("cpuGoal", {}).get("enum"), props.get("memGoal", {}).get("enum")),
+           (["", "none", "savings", "balanced", "reliability"],) * 2)
+    _check("[chart] schema declares the four thresholds",
+           all(k in props for k in ("minCpuChangeM", "minCpuChangePercent",
+                                    "minMemoryChangeMi", "minMemoryChangePercent")), True)
+
+
+def section_effective_overrides_log() -> None:
+    """Per-workload `[override]` log line shows thresholds and goal margins."""
+    _section("Effective-override log — thresholds + goal-derived margins")
+
+    import main as _main
+    from src.workload import WorkloadRecommendation as _WRec
+
+    P = "kube-resource-updater."
+    base = _base_config()
+    eff = resolve_for_workload(base, {}, {
+        P + "cpuGoal": "reliability", P + "memGoal": "savings",
+        P + "minCpuChangeM": "10", P + "minCpuChangePercent": "10",
+        P + "minMemoryChangeMi": "64", P + "minMemoryChangePercent": "5",
+    })
+    rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                containers=[])
+    with patch.object(_main._log, "info") as info:
+        _main._log_effective_overrides(rec, eff, base)
+    line = " ".join(str(c.args[0]) % c.args[1:] for c in info.call_args_list)
+    for frag in ("cpuGoal=reliability", "memGoal=savings",
+                 "cpuReqMargin=20%", "memReqMargin=5%",
+                 "minCpuChange=10m/10%", "minMemoryChange=64Mi/5%"):
+        _check(f"[log] override line shows {frag}", frag in line, True)
+    with patch.object(_main._log, "info") as info:
+        _main._log_effective_overrides(rec, base, base)
+    _check("[log] no override → no line", info.call_count, 0)
+
+
+def section_ceilings_on_kept_values() -> None:
+    """`max*` ceilings re-applied to values kept from the live CR.
+
+    growOnly, cooldown and sample-quality holds carry live-CR values past
+    step 1 (where ceilings were applied). Step 5 must lower them to a ceiling
+    lowered since, keep `limits >= requests` by lowering the request to a
+    clamped limit, and still let `min*` floors win last (floors are
+    unconditional; a floor above a ceiling of the other dimension raises the
+    limit back to the floored request).
+    """
+    _section("Ceilings re-applied to values kept from the live CR")
+
+    import datetime as _dt
+    from types import SimpleNamespace
+    from src.health import HoldVerdict
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback_webhook import LAST_CHANGED_ANNOTATION, _build_containers_payload
+
+    M = 1024 * 1024
+    prom = SimpleNamespace(cpu_request_m=100, memory_request_bytes=1024 * M,
+                           cpu_limit_m=200, memory_limit_bytes=2048 * M)
+
+    def _live(req_cpu="100m", lim_cpu="400m", req_mem="1Gi", lim_mem="2Gi", anns=None):
+        return {"annotations": dict(anns or {}),
+                "containers": {"app": {"requests": {"cpu": req_cpu, "memory": req_mem},
+                                       "limits": {"cpu": lim_cpu, "memory": lim_mem}}}}
+
+    def _build(cfg, state, held=False):
+        rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                    containers=[_CRec(container_name="app")])
+        verdict = HoldVerdict(True, "crash-loop", "held for test") if held else None
+        gate = (patch("src.writeback_webhook.assess_container", return_value=verdict)
+                if held else _no_health_gate())
+        with gate, patch("src.writeback_webhook._query_prom_values", return_value=prom):
+            payload, _a, _h = _build_containers_payload(
+                rec, cfg, oom_state=state, oom_events={}, oom_eligible=True,
+                health_gate_enabled=held,
+            )
+        return payload[0] if payload else {}
+
+    def _cfg(**rc_attrs):
+        cfg = _base_config()
+        cfg.prometheus_url = "http://prom:9090"
+        for k, v in rc_attrs.items():
+            setattr(cfg.resource, k, v)
+        return cfg
+
+    # growOnly repro: live limit 400m, ceiling lowered to 300m.
+    cfg = _cfg(max_cpu_limit_m=300)
+    cfg.grow_only = True
+    out = _build(cfg, _live())
+    _check("[growOnly] kept live limit clamped to the lowered maxCpuLimitM",
+           out["limits"]["cpu"], "300m")
+    cfg = _cfg(max_memory_request_mi=512)
+    cfg.grow_only = True
+    out = _build(cfg, _live())
+    _check("[growOnly] kept live memory request clamped to maxMemoryRequestMi",
+           out["requests"]["memory"], "512Mi")
+
+    # Cooldown: live values kept, ceiling still wins.
+    now = _dt.datetime(2026, 12, 9, 12, 0, 0, tzinfo=_dt.timezone.utc)
+    recent = {LAST_CHANGED_ANNOTATION: "2026-12-09T11:00:00Z"}
+    with patch("src.writeback_webhook._utcnow", return_value=now):
+        out = _build(_cfg(cooldown_hours=24, max_cpu_limit_m=300), _live(anns=recent))
+    _check("[cooldown] kept live limit clamped to the lowered maxCpuLimitM",
+           out["limits"]["cpu"], "300m")
+
+    # Sample-quality hold: preserved values, ceiling still wins.
+    out = _build(_cfg(max_memory_limit_mi=1536), _live(), held=True)
+    _check("[health-hold] preserved memory limit clamped to maxMemoryLimitMi",
+           out["limits"]["memory"], "1536Mi")
+
+    # Limit ceiling below the kept request → request lowered too.
+    cfg = _cfg(max_cpu_limit_m=300)
+    cfg.grow_only = True
+    out = _build(cfg, _live(req_cpu="350m", lim_cpu="400m"))
+    _check("[lim>=req] limit ceiling under the kept request lowers the request too",
+           (out["requests"]["cpu"], out["limits"]["cpu"]), ("300m", "300m"))
+
+    # Floor vs ceiling of the other dimension: floors win (applied last).
+    cfg = _cfg(max_cpu_limit_m=300, min_cpu_request_m=350)
+    cfg.grow_only = True
+    out = _build(cfg, _live(req_cpu="350m", lim_cpu="400m"))
+    _check("[floor-vs-ceiling] minCpuRequestM above maxCpuLimitM: the floor wins, "
+           "limit raised to the floored request",
+           (out["requests"]["cpu"], out["limits"]["cpu"]), ("350m", "350m"))
+
+    # Kept values already inside the bounds are untouched.
+    cfg = _cfg(max_cpu_limit_m=1000)
+    cfg.grow_only = True
+    out = _build(cfg, _live())
+    _check("[no-op] kept values inside the ceilings unchanged",
+           (out["requests"]["cpu"], out["limits"]["cpu"]), ("100m", "400m"))
+
+
+def section_namespace_selection() -> None:
+    """Namespace selection by config — includeNamespaces / excludeNamespaces /
+    defaultEnabled — on top of the `enabled` Namespace annotation.
+
+    One policy (`src/namespaces.NamespacePolicy`) decides for the sync AND the
+    webhook, so the two can never disagree about which namespaces are managed.
+    """
+    _section("namespace selection — includeNamespaces / excludeNamespaces / defaultEnabled")
+
+    import shutil
+    import subprocess
+    import tempfile
+    from src.namespaces import NamespacePolicy
+
+    ON = {"kube-resource-updater.enabled": "true"}
+    OFF = {"kube-resource-updater.enabled": "false"}
+
+    def _p(**kw) -> NamespacePolicy:
+        return NamespacePolicy(**kw)
+
+    # ── Default policy == the historical annotation-only behaviour ───────
+    d = _p()
+    _check("[policy] annotation true -> enabled", d.is_enabled("a", ON), True)
+    _check("[policy] no annotation -> disabled", d.is_enabled("a", {}), False)
+    _check("[policy] unknown namespace (None annotations) -> disabled", d.is_enabled("a", None), False)
+    _check("[policy] annotation false -> disabled", d.is_enabled("a", OFF), False)
+    _check("[policy] kube-system annotated true stays force-excluded",
+           d.is_enabled("kube-system", ON), False)
+
+    # ── includeNamespaces ───────────────────────────────────────────────
+    inc = _p(include=("apps", "team-*"))
+    _check("[include] exact name enabled without any annotation", inc.is_enabled("apps", {}), True)
+    _check("[include] glob match enabled", inc.is_enabled("team-payments", {}), True)
+    _check("[include] glob must match the whole name", inc.is_enabled("my-team-x", {}), False)
+    _check("[include] unlisted, unannotated namespace stays off", inc.is_enabled("other", {}), False)
+    _check("[include] unlisted but annotated true still enabled (annotation OR list)",
+           inc.is_enabled("other", ON), True)
+    _check("[include] namespace annotation false opts an included namespace out",
+           inc.is_enabled("apps", OFF), False)
+    _check("[include] '?' matches exactly one character",
+           _p(include=("app-?",)).is_enabled("app-1", {}), True)
+    _check("[include] '?' does not match two characters",
+           _p(include=("app-?",)).is_enabled("app-12", {}), False)
+    _check("[include] unparseable annotation value is treated as unset",
+           inc.is_enabled("apps", {"kube-resource-updater.enabled": "maybe"}), True)
+    _check("[include] kube-system listed explicitly stays force-excluded",
+           _p(include=("kube-system",)).is_enabled("kube-system", {}), False)
+    _check("[include] kube-system matched by a broad glob stays force-excluded",
+           _p(include=("*",)).is_enabled("kube-system", {}), False)
+    rel = _p(include=("*",), release_namespace="kru")
+    _check("[include] release namespace matched by a glob stays force-excluded",
+           rel.is_enabled("kru", {}), False)
+    _check("[include] other namespaces still match the broad glob", rel.is_enabled("x", {}), True)
+
+    # ── excludeNamespaces always wins ───────────────────────────────────
+    exc = _p(include=("team-*",), exclude=("team-secret", "legacy-*"))
+    _check("[exclude] excluded name loses the include match", exc.is_enabled("team-secret", {}), False)
+    _check("[exclude] excluded name loses the annotation", exc.is_enabled("team-secret", ON), False)
+    _check("[exclude] glob exclude wins over annotation", exc.is_enabled("legacy-db", ON), False)
+    _check("[exclude] non-excluded sibling still included", exc.is_enabled("team-a", {}), True)
+
+    # ── defaultEnabled (cluster-wide opt-out) ───────────────────────────
+    dflt = _p(default_enabled=True, exclude=("monitoring",), release_namespace="kru")
+    _check("[default] any ordinary namespace enabled", dflt.is_enabled("random", {}), True)
+    _check("[default] excluded namespace off", dflt.is_enabled("monitoring", {}), False)
+    _check("[default] annotation false opts out", dflt.is_enabled("random", OFF), False)
+    _check("[default] annotation true cannot override the exclude list",
+           dflt.is_enabled("monitoring", ON), False)
+    _check("[default] kube-system stays force-excluded", dflt.is_enabled("kube-system", {}), False)
+    _check("[default] release namespace stays force-excluded", dflt.is_enabled("kru", {}), False)
+    _check("[default] annotation true still enables", dflt.is_enabled("random", ON), True)
+
+    # decide() explains the verdict (feeds the debug log).
+    verdict, why = _p(include=("apps",)).decide("apps", {})
+    _check("[decide] returns (enabled, reason)", (verdict, bool(why)), (True, True))
+
+    # ── Config: parsing + validation + env ──────────────────────────────
+    from src.config import Config as _Config
+    cfg_text = (
+        "config:\n  prometheusUrl: http://p\n  defaultEnabled: true\n"
+        "  includeNamespaces: [apps, \"team-*\"]\n  excludeNamespaces: \"monitoring, vault\"\n"
+        "  releaseNamespace: kru\n"
+    )
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fh:
+        fh.write(cfg_text)
+        path = fh.name
+    try:
+        cfg = _Config.from_file(path)
+    finally:
+        os.unlink(path)
+    _check("[config] includeNamespaces read as a list", cfg.include_namespaces, ["apps", "team-*"])
+    _check("[config] excludeNamespaces accepts a CSV string", cfg.exclude_namespaces, ["monitoring", "vault"])
+    _check("[config] defaultEnabled read", cfg.default_enabled, True)
+    _check("[config] releaseNamespace read", cfg.release_namespace, "kru")
+    pol = NamespacePolicy.from_config(cfg)
+    _check("[config] policy built from Config",
+           (pol.include, pol.exclude, pol.default_enabled, pol.release_namespace),
+           (("apps", "team-*"), ("monitoring", "vault"), True, "kru"))
+
+    base = _base_config()
+    _check("[config] defaults: empty lists, defaultEnabled false",
+           (base.include_namespaces, base.exclude_namespaces, base.default_enabled),
+           ([], [], False))
+
+    def _validates(**kw) -> bool:
+        c = _base_config()
+        c.prometheus_url = "http://p"
+        c.writeback_mode = "direct"
+        for k, v in kw.items():
+            setattr(c, k, v)
+        try:
+            c.validate()
+            return True
+        except SystemExit:
+            return False
+    _check("[validate] valid lists accepted",
+           _validates(include_namespaces=["apps", "team-*"], exclude_namespaces=["a-?"]), True)
+    _check("[validate] uppercase namespace name rejected", _validates(include_namespaces=["Apps"]), False)
+    _check("[validate] character class rejected (only * and ? are wildcards)",
+           _validates(include_namespaces=["app[12]"]), False)
+    _check("[validate] over-long entry rejected", _validates(exclude_namespaces=["a" * 64]), False)
+
+    env_keys = {"INCLUDE_NAMESPACES": "apps,team-*", "EXCLUDE_NAMESPACES": "vault",
+                "DEFAULT_ENABLED": "true", "POD_NAMESPACE": "kru"}
+    with patch.dict(os.environ, env_keys):
+        ecfg = _Config.from_env()
+    _check("[env] INCLUDE_NAMESPACES / EXCLUDE_NAMESPACES / DEFAULT_ENABLED",
+           (ecfg.include_namespaces, ecfg.exclude_namespaces, ecfg.default_enabled),
+           (["apps", "team-*"], ["vault"], True))
+
+    # ── Sync discovery honours the policy ───────────────────────────────
+    from src.discovery import list_enabled_namespaces
+
+    def _ns(name, annotations=None):
+        m = MagicMock()
+        m.metadata.name = name
+        m.metadata.annotations = annotations
+        return m
+    api = MagicMock()
+    api.list_namespace.return_value.items = [
+        _ns("apps"), _ns("team-a"), _ns("annotated", dict(ON)), _ns("other"),
+        _ns("kube-system", dict(ON)), _ns("apps-off", dict(OFF)), _ns("team-secret"),
+    ]
+    got = list_enabled_namespaces(
+        core_api=api, policy=_p(include=("apps", "team-*", "apps-off"), exclude=("team-secret",)))
+    _check("[discovery] include list + annotation, minus excluded / opted-out / kube-system",
+           sorted(t.name for t in got), ["annotated", "apps", "team-a"])
+    got_default = list_enabled_namespaces(core_api=api)
+    _check("[discovery] no policy -> annotation-only (back-compat)",
+           sorted(t.name for t in got_default), ["annotated"])
+    by = {t.name: t for t in list_enabled_namespaces(core_api=api, policy=_p(include=("apps",)))}
+    _check("[discovery] included namespace carries its (empty) annotations for overrides",
+           by["apps"].annotations, {})
+
+    # ── Webhook: same policy through the NamespaceCache ─────────────────
+    from src.webhook_cache import NamespaceCache
+    cache = NamespaceCache(api=None, policy=_p(include=("apps", "team-*"), exclude=("team-secret",)))  # type: ignore[arg-type]
+    cache._namespaces = {"apps": {}, "team-secret": dict(ON), "plain": {}, "ann": dict(ON),
+                         "off": dict(OFF)}
+    _check("[webhook] included namespace admitted without annotation", cache.is_enabled("apps"), True)
+    _check("[webhook] glob-included namespace not yet in the cache is still enabled",
+           cache.is_enabled("team-new"), True)
+    _check("[webhook] exclude wins over annotation", cache.is_enabled("team-secret"), False)
+    _check("[webhook] annotated namespace still enabled", cache.is_enabled("ann"), True)
+    _check("[webhook] unlisted, unannotated namespace skipped", cache.is_enabled("plain"), False)
+    _check("[webhook] annotation false skipped", cache.is_enabled("off"), False)
+    plain_cache = NamespaceCache(api=None)  # type: ignore[arg-type]
+    plain_cache._namespaces = {"ann": dict(ON), "plain": {}}
+    _check("[webhook] cache without a policy keeps annotation-only behaviour",
+           (plain_cache.is_enabled("ann"), plain_cache.is_enabled("plain")), (True, False))
+
+    import inspect
+    from src import webhook_server
+    _check("[webhook] run() accepts the namespace policy",
+           "namespace_policy" in inspect.signature(webhook_server.run).parameters, True)
+    import main as _main
+    _check("[webhook] cmd_webhook builds the policy from the same Config",
+           "NamespacePolicy.from_config" in inspect.getsource(_main.cmd_webhook), True)
+    _check("[sync] cmd_sync discovers through the same policy",
+           "NamespacePolicy.from_config" in inspect.getsource(_main._cmd_sync), True)
+
+    # ── Chart: ConfigMap carries the lists; schema validates them ───────
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI / chart dir unavailable — skipping chart render checks")
+        return
+    base_set = ("config.crWriteback.repoUrl=https://x.git,config.crWriteback.path=overrides,"
+                "config.prometheusUrl=http://prom:9090,git.token=qa")
+
+    def _render(extra: str, *show: str) -> subprocess.CompletedProcess:
+        cmd = [helm, "template", "kru", chart_dir, "--namespace", "kru-system",
+               "--set", base_set + ("," + extra if extra else ""), "--set", "webhook.enabled=true"]
+        for s in show:
+            cmd += ["--show-only", s]
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    r = _render("config.includeNamespaces={apps,team-*},config.excludeNamespaces={vault},"
+                "config.defaultEnabled=true", "templates/configmap.yaml")
+    _check("[chart] helm template succeeds with the new values", r.returncode, 0)
+    import yaml as _yaml
+    cm = _yaml.safe_load(_yaml.safe_load(r.stdout)["data"]["config.yaml"])["config"] if r.returncode == 0 else {}
+    _check("[chart] ConfigMap carries includeNamespaces", cm.get("includeNamespaces"), ["apps", "team-*"])
+    _check("[chart] ConfigMap carries excludeNamespaces", cm.get("excludeNamespaces"), ["vault"])
+    _check("[chart] ConfigMap carries defaultEnabled", cm.get("defaultEnabled"), True)
+    _check("[chart] ConfigMap carries the release namespace for the force-exclude",
+           cm.get("releaseNamespace"), "kru-system")
+    r0 = _render("", "templates/configmap.yaml")
+    cm0 = _yaml.safe_load(_yaml.safe_load(r0.stdout)["data"]["config.yaml"])["config"] if r0.returncode == 0 else {}
+    _check("[chart] defaults render empty lists + defaultEnabled false",
+           (cm0.get("includeNamespaces"), cm0.get("excludeNamespaces"), cm0.get("defaultEnabled")),
+           ([], [], False))
+    bad = _render("config.defaultEnabled=notabool")
+    _check("[chart] schema rejects a non-boolean defaultEnabled", bad.returncode != 0, True)
+    bad = _render("config.includeNamespaces=apps")
+    _check("[chart] schema rejects includeNamespaces given as a scalar", bad.returncode != 0, True)
+
+    # The MutatingWebhookConfiguration cannot select on annotations or lists,
+    # so it must NOT narrow by them: scope is decided in-process by the policy.
+    mw = _render("config.includeNamespaces={apps}", "templates/webhook/mutatingwebhookconfiguration.yaml")
+    docs = _yaml.safe_load(mw.stdout) if mw.returncode == 0 else {}
+    exprs = (((docs.get("webhooks") or [{}])[0]).get("namespaceSelector") or {}).get("matchExpressions") or []
+    in_ops = [e for e in exprs if e.get("operator") == "In"]
+    _check("[chart] webhook namespaceSelector is not narrowed by includeNamespaces", in_ops, [])
+    _check("[chart] webhook namespaceSelector still excludes the release namespace",
+           any(e.get("operator") == "NotIn" and "kru-system" in e.get("values", []) for e in exprs), True)
+
+
+def section_crd_install_independent_of_webhook() -> None:
+    """`crds.install` renders the ResourceOverride CRD regardless of the webhook,
+    and a sync against a cluster without the CRD fails once, clearly.
+
+    The sync lists resourceoverrides unconditionally (live-state baseline,
+    direct mode), so a CronJob-only / dry-run install used to hit a 404 per
+    namespace.
+    """
+    _section("crds.install — CRD independent of the webhook; absent CRD = one clear error")
+
+    import argparse as _argparse
+    import shutil
+    import subprocess
+    from kubernetes.client.rest import ApiException
+    from src.config import Config as _Config, CrWritebackConfig as _CRW, ResourceConfig as _RC
+    from src.discovery import NamespaceTarget as _NsT
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback_webhook import ResourceOverrideCrdMissing, fetch_oom_state
+    import main as _main
+
+    # ── Sync: a 404 on the list means the CRD is absent ─────────────────
+    co = MagicMock()
+    co.list_namespaced_custom_object.side_effect = ApiException(status=404, reason="Not Found")
+    raised = None
+    try:
+        fetch_oom_state(co, ["ns-a", "ns-b", "ns-c"], failed_namespaces=set())
+    except ResourceOverrideCrdMissing as exc:
+        raised = exc
+    _check("[fetch] 404 raises ResourceOverrideCrdMissing", raised is not None, True)
+    _check("[fetch] only one list call before giving up (no per-namespace repeats)",
+           co.list_namespaced_custom_object.call_count, 1)
+    _check("[fetch] the error names the chart switch", "crds.install" in str(raised), True)
+
+    co = MagicMock()
+    co.list_namespaced_custom_object.side_effect = ApiException(status=403, reason="Forbidden")
+    failed: set = set()
+    try:
+        fetch_oom_state(co, ["ns-a", "ns-b"], failed_namespaces=failed)
+        got403 = "no-raise"
+    except ResourceOverrideCrdMissing:
+        got403 = "crd-missing"
+    _check("[fetch] 403 is not mistaken for a missing CRD (per-namespace skip kept)",
+           (got403, failed), ("no-raise", {"ns-a", "ns-b"}))
+
+    cfg = _Config(gitlab_url="", gitlab_token="", gitlab_username="", git_author_name="k",
+                  git_author_email="k@e", dry_run=True, create_mr=True, min_cpu_limit_m=0,
+                  min_memory_limit_mi=0, prometheus_url="http://prom:9090", resource=_RC(),
+                  cr_writeback=_CRW(), writeback_mode="direct")
+    rec = _WRec(name="a", namespace="ns-a", target_kind="Deployment", target_name="a",
+                containers=[_CRec(container_name="app")])
+    nss = [_NsT(name="ns-a", annotations={}), _NsT(name="ns-b", annotations={})]
+    writes = []
+    with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), patch("main._log") as mlog, \
+         patch("main.list_enabled_namespaces", return_value=nss), \
+         patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
+         patch("src.writeback_webhook.fetch_oom_state",
+               side_effect=ResourceOverrideCrdMissing("CRD absent — set crds.install=true")), \
+         patch("src.writeback_webhook.detect_oom_events", return_value={}), \
+         patch("main.write_back_webhook_all", side_effect=lambda **kw: writes.append(kw)):
+        mock_cfg_cls.load.return_value = cfg
+        rc = _main.cmd_sync(_argparse.Namespace(mr=None))
+    errs = [c for c in mlog.error.call_args_list]
+    _check("[sync] absent CRD fails the run (exit 1)", rc, 1)
+    _check("[sync] exactly one error line", len(errs), 1)
+    _check("[sync] the error points at crds.install",
+           "crds.install" in (errs[0].args[0] % errs[0].args[1:] if errs else ""), True)
+    _check("[sync] nothing is written", writes, [])
+
+    # ── Chart ───────────────────────────────────────────────────────────
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI / chart dir unavailable — skipping chart render checks")
+        return
+    base_set = ("config.crWriteback.repoUrl=https://x.git,config.crWriteback.path=overrides,"
+                "config.prometheusUrl=http://prom:9090,git.token=qa")
+
+    def _render(extra: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [helm, "template", "kru", chart_dir, "--set", base_set + ("," + extra if extra else "")],
+            capture_output=True, text=True)
+
+    def _has_crd(out: str) -> bool:
+        return "kind: CustomResourceDefinition" in out
+
+    r = _render("webhook.enabled=false")
+    _check("[chart] default render ok", r.returncode, 0)
+    _check("[chart] CronJob-only install (webhook off) still ships the CRD", _has_crd(r.stdout), True)
+    _check("[chart] CRD keeps helm.sh/resource-policy: keep",
+           'helm.sh/resource-policy": keep' in r.stdout, True)
+    r = _render("webhook.enabled=false,crds.install=false")
+    _check("[chart] crds.install=false renders no CRD", (r.returncode, _has_crd(r.stdout)), (0, False))
+    r = _render("webhook.enabled=true")
+    _check("[chart] webhook on: CRD still rendered (unchanged)", _has_crd(r.stdout), True)
+    r = _render("webhook.enabled=true,crds.install=false")
+    _check("[chart] webhook on + crds.install=false: CRD left to the operator",
+           (r.returncode, _has_crd(r.stdout)), (0, False))
+    r = _render("crds.install=maybe")
+    _check("[chart] schema rejects a non-boolean crds.install", r.returncode != 0, True)
+
+
+def section_dry_run_least_privilege_rbac() -> None:
+    """`config.dryRun: true` -> the sync ServiceAccount gets read verbs only.
+
+    The chart drops create/patch/delete on resourceoverrides and create/patch on
+    events in dry run; this section proves the code never calls those verbs
+    when dry run is on (so the RBAC cut cannot turn into a 403 at runtime).
+    """
+    _section("dryRun — least-privilege RBAC + code path never writes")
+
+    import shutil
+    import subprocess
+    from src.config import CrWritebackConfig as _CRW
+    from src.writeback_webhook import PruneScope, WebhookEntry, _apply_direct, write_back_webhook_all
+
+    READ_ONLY = {"list_namespaced_custom_object", "list_cluster_custom_object"}
+
+    def _entry(ns, name, dry=False):
+        return WebhookEntry(namespace=ns, cr_name=name, selector_labels={"app": name},
+                            containers=[{"name": "app", "requests": {"cpu": "200m"}}], dry_run=dry)
+
+    # A live CR that differs (would be applied), carries Argo CD tracking
+    # metadata (would be stripped) and a co-owned field (would be re-patched),
+    # plus an orphan the prune would delete: every write branch is reachable.
+    live = {"containers": {"app": {"requests": {"cpu": "100m"}}},
+            "annotations": {"argocd.argoproj.io/tracking-id": "x"}, "labels": {},
+            "managed_fields": [], "selector": {"app": "api"}, "uid": "u1", "resource_version": "3"}
+    orphan = {"metadata": {"namespace": "ns", "name": "gone",
+                           "labels": {"app.kubernetes.io/managed-by": "kube-resource-updater"}}}
+
+    def _apis():
+        co = MagicMock()
+        co.api_client.call_api.return_value = {"metadata": {}, "spec": {"containers": []}}
+        co.list_cluster_custom_object.return_value = {"items": [orphan]}
+        co.list_namespaced_custom_object.return_value = {"items": []}
+        return co, MagicMock()
+
+    def _verbs(co, core):
+        return sorted({c[0] for c in co.method_calls} | {c[0] for c in core.method_calls})
+
+    # 1. global dry run (the chart-level `config.dryRun`)
+    co, core = _apis()
+    _apply_direct([_entry("ns", "api")], state_lookup={("ns", "api"): live}, global_dry_run=True,
+                  custom_objects_api=co, core_v1_api=core, prune_scope=PruneScope())
+    _check("[code] global dry run: only list verbs reach the API", set(_verbs(co, core)) <= READ_ONLY, True)
+    _check("[code] global dry run: no Event written", core.method_calls, [])
+    _check("[code] global dry run: no server-side apply", co.api_client.call_api.called, False)
+
+    # 2. a per-workload dry-run entry alongside nothing global. (An unrelated
+    # orphan CR would still be pruned there — per-entry dryRun only freezes its
+    # own workload — so the orphan is left out of this case.)
+    co, core = _apis()
+    co.list_cluster_custom_object.return_value = {"items": []}
+    _apply_direct([_entry("ns", "api", dry=True)], state_lookup={("ns", "api"): live},
+                  global_dry_run=False, custom_objects_api=co, core_v1_api=core)
+    _check("[code] per-entry dry run: only list verbs reach the API", set(_verbs(co, core)) <= READ_ONLY, True)
+    _check("[code] per-entry dry run: no Event written", core.method_calls, [])
+
+    # 3. whole write-back path with the chart-level flag; an entry that is NOT
+    # dry itself (a namespace annotation `dryRun: "false"`) must still not write.
+    co, core = _apis()
+    with patch("src.writeback_webhook._build_entries",
+               return_value=([_entry("ns", "api", dry=False)], [])), \
+         patch("src.writeback_webhook._commit_repo") as commit:
+        write_back_webhook_all(
+            workloads_with_configs=[(None, None)], cr_writeback=_CRW(), provider=None,
+            git_author_name="", git_author_email="", dry_run=True, writeback_mode="direct",
+            oom_state_lookup={("ns", "api"): live}, custom_objects_api=co, core_v1_api=core,
+            prune_scope=PruneScope())
+    _check("[code] write_back_webhook_all(dry_run=True, direct): only list verbs",
+           set(_verbs(co, core)) <= READ_ONLY, True)
+    _check("[code] ... no Event, no git", (core.method_calls, commit.called), ([], False))
+
+    # ── Chart ───────────────────────────────────────────────────────────
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI / chart dir unavailable — skipping chart render checks")
+        return
+
+    def _role(*sets: str) -> subprocess.CompletedProcess:
+        cmd = [helm, "template", "kru", chart_dir, "--set", "config.prometheusUrl=http://p:9090",
+               "--show-only", "templates/clusterrole.yaml"]
+        for kv in sets:
+            cmd += ["--set", kv]
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    write_verbs = '["create", "patch", "delete"]'
+    r = _role("config.writebackMode=direct", "config.dryRun=true")
+    _check("[chart] direct + dryRun renders", r.returncode, 0)
+    _check("[chart] dryRun: no create/patch/delete on resourceoverrides", write_verbs in r.stdout, False)
+    _check("[chart] dryRun: no events grant", 'resources: ["events"]' in r.stdout, False)
+    _check("[chart] dryRun: read access to resourceoverrides kept",
+           'resources: ["resourceoverrides"]' in r.stdout and '["get", "list"]' in r.stdout, True)
+    r = _role("config.writebackMode=direct", "config.dryRun=false")
+    _check("[chart] direct, dryRun off: write verbs granted (unchanged)", write_verbs in r.stdout, True)
+    _check("[chart] direct, dryRun off: events granted (unchanged)", 'resources: ["events"]' in r.stdout, True)
+    r = _role("config.crWriteback.repoUrl=https://e/r.git", "config.crWriteback.path=o", "git.token=t",
+              "config.dryRun=true")
+    _check("[chart] gitops + dryRun: still no write verbs", write_verbs in r.stdout, False)
+
+
+def section_install_from_git() -> None:
+    """The chart installs straight from a git checkout (Argo CD multi-source,
+    Flux GitRepository + HelmRelease, or plain `helm install ./charts/...`):
+    the `common` subchart is vendored and committed, so rendering needs no
+    `helm dependency build`, and the README documents all three paths.
+    """
+    _section("install from git — vendored subchart + README paths")
+
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+
+    repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    chart_rel = "charts/kube-resource-updater"
+
+    def _git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+
+    in_git = _git("rev-parse", "--is-inside-work-tree").stdout.strip() == "true"
+    if not in_git:
+        print(f"  [{_SKIP}] not a git checkout — skipping the tracked-files checks")
+    else:
+        tracked = _git("ls-files", f"{chart_rel}/charts").stdout.split()
+        _check("[git] the vendored subchart archive is tracked",
+               [os.path.basename(t) for t in tracked if t.endswith(".tgz")] != [], True)
+        ign = _git("check-ignore", "-q", f"{chart_rel}/charts/common-2.38.0.tgz")
+        _check("[git] .gitignore does not hide the vendored archive (rc 1 = not ignored)",
+               ign.returncode, 1)
+
+    import yaml as _yaml
+    chart_yaml = _yaml.safe_load(open(os.path.join(repo, chart_rel, "Chart.yaml")))
+    lock = _yaml.safe_load(open(os.path.join(repo, chart_rel, "Chart.lock")))
+    locked = {d["name"]: d["version"] for d in lock["dependencies"]}
+    vendored = sorted(os.listdir(os.path.join(repo, chart_rel, "charts")))
+    _check("[deps] every Chart.yaml dependency is locked",
+           sorted(d["name"] for d in chart_yaml["dependencies"]), sorted(locked))
+    _check("[deps] every locked dependency has its archive vendored at the locked version",
+           vendored, sorted(f"{n}-{v}.tgz" for n, v in locked.items()))
+
+    helm = shutil.which("helm")
+    if helm:
+        # A fresh clone holds exactly the tracked files: render from a copy
+        # of those alone, with no `helm dependency build`.
+        with tempfile.TemporaryDirectory() as tmp:
+            if in_git:
+                files = _git("ls-files", chart_rel).stdout.split()
+            else:
+                files = []
+                for root, _d, names in os.walk(os.path.join(repo, chart_rel)):
+                    files += [os.path.relpath(os.path.join(root, n), repo) for n in names]
+            for f in files:
+                dst = os.path.join(tmp, f)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy(os.path.join(repo, f), dst)
+            r = subprocess.run(
+                [helm, "template", "kru", os.path.join(tmp, chart_rel),
+                 "--set", "config.crWriteback.repoUrl=https://x.git,config.crWriteback.path=o,"
+                          "config.prometheusUrl=http://p:9090,git.token=qa"],
+                capture_output=True, text=True)
+            _check("[render] helm template works on tracked files only (no dependency build)",
+                   r.returncode, 0)
+    else:
+        print(f"  [{_SKIP}] helm CLI not installed — skipping the fresh-checkout render")
+
+    readme = open(os.path.join(repo, "README.md"), encoding="utf-8").read()
+    m = re.search(r"^## Install from Git\n(.*?)(?=^## )", readme, re.S | re.M)
+    _check("[readme] has an 'Install from Git' section", m is not None, True)
+    sec = m.group(1) if m else ""
+    _check("[readme] Argo CD: Application sourcing the chart from the git repo",
+           all(t in sec for t in (
+               "kind: Application",
+               "repoURL: https://github.com/mateus-gsilva/kube-resource-updater.git",
+               "path: charts/kube-resource-updater")), True)
+    _check("[readme] Argo CD: pinned to a release tag (targetRevision: v<version>)",
+           re.search(r"targetRevision: v\d+\.\d+\.\d+", sec) is not None, True)
+    _check("[readme] Argo CD: multi-source with a values file ref ($values)",
+           all(t in sec for t in ("ref: values", "$values/", "valueFiles:")), True)
+    _check("[readme] Flux: GitRepository + HelmRelease from that repo",
+           all(t in sec for t in ("kind: GitRepository", "kind: HelmRelease",
+                                  "chart: ./charts/kube-resource-updater")), True)
+    _check("[readme] plain Helm: install from a checkout, no GitOps engine",
+           "helm install kube-resource-updater ./kube-resource-updater/charts/kube-resource-updater" in sec
+           or "helm install kube-resource-updater ./charts/kube-resource-updater" in sec, True)
+    _check("[readme] states that no `helm dependency build` is needed",
+           "helm dependency build" in sec, True)
+    _check("[readme] uses generic names only (example.com / acme)",
+           "example.com" in sec and "acme" in sec, True)
+
+
+def section_chart_bool_strings() -> None:
+    """Bools given as strings (`--set-string config.dryRun=false`) must branch
+    the chart the way the Python side parses them ("false" is false)."""
+    _section("chart — string booleans branch like the Python side")
+
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI / chart dir unavailable")
+        return
+    base = ["--set", "config.prometheusUrl=http://p:9090", "--set", "config.writebackMode=direct"]
+
+    def _role(*extra: str) -> str:
+        r = subprocess.run([helm, "template", "kru", chart_dir, *base, *extra,
+                            "--show-only", "templates/clusterrole.yaml"],
+                           capture_output=True, text=True)
+        return r.stdout if r.returncode == 0 else f"__ERR__{r.stderr}"
+
+    wv = '["create", "patch", "delete"]'
+    _check("[bool] dryRun string 'false' keeps the write RBAC (Python runs live)",
+           wv in _role("--set-string", "config.dryRun=false"), True)
+    _check("[bool] dryRun bool false keeps the write RBAC", wv in _role("--set", "config.dryRun=false"), True)
+    _check("[bool] dryRun string 'true' drops the write RBAC",
+           wv in _role("--set-string", "config.dryRun=true"), False)
+    _check("[bool] dryRun string 'yes' drops the write RBAC (Python parses yes as true)",
+           wv in _role("--set-string", "config.dryRun=yes"), False)
+    _check("[bool] dryRun bool true drops the write RBAC", wv in _role("--set", "config.dryRun=true"), False)
+    _check("[bool] oomDetectionEnabled string 'false' drops the pods rule",
+           'resources: ["pods"]' in _role("--set-string", "config.oomDetectionEnabled=false"), False)
+    _check("[bool] oomDetectionEnabled bool false drops the pods rule",
+           'resources: ["pods"]' in _role("--set", "config.oomDetectionEnabled=false"), False)
+    _check("[bool] oomDetectionEnabled string 'true' keeps the pods rule",
+           'resources: ["pods"]' in _role("--set-string", "config.oomDetectionEnabled=true"), True)
+
+    def _cron(*extra: str) -> str:
+        r = subprocess.run([helm, "template", "kru", chart_dir, *base, *extra,
+                            "--show-only", "templates/cronjob.yaml"], capture_output=True, text=True)
+        return r.stdout if r.returncode == 0 else f"__ERR__{r.stderr}"
+    c = _cron("--set-string", "config.oomDetectionEnabled=false")
+    _check("[bool] oomDetectionEnabled string 'false': no OOM tuning env injected",
+           "- name: OOM_BUMP_FACTOR" in c, False)
+    c = _cron("--set", "config.oomFloorEnabled=false")
+    _check("[bool] oomFloorEnabled=false reaches OOM_FLOOR_ENABLED as false (was forced true)",
+           'name: OOM_FLOOR_ENABLED\n                  value: "false"' in c, True)
+    _check("[bool] oomFloorEnabled unset defaults to true",
+           'name: OOM_FLOOR_ENABLED\n                  value: "true"' in _cron(), True)
+
+
+def section_webhook_rolls_on_config_change() -> None:
+    """The webhook reads the ConfigMap once at start, so the pod template must
+    carry a checksum of it: a config change then rolls the Deployment."""
+    _section("webhook — Deployment rolls when the ConfigMap changes")
+
+    import shutil
+    import subprocess
+    import yaml as _yaml
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI / chart dir unavailable")
+        return
+
+    def _tpl(*extra: str) -> dict:
+        r = subprocess.run([helm, "template", "kru", chart_dir, "--set", "config.prometheusUrl=http://p:9090",
+                            "--set", "config.writebackMode=direct", "--set", "webhook.enabled=true", *extra,
+                            "--show-only", "templates/webhook/deployment.yaml"],
+                           capture_output=True, text=True)
+        return _yaml.safe_load(r.stdout) if r.returncode == 0 else {}
+
+    def _sum(d: dict):
+        return (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get(
+            "annotations", {}).get("checksum/config")
+
+    a = _sum(_tpl())
+    b = _sum(_tpl("--set", "config.includeNamespaces={apps}"))
+    c = _sum(_tpl("--set", "config.includeNamespaces={apps}"))
+    _check("[checksum] the webhook pod template carries checksum/config", bool(a), True)
+    _check("[checksum] a ConfigMap change changes it (Deployment rolls)", a != b, True)
+    _check("[checksum] the same config renders the same checksum", b, c)
+    anns = ((_tpl("--set", "podAnnotations.team=x").get("spec") or {}).get("template") or {}).get(
+        "metadata", {}).get("annotations", {})
+    _check("[checksum] user podAnnotations are kept next to it",
+           (anns.get("team"), bool(anns.get("checksum/config"))), ("x", True))
+    doc = open(os.path.join(os.path.dirname(__file__), "..", "docs", "reference.md"), encoding="utf-8").read()
+    _check("[docs] reference no longer claims a roll without the checksum",
+           "checksum/config" in doc, True)
+
+
+def section_namespace_policy_edges() -> None:
+    """An empty / unparseable `enabled` annotation is "not set", never an opt-out."""
+    _section("namespace policy — empty annotation is unset")
+
+    from src.namespaces import NamespacePolicy
+
+    KEY = "kube-resource-updater.enabled"
+    dflt = NamespacePolicy(default_enabled=True)
+    for raw in ("", "  ", "maybe"):
+        _check(f"[unset] enabled={raw!r} under defaultEnabled stays enabled (not an opt-out)",
+               dflt.is_enabled("apps", {KEY: raw}), True)
+        _check(f"[unset] enabled={raw!r} with includeNamespaces stays enabled",
+               NamespacePolicy(include=("apps",)).is_enabled("apps", {KEY: raw}), True)
+        _check(f"[unset] enabled={raw!r} without any config selects nothing",
+               NamespacePolicy().is_enabled("apps", {KEY: raw}), False)
+    _check("[unset] an explicit false still opts out under defaultEnabled",
+           dflt.is_enabled("apps", {KEY: "false"}), False)
+
+
+def section_release_namespace_never_managed() -> None:
+    """The release namespace is never managed — by the sync or the webhook —
+    even when it carries `enabled: "true"` (the webhook selector excludes it, so
+    managing it in the sync would write CRs nothing applies)."""
+    _section("release namespace — never managed, even when annotated")
+
+    from src.discovery import list_enabled_namespaces
+    from src.namespaces import NamespacePolicy
+
+    KEY = "kube-resource-updater.enabled"
+    rel = NamespacePolicy(release_namespace="kru", include=("*",), default_enabled=True)
+    _check("[release] annotated true is still never managed", rel.is_enabled("kru", {KEY: "true"}), False)
+    _check("[release] never managed by the lists / defaultEnabled either", rel.is_enabled("kru", {}), False)
+    _check("[release] the decision names the reason",
+           "release namespace" in rel.decide("kru", {KEY: "true"})[1], True)
+
+    def _ns(name, annotations=None):
+        m = MagicMock()
+        m.metadata.name = name
+        m.metadata.annotations = annotations
+        return m
+    api = MagicMock()
+    api.list_namespace.return_value.items = [_ns("kru", {KEY: "true"}), _ns("apps", {KEY: "true"})]
+    with patch("src.discovery._log") as dlog:
+        got = list_enabled_namespaces(core_api=api, policy=NamespacePolicy(release_namespace="kru"))
+    _check("[sync] annotated release namespace is skipped", [t.name for t in got], ["apps"])
+    infos = [c.args[0] % c.args[1:] for c in dlog.info.call_args_list]
+    _check("[sync] exactly one INFO line says why", sum("kru" in m and "release namespace" in m for m in infos), 1)
+
+
+def section_webhook_validates_namespace_config() -> None:
+    """cmd_webhook validates the namespace selection lists (webhook-only
+    installs never run the sync's full validate, which needs git settings),
+    and `[` / `]` are rejected explicitly so fnmatch classes never apply."""
+    _section("webhook — namespace selection validated at start")
+
+    import argparse as _argparse
+    import main as _main
+
+    def _cfg(**kw) -> Config:
+        c = _base_config()
+        c.prometheus_url = ""
+        c.cr_writeback = CrWritebackConfig()   # webhook-only: no git settings
+        for k, v in kw.items():
+            setattr(c, k, v)
+        return c
+
+    def _ok(c) -> bool:
+        try:
+            c.validate_namespace_selection()
+            return True
+        except SystemExit:
+            return False
+
+    _check("[webhook-validate] valid lists pass without any git / Prometheus settings",
+           _ok(_cfg(include_namespaces=["apps", "team-*"], exclude_namespaces=["a?"])), True)
+    _check("[webhook-validate] '[' rejected", _ok(_cfg(include_namespaces=["app[12]"])), False)
+    _check("[webhook-validate] ']' rejected", _ok(_cfg(exclude_namespaces=["app]"])), False)
+    _check("[webhook-validate] uppercase rejected", _ok(_cfg(include_namespaces=["Apps"])), False)
+
+    import logging
+    msgs: list[str] = []
+
+    class _H(logging.Handler):
+        def emit(self, record):
+            msgs.append(record.getMessage())
+    h = _H()
+    logging.getLogger("src.config").addHandler(h)
+    try:
+        _ok(_cfg(include_namespaces=["app[12]"]))
+    finally:
+        logging.getLogger("src.config").removeHandler(h)
+    _check("[webhook-validate] the error names the character-class rule",
+           any("[" in m and "character class" in m for m in msgs), True)
+
+    ran = []
+    args = _argparse.Namespace(port=8443, cert_dir="/x", metrics_port=8080)
+    with patch("main.Config") as mcfg, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("src.webhook_cert.CertReconciler"), patch("src.k8s.custom_objects_api"), \
+         patch("src.webhook_server.run", side_effect=lambda **kw: ran.append(kw)):
+        mcfg.load.return_value = _cfg(include_namespaces=["BAD"])
+        try:
+            _main.cmd_webhook(args)
+            exited = False
+        except SystemExit:
+            exited = True
+    _check("[webhook-validate] cmd_webhook exits before serving on a bad list", (exited, ran), (True, []))
+
+
+def section_rollout_respects_namespace_policy() -> None:
+    """A CR in a namespace the policy does not select must not trigger a
+    restart (the CR may still exist, e.g. left over after an exclude)."""
+    _section("autoRollout — gated on the shared namespace policy")
+
+    from src.namespaces import NamespacePolicy
+    from src.webhook_cache import ContainerOverride, NamespaceCache, ResourceOverride
+    from src.webhook_rollout import RolloutTrigger
+
+    def _ro(ns, cpu):
+        return ResourceOverride(
+            namespace=ns, name="api", selector_match_labels={"app": "api"},
+            containers=(ContainerOverride(name="main", requests={"cpu": cpu}, limits={}),))
+
+    def _trigger(policy):
+        apps = MagicMock()
+        d = MagicMock()
+        d.metadata.name = "api"
+        d.metadata.annotations = {"kube-resource-updater.autoRollout": "true"}
+        d.spec.template.metadata.labels = {"app": "api"}
+        apps.list_namespaced_deployment.return_value = MagicMock(items=[d])
+        apps.list_namespaced_stateful_set.return_value = MagicMock(items=[])
+        apps.list_namespaced_daemon_set.return_value = MagicMock(items=[])
+        cache = NamespaceCache(api=None, policy=policy)  # type: ignore[arg-type]
+        cache._namespaces = {"apps": {}, "vault": {}}
+        return RolloutTrigger(apps_api=apps, ns_cache=cache, helm_default_enabled=False,
+                              debounce_seconds=999), apps
+
+    pol = NamespacePolicy(include=("apps", "vault"), exclude=("vault",))
+    t, apps = _trigger(pol)
+    t.handle_event("ADDED", _ro("vault", "100m"), None)
+    t.handle_event("MODIFIED", _ro("vault", "200m"), _ro("vault", "100m"))
+    _check("[rollout-policy] excluded namespace: no workload lookup, nothing scheduled",
+           (apps.list_namespaced_deployment.called, len(t._pending)), (False, 0))
+    t.handle_event("ADDED", _ro("apps", "100m"), None)
+    t.handle_event("MODIFIED", _ro("apps", "200m"), _ro("apps", "100m"))
+    _check("[rollout-policy] selected namespace still schedules a restart", len(t._pending), 1)
+    t2, apps2 = _trigger(NamespacePolicy())     # annotation-only: neither namespace annotated
+    t2.handle_event("MODIFIED", _ro("apps", "200m"), _ro("apps", "100m"))
+    _check("[rollout-policy] unselected (not annotated, not listed) namespace: no restart",
+           len(t2._pending), 0)
+
+
+def section_webhook_dry_run_rollout() -> None:
+    """`config.dryRun: true` -> the webhook logs the restarts it would do and
+    performs none. Admission still applies existing CRs."""
+    _section("dryRun — the webhook never restarts workloads")
+
+    import argparse as _argparse
+    import main as _main
+    from src.webhook_cache import ContainerOverride, ResourceOverride
+    from src.webhook_rollout import RolloutTrigger
+
+    def _ro(cpu):
+        return ResourceOverride(
+            namespace="apps", name="api", selector_match_labels={"app": "api"},
+            containers=(ContainerOverride(name="main", requests={"cpu": cpu}, limits={}),))
+
+    def _run(dry_run):
+        apps = MagicMock()
+        d = MagicMock()
+        d.metadata.name = "api"
+        d.metadata.annotations = {"kube-resource-updater.autoRollout": "true"}
+        d.spec.template.metadata.labels = {"app": "api"}
+        apps.list_namespaced_deployment.return_value = MagicMock(items=[d])
+        apps.list_namespaced_stateful_set.return_value = MagicMock(items=[])
+        apps.list_namespaced_daemon_set.return_value = MagicMock(items=[])
+        t = RolloutTrigger(apps_api=apps, ns_cache=MagicMock(), helm_default_enabled=False,
+                           debounce_seconds=1, dry_run=dry_run)
+        with patch("src.webhook_rollout._log") as rlog:
+            t.handle_event("MODIFIED", _ro("200m"), _ro("100m"))
+            t._fire_due(force=True)
+        patches = [c for c in apps.method_calls if c[0].startswith("patch_")]
+        infos = [c.args[0] % c.args[1:] for c in rlog.info.call_args_list]
+        return t, patches, infos
+
+    t, patches, infos = _run(False)
+    _check("[dry-rollout] live: the restart is scheduled and patched", (len(patches) >= 1), True)
+    t, patches, infos = _run(True)
+    _check("[dry-rollout] dryRun: nothing scheduled, no workload patched", (len(t._pending), patches), (0, []))
+    _check("[dry-rollout] dryRun: the would-be restart is logged",
+           any("DRY RUN" in m and "apps" in m and "api" in m for m in infos), True)
+
+    got = {}
+    args = _argparse.Namespace(port=8443, cert_dir="/x", metrics_port=8080)
+    cfg = _base_config()
+    cfg.dry_run = True
+    with patch("main.Config") as mcfg, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("src.webhook_cert.CertReconciler"), patch("src.k8s.custom_objects_api"), \
+         patch("src.webhook_server.run", side_effect=lambda **kw: got.update(kw)):
+        mcfg.load.return_value = cfg
+        _main.cmd_webhook(args)
+    _check("[dry-rollout] cmd_webhook passes dry_run=config.dryRun to the server", got.get("dry_run"), True)
+    doc = open(os.path.join(os.path.dirname(__file__), "..", "docs", "reference.md"), encoding="utf-8").read()
+    _check("[dry-rollout] reference documents that admission still applies existing CRs",
+           "still applied at admission" in doc, True)
+
+
+def section_webhook_wiring_uses_policy() -> None:
+    """Behavioural wiring tests: the real `run()` and `cmd_webhook` must hand the
+    namespace policy (and dryRun) to the cache and the rollout trigger, and the
+    admission handler must honour it. Dropping the policy argument anywhere on
+    the way keeps the pure-policy tests green, so this drives the real wiring."""
+    _section("webhook wiring — the policy reaches the cache, the rollout trigger and admission")
+
+    import argparse as _argparse
+    import asyncio
+    import tempfile
+    import main as _main
+    from src import webhook_server
+    from src.namespaces import NamespacePolicy
+    from src.webhook_cache import NamespaceCache as _RealNsCache
+
+    class _Stop(Exception):
+        pass
+
+    pol = NamespacePolicy(include=("apps",), exclude=("vault",), release_namespace="kru")
+    made: list = []
+    triggers: list = []
+
+    def _make_cache(*a, **k):
+        c = _RealNsCache(*a, **k)
+        made.append(c)
+        return c
+
+    with tempfile.TemporaryDirectory() as cert_dir:
+        for n in ("tls.crt", "tls.key"):
+            open(os.path.join(cert_dir, n), "w").close()
+        with patch("src.webhook_server.client"), \
+             patch("src.webhook_server.NamespaceCache", side_effect=_make_cache), \
+             patch.object(_RealNsCache, "start"), patch.object(_RealNsCache, "stop"), \
+             patch("src.webhook_server.ResourceOverrideCache"), \
+             patch("src.webhook_server.StatusUpdater"), \
+             patch("src.webhook_server.RolloutTrigger",
+                   side_effect=lambda **kw: triggers.append(kw) or MagicMock()), \
+             patch("src.webhook_server.ssl.create_default_context", side_effect=_Stop):
+            try:
+                webhook_server.run(8443, cert_dir, 8080, MagicMock(), auto_rollout_enabled=True,
+                                   namespace_policy=pol, dry_run=True)
+            except _Stop:
+                pass
+    cache = made[0] if made else None
+    _check("[wiring] run() builds the namespace cache with the policy it was given",
+           bool(cache) and (cache.is_enabled("apps"), cache.is_enabled("vault"), cache.is_enabled("other")),
+           (True, False, False))
+    _check("[wiring] run() hands the rollout trigger that cache and dryRun",
+           bool(triggers) and (triggers[0].get("ns_cache") is cache, triggers[0].get("dry_run")),
+           (True, True))
+
+    # cmd_webhook -> run(): the policy comes from the same Config the sync uses.
+    got: dict = {}
+    cfg = _base_config()
+    cfg.include_namespaces = ["apps"]
+    cfg.exclude_namespaces = ["vault"]
+    cfg.release_namespace = ""
+    args = _argparse.Namespace(port=8443, cert_dir="/x", metrics_port=8080)
+    with patch("main.Config") as mcfg, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("src.webhook_cert.CertReconciler"), patch("src.k8s.custom_objects_api"), \
+         patch.dict(os.environ, {"POD_NAMESPACE": "kru"}), \
+         patch("src.webhook_server.run", side_effect=lambda **kw: got.update(kw)):
+        mcfg.load.return_value = cfg
+        _main.cmd_webhook(args)
+    p = got.get("namespace_policy")
+    _check("[wiring] cmd_webhook passes the Config's policy to run()",
+           bool(p) and (p.include, p.exclude, p.release_namespace), (("apps",), ("vault",), "kru"))
+
+    # Admission: the handler consults the policy-backed cache.
+    def _admit(namespace: str, policy):
+        cr_cache = MagicMock()
+        cr_cache.ready.return_value = True
+        cr_cache.lookup.return_value = []
+        ns_cache = _RealNsCache(api=None, policy=policy)  # type: ignore[arg-type]
+        ns_cache._ready.set()
+        metrics = webhook_server._Metrics()
+        handler = webhook_server._make_mutate_handler(cr_cache, ns_cache, metrics, None)
+        req = MagicMock()
+        review = {"request": {"uid": "u", "object": {"metadata": {"namespace": namespace, "labels": {}}}}}
+
+        async def _json():
+            return review
+        req.json = _json
+        asyncio.run(handler(req))
+        return metrics.admissions_skipped_namespace_not_enabled, cr_cache.lookup.called
+    _check("[admission] included namespace (no annotation) reaches the CR lookup",
+           _admit("apps", pol), (0, True))
+    _check("[admission] excluded namespace is skipped before any lookup",
+           _admit("vault", pol), (1, False))
+    _check("[admission] without a policy an unannotated namespace is skipped",
+           _admit("apps", None), (1, False))
+
+
+def section_empty_selection_warning() -> None:
+    """An empty namespace selection prunes nothing (intentional) but must say so
+    loudly when managed CRs remain; removing a namespace from the selection is
+    documented as deleting its CRs on the next sync."""
+    _section("namespace selection — empty selection warns; removal semantics documented")
+
+    import argparse as _argparse
+    from kubernetes.client.rest import ApiException
+    import main as _main
+
+    def _sync(items=None, error=None):
+        cfg = _base_config()
+        cfg.writeback_mode = "direct"
+        cfg.prometheus_url = "http://prom:9090"
+        co = MagicMock()
+        if error:
+            co.list_cluster_custom_object.side_effect = error
+        else:
+            co.list_cluster_custom_object.return_value = {"items": items or []}
+        with patch("main.Config") as mcfg, patch("main._log_module.setup"), patch("main.load_config"), \
+             patch("main._log") as mlog, patch("main.list_enabled_namespaces", return_value=[]), \
+             patch("main.client") as mclient:
+            mclient.CustomObjectsApi.return_value = co
+            mcfg.load.return_value = cfg
+            rc = _main.cmd_sync(_argparse.Namespace(mr=None))
+        warns = [c.args[0] % c.args[1:] for c in mlog.warning.call_args_list]
+        return rc, warns, co
+
+    def _cr(ns, name):
+        return {"metadata": {"namespace": ns, "name": name}}
+    rc, warns, co = _sync([_cr("a", "x"), _cr("a", "y"), _cr("b", "z")])
+    _check("[empty] still exits 0 and prunes nothing", (rc, co.delete_namespaced_custom_object.called), (0, False))
+    _check("[empty] one WARNING with the CR and namespace counts",
+           len(warns) == 1 and "3" in warns[0] and "2 namespace" in warns[0], True)
+    _check("[empty] the WARNING says nothing is pruned (intentional)",
+           "prunes nothing" in (warns[0] if warns else ""), True)
+    _check("[empty] the listing is limited to tool-owned CRs",
+           "managed-by=kube-resource-updater" in str(co.list_cluster_custom_object.call_args), True)
+    rc, warns, _co = _sync([])
+    _check("[empty] no managed CRs left: no warning", (rc, warns), (0, []))
+    rc, warns, _co = _sync(error=ApiException(status=404))
+    _check("[empty] listing failure (e.g. no CRD) is not a warning", (rc, warns), (0, []))
+    rc, warns, _co = _sync(error=ConnectionRefusedError("apiserver unreachable"))
+    _check("[empty] transport failure while listing never fails the sync", (rc, warns), (0, []))
+
+    root = os.path.join(os.path.dirname(__file__), "..")
+    ref = open(os.path.join(root, "docs", "reference.md"), encoding="utf-8").read()
+    vals = open(os.path.join(root, "charts", "kube-resource-updater", "values.yaml"), encoding="utf-8").read()
+    _check("[docs] reference: removing a namespace deletes its CRs on the next sync",
+           "Removing a namespace from the selection" in ref, True)
+    _check("[docs] reference: empty selection prunes nothing, on purpose",
+           "empty selection" in ref and "prunes nothing" in ref, True)
+    _check("[docs] values.yaml carries the same warning",
+           "Removing a namespace from the selection" in vals, True)
+
+
+def section_release_docs_consistency() -> None:
+    """The Install-from-Git examples pin the release that has the new keys, and the
+    CHANGELOG carries a prominent upgrade note for the crds.install default."""
+    _section("docs — release tag in the Git examples; crds.install upgrade note")
+
+    import re
+    root = os.path.join(os.path.dirname(__file__), "..")
+    readme = open(os.path.join(root, "README.md"), encoding="utf-8").read()
+    m = re.search(r"^## Install from Git\n(.*?)(?=^## )", readme, re.S | re.M)
+    sec = m.group(1) if m else ""
+    tags = set(re.findall(r"v\d+\.\d+\.\d+", sec))
+    _check("[tag] every example pins the same tag, v0.3.0 (0.2.0 has no includeNamespaces)", tags, {"v0.3.0"})
+    _check("[tag] the section says the keys need >= 0.3.0", ">= 0.3.0" in sec, True)
+
+    cl = open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8").read()
+    unreleased = cl.split("## 0.2.0")[0]
+    _check("[upgrade] the 0.3.0 entry opens with an Upgrade note",
+           "Upgrade note" in unreleased[:1500], True)
+    _check("[upgrade] names the opt-out (crds.install: false)", "crds.install: false" in unreleased, True)
+    _check("[upgrade] gives the adoption commands (annotate + label, Helm ownership)",
+           all(t in unreleased for t in (
+               "kubectl annotate crd resourceoverrides.kube-resource-updater.io",
+               "meta.helm.sh/release-name=", "meta.helm.sh/release-namespace=",
+               "kubectl label crd resourceoverrides.kube-resource-updater.io",
+               "app.kubernetes.io/managed-by=Helm")), True)
+    chart_readme = open(os.path.join(root, "charts", "kube-resource-updater", "README.md"),
+                        encoding="utf-8").read()
+    _check("[upgrade] the chart README repeats it next to crds.install",
+           "meta.helm.sh/release-name" in chart_readme, True)
+
+
+def section_prometheus_auth_headers() -> None:
+    """Prometheus request headers + bearer/basic auth, and the empty-tenant guard.
+
+    Multi-tenant backends answer 200 with an EMPTY result for a missing or
+    wrong tenant header, so the data-access sanity query must fail loudly
+    instead of letting the sync run on nothing.
+    """
+    _section("Prometheus — request headers, auth, empty-tenant guard")
+
+    import json as _json
+    import tempfile
+    import src.prometheus as _prom
+    from src.config import Config as _Config
+
+    def _resp(result=None, status=200, payload=None):
+        m = MagicMock()
+        m.status_code = status
+        m.ok = 200 <= status < 300
+        m.json.return_value = payload if payload is not None else {"data": {"result": result or []}}
+        m.raise_for_status.side_effect = (
+            None if m.ok else __import__("requests").HTTPError(f"HTTP {status}"))
+        return m
+
+    def _clear_caches():
+        for c in (_prom._cache, _prom._mem_cache, _prom._req_cpu_cache, _prom._req_mem_cache,
+                  _prom._restart_cache, _prom._sample_count_cache, _prom._scrape_interval_cache):
+            c.clear()
+        _prom._restart_status.clear()
+
+    # ── headers reach every Prometheus call ──────────────────────────────
+    _prom.configure_request_auth(headers={"X-Tenant-Id": "acme"})
+    _clear_caches()
+    seen: list[dict] = []
+
+    def _fake_get(url, params=None, timeout=None, **kw):
+        seen.append({"url": url, **kw})
+        if "/targets" in url:
+            return _resp(payload={"data": {"activeTargets": []}})
+        if "/status/buildinfo" in url:
+            return _resp(payload={"data": {"version": "2.50"}})
+        return _resp([{"value": [0, "5"]}])
+
+    with patch("src.prometheus.requests.get", side_effect=_fake_get):
+        u = "http://prom-hdr:9090"
+        _prom.detect_scrape_interval(u)
+        _prom.query_cpu_max_m(u, "ns", "c", "w", "7d", "15s")
+        _prom.query_memory_max_bytes(u, "ns", "c", "w", "7d")
+        _prom.query_cpu_request_m(u, "ns", "c", "w", 0.9, "3d")
+        _prom.query_mem_request_bytes(u, "ns", "c", "w", 0.9, "8d")
+        _prom.query_restart_count(u, "ns", "c", "w", "8d")
+        _prom.query_cpu_sample_count(u, "ns", "c", "w", "3d")
+        _prom.query_mem_sample_count(u, "ns", "c", "w", "8d")
+        _prom.check_connectivity(u)
+        _prom.check_data_access(u)
+    _check("[headers] every call carried headers (targets, status/config, 6 queries, buildinfo, sanity)",
+           len(seen) >= 12 and all(s.get("headers", {}).get("X-Tenant-Id") == "acme" for s in seen), True)
+    _check("[headers] scrape-interval detection sent the tenant header",
+           all(s.get("headers", {}).get("X-Tenant-Id") == "acme"
+               for s in seen if "/targets" in s["url"] or "/status/config" in s["url"]), True)
+
+    # ── bearer / basic ───────────────────────────────────────────────────
+    _prom.configure_request_auth(headers={"X-Tenant-Id": "acme"}, bearer_token="tok-123")
+    _clear_caches()
+    seen.clear()
+    with patch("src.prometheus.requests.get", side_effect=_fake_get):
+        _prom.query_memory_max_bytes("http://prom-bearer:9090", "ns", "c", "w", "7d")
+    h = seen[0].get("headers", {})
+    _check("[bearer] Authorization: Bearer <token> sent", h.get("Authorization"), "Bearer tok-123")
+    _check("[bearer] tenant header kept next to the token", h.get("X-Tenant-Id"), "acme")
+
+    _prom.configure_request_auth(basic_username="svc", basic_password="pw")
+    _clear_caches()
+    seen.clear()
+    with patch("src.prometheus.requests.get", side_effect=_fake_get):
+        _prom.query_memory_max_bytes("http://prom-basic:9090", "ns", "c", "w", "7d")
+    _check("[basic] requests auth tuple sent", seen[0].get("auth"), ("svc", "pw"))
+    _check("[basic] no Authorization header hand-built", "Authorization" in seen[0].get("headers", {}), False)
+
+    # ── nothing configured → no extra kwargs (unchanged wire behaviour) ──
+    _prom.configure_request_auth()
+    _clear_caches()
+    seen.clear()
+    with patch("src.prometheus.requests.get", side_effect=_fake_get):
+        _prom.query_memory_max_bytes("http://prom-plain:9090", "ns", "c", "w", "7d")
+    _check("[plain] no headers/auth kwargs when none configured",
+           ("headers" in seen[0], "auth" in seen[0]), (False, False))
+
+    # ── empty-tenant guard ───────────────────────────────────────────────
+    with patch("src.prometheus.requests.get", return_value=_resp([])):
+        ok, detail = _prom.check_data_access("http://prom-empty:9090")
+    _check("[tenant-guard] empty count(up) → not ok", ok, False)
+    _check("[tenant-guard] message names the tenant/auth cause",
+           "tenant" in detail.lower() and "no series" in detail.lower(), True)
+    with patch("src.prometheus.requests.get", return_value=_resp([{"value": [0, "12"]}])):
+        ok, detail = _prom.check_data_access("http://prom-ok:9090")
+    _check("[tenant-guard] non-empty count(up) → ok", ok, True)
+    with patch("src.prometheus.requests.get", return_value=_resp(status=401)):
+        ok, detail = _prom.check_data_access("http://prom-401:9090")
+    _check("[tenant-guard] HTTP 401 → not ok, names credentials", (ok, "401" in detail), (False, True))
+    with patch("src.prometheus.requests.get", side_effect=ConnectionError("refused")):
+        ok, detail = _prom.check_data_access("http://prom-down:9090")
+    _check("[tenant-guard] unreachable → not ok", (ok, "refused" in detail), (False, True))
+    with patch("src.prometheus.requests.get") as g:
+        ok, _d = _prom.check_data_access("http://prom-off:9090", query="")
+    _check("[tenant-guard] empty sanity query disables the check (no request)",
+           (ok, g.call_count), (True, 0))
+
+    def _conn(buildinfo_ok=True, result=None):
+        def _g(url, params=None, timeout=None, **kw):
+            if "/status/buildinfo" in url:
+                return _resp(payload={"data": {"version": "2.50"}})
+            return _resp(result if result is not None else [])
+        return _g
+    with patch("src.prometheus.requests.get", side_effect=_conn()):
+        st = _prom.check_connectivity("http://prom-conn:9090")
+    _check("[tenant-guard] check-prometheus: buildinfo OK but empty data → not OK",
+           st.startswith("OK"), False)
+    with patch("src.prometheus.requests.get", side_effect=_conn(result=[{"value": [0, "3"]}])):
+        st = _prom.check_connectivity("http://prom-conn:9090")
+    _check("[tenant-guard] check-prometheus: data present → OK", st.startswith("OK"), True)
+
+    import main as _main
+    cfg = _base_config()
+    cfg.prometheus_url = "http://prom-pf:9090"
+    with patch("src.prometheus.requests.get", return_value=_resp([])), patch("main.time.sleep"):
+        _check("[tenant-guard] sync preflight returns 1 on empty data", _main._prometheus_preflight(cfg), 1)
+    with patch("src.prometheus.requests.get", return_value=_resp([{"value": [0, "9"]}])):
+        _check("[tenant-guard] sync preflight returns 0 with data", _main._prometheus_preflight(cfg), 0)
+    import inspect as _inspect
+    _check("[tenant-guard] cmd_sync runs the preflight",
+           "_prometheus_preflight(" in _inspect.getsource(_main._cmd_sync), True)
+
+    # ── config: map + env (Secret-sourced) ───────────────────────────────
+    def _load(cm: str, env: dict) -> "_Config":
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write("config:\n  prometheusUrl: http://p:9090\n" + cm)
+            path = f.name
+        try:
+            with patch.dict(os.environ, env, clear=False):
+                return _Config.from_file(path)
+        finally:
+            os.unlink(path)
+
+    for k in ("PROMETHEUS_HEADERS", "PROMETHEUS_BEARER_TOKEN",
+              "PROMETHEUS_BASIC_AUTH_USERNAME", "PROMETHEUS_BASIC_AUTH_PASSWORD"):
+        os.environ.pop(k, None)
+    cfg = _load("  prometheusHeaders:\n    X-Tenant-Id: acme\n", {})
+    _check("[config] prometheusHeaders map parsed", cfg.prometheus_headers, {"X-Tenant-Id": "acme"})
+    _check("[config] sanity query defaults to a series the tool reads", cfg.prometheus_sanity_query,
+           "count(container_memory_working_set_bytes)")
+    cfg = _load("  prometheusHeaders:\n    X-Tenant-Id: acme\n",
+                {"PROMETHEUS_HEADERS": _json.dumps({"x-tenant-id": "globex", "X-Api-Key": "k"}),
+                 "PROMETHEUS_BEARER_TOKEN": "tok"})
+    _check("[config] env (Secret) headers override the ConfigMap ones case-insensitively",
+           {k.lower(): v for k, v in cfg.prometheus_headers.items()},
+           {"x-tenant-id": "globex", "x-api-key": "k"})
+    _check("[config] bearer token read from env", cfg.prometheus_bearer_token, "tok")
+    cfg = _load("  prometheusSanityQuery: ''\n", {})
+    _check("[config] empty prometheusSanityQuery honoured (guard off)", cfg.prometheus_sanity_query, "")
+    cfg = _load("", {"PROMETHEUS_HEADERS": "{not json"})
+    _check("[config] malformed PROMETHEUS_HEADERS → recorded, no crash", bool(cfg.prometheus_auth_errors), True)
+
+    def _exit(cfg):
+        try:
+            cfg.validate()
+            return None
+        except SystemExit as exc:
+            return exc.code
+
+    base = _base_config()
+    base.prometheus_url = "http://p:9090"
+    base.create_mr = False
+    base.git_token = "t"
+    base.cr_writeback = CrWritebackConfig(repo_url="https://x", path="overrides")
+    _check("[validate] plain header ok", (setattr(base, "prometheus_headers", {"X-Tenant-Id": "acme"}), _exit(base))[1], None)
+    base.prometheus_headers = {"Bad Name": "x"}
+    _check("[validate] invalid header name rejected", _exit(base), 2)
+    base.prometheus_headers = {"X-A": "a\r\nInjected: 1"}
+    _check("[validate] CR/LF in header value rejected", _exit(base), 2)
+    base.prometheus_headers = {"Authorization": "Bearer x"}
+    base.prometheus_bearer_token = "tok"
+    _check("[validate] Authorization header + bearer token is ambiguous", _exit(base), 2)
+    base.prometheus_headers = {}
+    base.prometheus_basic_username = "u"
+    base.prometheus_basic_password = "p"
+    _check("[validate] bearer + basic together rejected", _exit(base), 2)
+    base.prometheus_bearer_token = ""
+    base.prometheus_basic_username = ""
+    _check("[validate] basic password without username rejected", _exit(base), 2)
+    base.prometheus_basic_password = ""
+    base.prometheus_auth_errors = ["boom"]
+    _check("[validate] recorded parse error surfaces as exit(2)", _exit(base), 2)
+
+    # ── chart: Secret-backed credentials, plain tenant header ────────────
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable")
+        _prom.configure_request_auth()
+        return
+
+    def _cj(*sets):
+        cmd = [helm, "template", "kru", chart_dir,
+               "--set", "config.prometheusUrl=http://p:9090",
+               "--set", "config.writebackMode=direct",
+               "--show-only", "templates/cronjob.yaml"]
+        for kv in sets:
+            cmd += ["--set", kv]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    rc, out = _cj()
+    _check("[chart] default render ok, no PROMETHEUS_* env", (rc, "PROMETHEUS_" in out), (0, False))
+    rc, out = _cj("prometheus.existingSecret=prom-creds", "prometheus.bearerTokenKey=token",
+                  "prometheus.headersKey=headers")
+    _check("[chart] bearer token rendered as secretKeyRef",
+           "name: PROMETHEUS_BEARER_TOKEN" in out and "name: prom-creds" in out and "key: token" in out, True)
+    _check("[chart] headers JSON rendered as secretKeyRef",
+           "name: PROMETHEUS_HEADERS" in out and "key: headers" in out, True)
+    rc, out = _cj("prometheus.existingSecret=prom-creds", "prometheus.basicAuthUsernameKey=user",
+                  "prometheus.basicAuthPasswordKey=pass")
+    _check("[chart] basic auth username + password rendered as secretKeyRefs",
+           "name: PROMETHEUS_BASIC_AUTH_USERNAME" in out and "name: PROMETHEUS_BASIC_AUTH_PASSWORD" in out, True)
+    rc, _o = _cj("prometheus.bearerTokenKey=token")
+    _check("[chart] credential key without existingSecret fails the render", rc != 0, True)
+    rc, _o = _cj("prometheus.existingSecret=s", "prometheus.bearerTokenKey=t",
+                 "prometheus.basicAuthUsernameKey=u", "prometheus.basicAuthPasswordKey=p")
+    _check("[chart] bearer + basic together fails the render", rc != 0, True)
+    rc, _o = _cj("prometheus.existingSecret=s", "prometheus.basicAuthUsernameKey=u")
+    _check("[chart] basic username without password key fails the render", rc != 0, True)
+    r = subprocess.run([helm, "template", "kru", chart_dir,
+                        "--set", "config.prometheusUrl=http://p:9090", "--set", "config.writebackMode=direct",
+                        "--set", "config.prometheusHeaders.X-Tenant-Id=acme",
+                        "--show-only", "templates/configmap.yaml"], capture_output=True, text=True)
+    _check("[chart] plain tenant header lands in the ConfigMap",
+           "prometheusHeaders:" in r.stdout and "X-Tenant-Id: acme" in r.stdout, True)
+    _check("[chart] no credential value ever lands in the ConfigMap",
+           "PROMETHEUS_BEARER_TOKEN" in r.stdout, False)
+    _prom.configure_request_auth()
+
+
+def section_webhook_tls_existing_secret() -> None:
+    """webhook.tls.mode — `self` (in-process reconciler) vs `existingSecret`
+    (operator-provided kubernetes.io/tls Secret, caBundle from chart values).
+
+    In `existingSecret` mode the reconciler must never create/patch the Secret
+    nor patch a caBundle, the chart must drop Secret write permissions, and a
+    rotated Secret must reach the TLS server without a Secret read via the API.
+    """
+    _section("Webhook TLS — existingSecret mode (chart render + reconciler no-op + reload)")
+
+    import shutil
+    import subprocess
+    import tempfile
+    import time as _time
+
+    # ── chart ────────────────────────────────────────────────────────────
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    pem_b64 = base64.b64encode(
+        b"-----BEGIN CERTIFICATE-----\nMIIBqa\n-----END CERTIFICATE-----\n").decode()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable — chart asserts skipped")
+    else:
+        def _tpl(show: str, *sets):
+            cmd = [helm, "template", "kru", chart_dir,
+                   "--set", "config.prometheusUrl=http://p:9090",
+                   "--set", "config.writebackMode=direct",
+                   "--set", "webhook.enabled=true",
+                   "--show-only", show]
+            for kv in sets:
+                cmd += ["--set", kv]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            return r.returncode, r.stdout + r.stderr
+
+        ext = ["webhook.tls.mode=existingSecret", "webhook.tls.secretName=acme-webhook-tls",
+               f"webhook.tls.caBundle={pem_b64}", "webhook.validating.enabled=true"]
+
+        # default (self) — behaviour unchanged
+        rc, dep = _tpl("templates/webhook/deployment.yaml")
+        _check("[tls-self] default render ok", rc, 0)
+        _check("[tls-self] cert volume stays an emptyDir",
+               "- name: cert\n          emptyDir: {}" in dep, True)
+        _check("[tls-self] WEBHOOK_TLS_MODE=self injected",
+               'name: WEBHOOK_TLS_MODE\n              value: "self"' in dep, True)
+        rc, mwc = _tpl("templates/webhook/mutatingwebhookconfiguration.yaml")
+        _check("[tls-self] MWC renders no caBundle (reconciler owns it)", "caBundle" in mwc, False)
+        rc, rbac = _tpl("templates/webhook/rbac.yaml")
+        _check("[tls-self] webhook Role with Secret write verbs still rendered",
+               'resources: ["secrets"]' in rbac and '"create", "update", "patch"' in rbac, True)
+        _check("[tls-self] MWC patch rule still rendered",
+               "mutatingwebhookconfigurations" in rbac, True)
+
+        # existingSecret
+        rc, dep = _tpl("templates/webhook/deployment.yaml", *ext)
+        _check("[tls-ext] render ok", rc, 0)
+        _check("[tls-ext] cert volume is the operator's Secret",
+               "- name: cert\n          secret:\n            secretName: \"acme-webhook-tls\"" in dep, True)
+        _check("[tls-ext] cert volume mounted read-only",
+               "mountPath: /var/run/kube-resource-updater/cert\n              readOnly: true" in dep, True)
+        _check("[tls-ext] WEBHOOK_TLS_MODE=existingSecret injected",
+               'name: WEBHOOK_TLS_MODE\n              value: "existingSecret"' in dep, True)
+        _check("[tls-ext] reload interval injected", "WEBHOOK_TLS_RELOAD_INTERVAL_SECONDS" in dep, True)
+        _check("[tls-ext] no reconciler-only env (VWC name) in this mode", "WEBHOOK_VWC" in dep, False)
+        rc, mwc = _tpl("templates/webhook/mutatingwebhookconfiguration.yaml", *ext)
+        _check("[tls-ext] MWC caBundle comes from webhook.tls.caBundle", f'caBundle: "{pem_b64}"' in mwc, True)
+        rc, vwc = _tpl("templates/webhook/validatingwebhookconfiguration.yaml", *ext)
+        _check("[tls-ext] VWC caBundle comes from webhook.tls.caBundle", f'caBundle: "{pem_b64}"' in vwc, True)
+        rc, rbac = _tpl("templates/webhook/rbac.yaml", *ext)
+        _check("[tls-ext] RBAC render ok", rc, 0)
+        _check("[tls-ext] no Secret permission of any kind", "secrets" in rbac, False)
+        _check("[tls-ext] no Role / RoleBinding at all (nothing namespaced left to grant)",
+               "kind: Role\n" in rbac or "kind: RoleBinding" in rbac, False)
+        _check("[tls-ext] no admission-configuration patch rights",
+               "webhookconfigurations" in rbac, False)
+        _check("[tls-ext] CR watch rule kept", "resourceoverrides" in rbac, True)
+
+        # validation
+        rc, _o = _tpl("templates/webhook/deployment.yaml", "webhook.tls.mode=bogus")
+        _check("[tls-validate] unknown mode fails the render", rc != 0, True)
+        rc, o = _tpl("templates/webhook/deployment.yaml", "webhook.tls.mode=existingSecret",
+                     f"webhook.tls.caBundle={pem_b64}")
+        _check("[tls-validate] existingSecret without secretName fails", (rc != 0, "secretName" in o), (True, True))
+        rc, o = _tpl("templates/webhook/deployment.yaml", "webhook.tls.mode=existingSecret",
+                     "webhook.tls.secretName=s")
+        _check("[tls-validate] existingSecret without caBundle fails (apiserver would not trust it)",
+               (rc != 0, "caBundle" in o), (True, True))
+        rc, o = _tpl("templates/webhook/deployment.yaml", "webhook.tls.mode=existingSecret",
+                     "webhook.tls.secretName=s", "webhook.tls.caBundle=bm90LWEtcGVt")
+        _check("[tls-validate] caBundle that is not a base64 PEM certificate fails", rc != 0, True)
+        rc, o = _tpl("templates/webhook/deployment.yaml", "webhook.tls.secretName=s")
+        _check("[tls-validate] secretName with mode self fails (silently ignored otherwise)", rc != 0, True)
+        rc, o = _tpl("templates/webhook/deployment.yaml", f"webhook.tls.caBundle={pem_b64}")
+        _check("[tls-validate] tls.caBundle with mode self fails", rc != 0, True)
+
+    # ── reconciler ───────────────────────────────────────────────────────
+    try:
+        from src.webhook_cert import CertReconciler, _generate_cert
+    except ModuleNotFoundError as exc:
+        if exc.name == "cryptography":
+            print(f"  [{_SKIP}] cryptography not installed locally — reconciler asserts skipped")
+            return
+        raise
+
+    svc, ns = "kube-resource-updater-webhook", "kube-resource-updater"
+    mat = _generate_cert(svc, ns)
+    mat2 = _generate_cert(svc, ns)
+
+    def _write(d, m):
+        for name, data in (("tls.crt", m.cert_pem), ("tls.key", m.key_pem), ("ca.crt", m.ca_pem)):
+            with open(os.path.join(d, name), "wb") as fh:
+                fh.write(data)
+
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, mat)
+        core, adm = MagicMock(), MagicMock()
+        rec = CertReconciler(secret_name="s", namespace=ns, service_name=svc,
+                             webhook_configuration_name="mwc", validating_webhook_configuration_name="vwc",
+                             cert_dir=d, core_v1=core, admission_v1=adm, mode="existingSecret",
+                             reload_interval_seconds=0.05)
+        rec.run_once_blocking()
+        _check("[recon-ext] bootstrap makes no Secret API call at all", core.method_calls, [])
+        _check("[recon-ext] bootstrap makes no admission-configuration API call at all", adm.method_calls, [])
+        with open(os.path.join(d, "tls.crt"), "rb") as fh:
+            _check("[recon-ext] mounted cert left untouched", fh.read(), mat.cert_pem)
+
+        # background loop: still no API traffic, never exits the process on a healthy cert
+        with patch("src.webhook_cert.os._exit") as ex:
+            rec.start()
+            _time.sleep(0.3)
+            rec.stop()
+        _check("[recon-ext] watch loop makes no API call", (core.method_calls, adm.method_calls), ([], []))
+        _check("[recon-ext] watch loop never exits the process on a healthy cert", ex.call_count, 0)
+
+        # near-expiry cert: log only — the external issuer owns renewal
+        import datetime as _dt
+        from src import webhook_cert as _wc
+        soon = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(days=3)
+        with patch.object(_wc, "_cert_expiry", return_value=soon), patch("src.webhook_cert.os._exit") as ex:
+            rec._check_external()
+        _check("[recon-ext] near-expiry cert does not regenerate or exit",
+               (ex.call_count, core.method_calls, adm.method_calls), (0, [], []))
+
+    # missing / invalid files fail loudly at bootstrap
+    with tempfile.TemporaryDirectory() as d:
+        rec = CertReconciler(secret_name="s", namespace=ns, service_name=svc, webhook_configuration_name="m",
+                             cert_dir=d, core_v1=MagicMock(), admission_v1=MagicMock(), mode="existingSecret")
+        try:
+            rec.run_once_blocking()
+            raised = False
+        except RuntimeError as exc:
+            raised = "tls.crt" in str(exc)
+        _check("[recon-ext] missing mounted cert → RuntimeError naming the file", raised, True)
+    try:
+        CertReconciler(secret_name="s", namespace=ns, service_name=svc, webhook_configuration_name="m",
+                       cert_dir="/x", core_v1=MagicMock(), admission_v1=MagicMock(), mode="bogus")
+        raised = False
+    except ValueError:
+        raised = True
+    _check("[recon] unknown mode rejected", raised, True)
+
+    # self mode still creates the Secret when it is missing (default behaviour preserved)
+    from kubernetes.client.rest import ApiException
+    with tempfile.TemporaryDirectory() as d:
+        core, adm = MagicMock(), MagicMock()
+        core.read_namespaced_secret.side_effect = ApiException(status=404)
+        core.replace_namespaced_secret.side_effect = ApiException(status=404)
+        adm.read_mutating_webhook_configuration.return_value = MagicMock(webhooks=[])
+        rec = CertReconciler(secret_name="s", namespace=ns, service_name=svc, webhook_configuration_name="mwc",
+                             cert_dir=d, core_v1=core, admission_v1=adm)
+        rec.run_once_blocking()
+        _check("[recon-self] default mode still creates the Secret", core.create_namespaced_secret.call_count, 1)
+
+    # ── hot reload of a rotated mounted cert (no restart, no API) ────────
+    import socket
+    import ssl as _ssl
+    import threading
+    from cryptography import x509
+
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, mat)
+        ctx = _ssl.create_default_context(_ssl.Purpose.CLIENT_AUTH)
+        ctx.load_cert_chain(os.path.join(d, "tls.crt"), os.path.join(d, "tls.key"))
+        rec = CertReconciler(secret_name="s", namespace=ns, service_name=svc, webhook_configuration_name="m",
+                             cert_dir=d, core_v1=MagicMock(), admission_v1=MagicMock(), mode="existingSecret")
+        rec.run_once_blocking()
+        rec.attach_ssl_context(ctx)
+
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+        stop = threading.Event()
+
+        def _accept():
+            srv.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    conn, _a = srv.accept()
+                except OSError:
+                    continue
+                try:
+                    ctx.wrap_socket(conn, server_side=True).close()
+                except OSError:
+                    pass
+        t = threading.Thread(target=_accept, daemon=True)
+        t.start()
+
+        def _served_serial():
+            cctx = _ssl.create_default_context()
+            cctx.check_hostname = False
+            cctx.verify_mode = _ssl.CERT_NONE
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+                with cctx.wrap_socket(raw, server_hostname=svc) as s:
+                    return x509.load_der_x509_certificate(s.getpeercert(binary_form=True)).serial_number
+
+        serial1 = x509.load_pem_x509_certificate(mat.cert_pem).serial_number
+        serial2 = x509.load_pem_x509_certificate(mat2.cert_pem).serial_number
+        _check("[reload] initial cert served", _served_serial(), serial1)
+        _check("[reload] unchanged files → no reload", rec._check_external(), False)
+        _write(d, mat2)
+        _check("[reload] rotated files detected and reloaded", rec._check_external(), True)
+        _check("[reload] live TLS context now serves the rotated cert", _served_serial(), serial2)
+        # half-rotated pair (cert from one issuance, key from another) must not break serving
+        with open(os.path.join(d, "tls.key"), "wb") as fh:
+            fh.write(mat.key_pem)
+        _check("[reload] mismatched key pair is rejected, old cert keeps serving",
+               (rec._check_external(), _served_serial()), (False, serial2))
+        stop.set()
+        t.join(timeout=2)
+        srv.close()
+
+
+def section_limit_policy() -> None:
+    """`limitPolicy: compute | raiseLimitsIfNeeded | keepLimits` (per resource).
+
+    Motivation: runtimes that size themselves from the container limit at
+    render time (JVM heap from the memory limit) and admission policies that
+    require limits >= requests. Invariants checked end to end through the real
+    admission patch builder: a limit present in the pod template survives
+    (unless emitCpuLimits=false drops CPU) and limit >= request on every
+    container.
+    """
+    _section("limitPolicy — compute | raiseLimitsIfNeeded | keepLimits")
+
+    import copy as _copy
+    from types import SimpleNamespace
+    from src.config import ResourceConfig as _RC
+    from src.overrides import parse_annotations
+    from src.webhook_cache import ContainerOverride, ResourceOverride
+    from src.webhook_patch import build_patches
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback import _parse_cpu_m, _parse_memory_bytes
+    from src.writeback_webhook import OomEvent, _build_containers_payload
+
+    P = "kube-resource-updater."
+    M = 1024 * 1024
+
+    # ── config / annotations ─────────────────────────────────────────────
+    d = _RC()
+    _check("[default] limitPolicy defaults to compute (current behaviour)", d.limit_policy, "compute")
+    _check("[default] effective cpu/memory policy inherit the generic one",
+           (d.effective_cpu_limit_policy, d.effective_memory_limit_policy), ("compute", "compute"))
+    _check("[default] limitRaiseRatio defaults to 1.0", d.limit_raise_ratio, 1.0)
+    rc = _RC.from_dict({"limitPolicy": "keepLimits", "memoryLimitPolicy": "raiseLimitsIfNeeded",
+                        "limitRaiseRatio": "1.25"})
+    _check("[config] generic + per-resource policy parsed",
+           (rc.effective_cpu_limit_policy, rc.effective_memory_limit_policy, rc.limit_raise_ratio),
+           ("keepLimits", "raiseLimitsIfNeeded", 1.25))
+    _check("[config] env fallback parsed",
+           (lambda: (os.environ.__setitem__("LIMIT_POLICY", "keepLimits"),
+                     _RC.from_env().limit_policy,
+                     os.environ.pop("LIMIT_POLICY"))[1])(), "keepLimits")
+
+    base = _base_config()
+    eff = resolve_for_workload(base, {P + "limitPolicy": "keepLimits"}, {}).resource
+    _check("[hier] namespace limitPolicy applies to both resources",
+           (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("keepLimits", "keepLimits"))
+    eff = resolve_for_workload(base, {P + "limitPolicy": "keepLimits"},
+                               {P + "memoryLimitPolicy": "compute"}).resource
+    _check("[hier] workload per-resource key overrides the namespace generic key",
+           (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("keepLimits", "compute"))
+    helm = _base_config()
+    helm.resource.cpu_limit_policy = "keepLimits"
+    eff = resolve_for_workload(helm, {}, {P + "limitPolicy": "compute"}).resource
+    _check("[hier] a generic annotation replaces a helm per-resource value (hierarchy holds)",
+           (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("compute", "compute"))
+    eff = resolve_for_workload(base, {P + "memoryLimitPolicy": "keepLimits", P + "cpuLimitPolicy": "keepLimits"},
+                               {P + "limitPolicy": "compute"}).resource
+    _check("[hier] a workload generic limitPolicy resets the NAMESPACE per-resource policies too (specific layer wins)",
+           (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("compute", "compute"))
+    eff = resolve_for_workload(base, {P + "memoryLimitPolicy": "keepLimits", P + "cpuLimitPolicy": "keepLimits"},
+                               {P + "limitPolicy": "raiseLimitsIfNeeded", P + "cpuLimitPolicy": "compute"}).resource
+    _check("[hier] ... but a per-resource key in the same workload layer still beats its generic key",
+           (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("compute", "raiseLimitsIfNeeded"))
+    eff = resolve_for_workload(base, {P + "limitPolicy": "keepLimits"}, {P + "cpuLimitPolicy": "compute"}).resource
+    _check("[hier] a workload per-resource key still overrides a namespace generic one",
+           (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("compute", "keepLimits"))
+    eff = resolve_for_workload(base, {}, {P + "limitRaiseRatio": "2"}).resource
+    _check("[hier] limitRaiseRatio annotation", eff.limit_raise_ratio, 2.0)
+    parsed = parse_annotations({P + "limitPolicy": "bogus", P + "cpuLimitPolicy": "KEEPLIMITS",
+                                P + "memoryLimitPolicy": "", P + "limitRaiseRatio": "abc"},
+                               scope="workload")
+    _check("[annotation] unknown policy / empty / non-numeric ratio dropped (warning), valid kept",
+           parsed, {"cpuLimitPolicy": "keepLimits"})
+    eff = resolve_for_workload(base, {}, {P + "limitPolicy": "bogus"}).resource
+    _check("[annotation] a bad annotation leaves the inherited policy in force",
+           eff.effective_memory_limit_policy, "compute")
+
+    def _exit(rc_):
+        cfg_ = _base_config()
+        cfg_.create_mr = False
+        cfg_.prometheus_url = "http://prom:9090"
+        cfg_.resource = rc_
+        try:
+            cfg_.validate()
+            return None
+        except SystemExit as exc:
+            return exc.code
+    _check("[validate] unknown limitPolicy rejected", _exit(_RC(limit_policy="bogus")), 2)
+    _check("[validate] unknown per-resource policy rejected", _exit(_RC(cpu_limit_policy="nope")), 2)
+    _check("[validate] limitRaiseRatio < 1 rejected (would leave limit < request)",
+           _exit(_RC(limit_raise_ratio=0.9)), 2)
+    _check("[validate] valid policy accepted", _exit(_RC(limit_policy="keepLimits", limit_raise_ratio=1.5)), None)
+
+    # ── payload ──────────────────────────────────────────────────────────
+    def _cfg(**kw):
+        c = _base_config()
+        c.prometheus_url = "http://prom:9090"
+        for k, v in kw.items():
+            if hasattr(c.resource, k):
+                setattr(c.resource, k, v)
+            else:
+                setattr(c, k, v)
+        return c
+
+    def _rec(template=None):
+        return _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                     containers=[_CRec(container_name="app", template_resources=template or {})])
+
+    def _build(cfg, template=None, live=None, events=None, prom=None, state_extra=None):
+        prom = prom or SimpleNamespace(cpu_request_m=200, memory_request_bytes=128 * M,
+                                       cpu_limit_m=800, memory_limit_bytes=384 * M)
+        state = dict(state_extra or {})
+        if live is not None:
+            state["containers"] = {"app": live}
+        with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", return_value=prom):
+            payload, ann, _h = _build_containers_payload(
+                _rec(template), cfg, oom_state=state or None, oom_events=events or {},
+                oom_eligible=True, health_gate_enabled=False)
+        return payload, ann
+
+    def _admit(template, payload):
+        """Run the CR through the real patch builder on a pod with `template`; return final resources."""
+        pod = {"metadata": {"namespace": "ns", "annotations": {"a": "b"}},
+               "spec": {"containers": [{"name": "app", "resources": _copy.deepcopy(template)}]}}
+        if not template:
+            pod["spec"]["containers"][0].pop("resources")
+        ro = ResourceOverride(
+            namespace="ns", name="api", selector_match_labels={},
+            containers=tuple(ContainerOverride(name=e["name"], requests=e.get("requests", {}),
+                                               limits=e.get("limits", {}), limits_set="limits" in e)
+                             for e in payload))
+        res = pod["spec"]["containers"][0].setdefault("resources", {})
+        for op in build_patches(pod, [ro]):
+            if not op.path.startswith("/spec/containers/0/resources"):
+                continue
+            rest = op.path[len("/spec/containers/0/resources"):].strip("/")
+            if rest == "":
+                res.clear()
+                res.update(op.value)
+            elif op.op == "remove":
+                res.pop(rest, None)
+            else:
+                res[rest] = op.value
+        return res
+
+    def _ge(lim, req, key):
+        parse = _parse_cpu_m if key == "cpu" else _parse_memory_bytes
+        return parse(lim) >= parse(req)
+
+    T = {"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "500m", "memory": "256Mi"}}
+
+    # compute (default) is unchanged
+    p, _a = _build(_cfg(), T)
+    _check("[compute] default emits the Prometheus-computed limits",
+           p[0]["limits"], {"cpu": "800m", "memory": "384Mi"})
+
+    # keepLimits
+    p, _a = _build(_cfg(limit_policy="keepLimits"), T)
+    _check("[keep] no limits emitted at all (pod keeps its template limits)", "limits" in p[0], False)
+    _check("[keep] requests still computed", p[0]["requests"], {"cpu": "200m", "memory": "128Mi"})
+    _check("[keep] admitted pod still has the template limits", _admit(T, p)["limits"], T["limits"])
+    big = SimpleNamespace(cpu_request_m=900, memory_request_bytes=512 * M, cpu_limit_m=2000, memory_limit_bytes=1024 * M)
+    p, _a = _build(_cfg(limit_policy="keepLimits"), T, prom=big)
+    _check("[keep] request above the template limit is clamped to it (cpu + memory)",
+           p[0]["requests"], {"cpu": "500m", "memory": "256Mi"})
+    _check("[keep] clamped request keeps limit >= request after admission",
+           all(_ge(_admit(T, p)["limits"][k], p[0]["requests"][k], k) for k in ("cpu", "memory")), True)
+    p, _a = _build(_cfg(limit_policy="keepLimits"), {}, prom=big)
+    _check("[keep] template without limits: nothing emitted, nothing to clamp against",
+           ("limits" in p[0], p[0]["requests"]), (False, {"cpu": "900m", "memory": "512Mi"}))
+    p, _a = _build(_cfg(limit_policy="keepLimits"), {"limits": {"memory": "256Mi"}}, prom=big)
+    _check("[keep] only the resource that has a template limit is clamped",
+           p[0]["requests"], {"cpu": "900m", "memory": "256Mi"})
+    p, _a = _build(_cfg(limit_policy="keepLimits", min_memory_request_mi=512), T, prom=big)
+    _check("[keep] the limit clamp wins over a request floor (request > limit would be rejected)",
+           p[0]["requests"]["memory"], "256Mi")
+    live_hi = {"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "4", "memory": "2Gi"}}
+    p, _a = _build(_cfg(limit_policy="keepLimits", grow_only=True), T, live=live_hi)
+    _check("[keep] growOnly cannot resurrect a larger live CR limit", "limits" in p[0], False)
+    p, _a = _build(_cfg(limit_policy="keepLimits", max_change_percent=10), T, live=live_hi)
+    _check("[keep] maxChangePercent still caps the request, limit untouched",
+           ("limits" in p[0], p[0]["requests"]["memory"]), (False, "70Mi"))
+
+    # mixed resources: pin the kept limit, otherwise the webhook's whole-subtree replace would drop it
+    p, _a = _build(_cfg(memory_limit_policy="keepLimits"), T)
+    _check("[mixed] cpu computed + memory kept: memory limit pinned to the template value",
+           p[0]["limits"], {"cpu": "800m", "memory": "256Mi"})
+    _check("[mixed] admitted pod keeps its template memory limit",
+           _admit(T, p)["limits"]["memory"], "256Mi")
+    p, _a = _build(_cfg(cpu_limit_policy="keepLimits"), T)
+    _check("[mixed] cpu kept + memory computed: cpu limit pinned",
+           p[0]["limits"], {"cpu": "500m", "memory": "384Mi"})
+
+    # raiseLimitsIfNeeded
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), T)
+    _check("[raise] request below the limit: limit left alone (nothing emitted)",
+           "limits" in p[0], False)
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), T, prom=big)
+    _check("[raise] request above the limit: limit raised to the request (ratio 1.0)",
+           p[0]["limits"], {"cpu": "900m", "memory": "512Mi"})
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded", limit_raise_ratio=1.5), T, prom=big)
+    _check("[raise] configurable ratio: limit = request x 1.5",
+           p[0]["limits"], {"cpu": "1350m", "memory": "768Mi"})
+    only_mem = SimpleNamespace(cpu_request_m=200, memory_request_bytes=512 * M, cpu_limit_m=800, memory_limit_bytes=384 * M)
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), T, prom=only_mem)
+    _check("[raise] only the resource whose request exceeds its limit is raised (cpu limit pinned)",
+           p[0]["limits"], {"cpu": "500m", "memory": "512Mi"})
+    live_lim = {"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "1", "memory": "300Mi"}}
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), T, live=live_lim)
+    _check("[raise] the pod TEMPLATE limit is the base, not the live CR's: limits return to the template",
+           "limits" in p[0], False)
+    _check("[raise] admitted pod gets the template limits back",
+           _admit(T, p)["limits"], T["limits"])
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), T, live=live_lim, prom=big)
+    _check("[raise] request above the template limit: raised to the request regardless of the live CR",
+           p[0]["limits"], {"cpu": "900m", "memory": "512Mi"})
+    big_t = {"requests": {"memory": "64Mi"}, "limits": {"memory": "4Gi"}}
+    live_c = {"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "400m", "memory": "1200Mi"}}
+    p, _a = _build(_cfg(memory_limit_policy="raiseLimitsIfNeeded", cpu_limit_policy="keepLimits"), big_t, live=live_c)
+    _check("[raise] switching from compute: template 4Gi + live CR 1200Mi -> back to 4Gi (no limits emitted)",
+           "limits" in p[0], False)
+    _check("[raise] ... and the admitted pod runs with the template's 4Gi",
+           _admit(big_t, p).get("limits", {}).get("memory"), "4Gi")
+    p, _a = _build(_cfg(memory_limit_policy="raiseLimitsIfNeeded"), big_t, live=live_c,
+                   prom=SimpleNamespace(cpu_request_m=200, memory_request_bytes=5 * 1024 * M,
+                                        cpu_limit_m=800, memory_limit_bytes=384 * M))
+    _check("[raise] request 5Gi > template 4Gi: raised to the request; the next sync derives it again from the template",
+           p[0]["limits"]["memory"], "5Gi")
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), {}, prom=big)
+    _check("[raise] no limit anywhere: none invented", "limits" in p[0], False)
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded", limit_raise_ratio=2, max_memory_limit_mi=600), T, prom=big)
+    _check("[raise] ratio is trimmed by maxMemoryLimitMi but never below the request",
+           p[0]["limits"]["memory"], "600Mi")
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded", max_memory_limit_mi=400), T, prom=big)
+    # The max* ceiling is a hard invariant (step 5 runs before the policy
+    # assert): it lowers the request to the clamped limit instead of letting
+    # the raised limit climb past it, and limit >= request still holds.
+    _check("[raise] a limit ceiling below the request wins: request lowered to it, limit >= request",
+           (p[0]["requests"]["memory"], p[0]["limits"]["memory"]), ("400Mi", "400Mi"))
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded", shrink_only=True), T, prom=big,
+                   live={"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "500m", "memory": "256Mi"}})
+    _check("[raise] shrinkOnly cannot leave limit < request (the invariant wins)",
+           _ge(p[0].get("limits", {}).get("memory", "256Mi"), p[0]["requests"]["memory"], "memory"), True)
+
+    # emitCpuLimits interplay
+    p, _a = _build(_cfg(limit_policy="keepLimits", emit_cpu_limits=False), T)
+    _check("[emitCpu] keepLimits + emitCpuLimits=false: cpu limit dropped, memory limit pinned",
+           p[0]["limits"], {"memory": "256Mi"})
+    _check("[emitCpu] admitted pod: memory limit kept, cpu limit gone",
+           _admit(T, p)["limits"], {"memory": "256Mi"})
+    p, _a = _build(_cfg(limit_policy="keepLimits", emit_cpu_limits=False), {"limits": {"cpu": "500m"}})
+    _check("[emitCpu] only a cpu template limit: explicit empty limits removes it", p[0]["limits"], {})
+    p, _a = _build(_cfg(cpu_limit_policy="raiseLimitsIfNeeded", emit_cpu_limits=False), T, prom=big)
+    _check("[emitCpu] emitCpuLimits=false wins over a cpu policy; memory policy compute untouched",
+           p[0]["limits"], {"memory": "1Gi"})
+    p, _a = _build(_cfg(limit_policy="keepLimits", emit_cpu_limits=False), T, prom=big)
+    _check("[emitCpu] no cpu clamp when no cpu limit will be in force (memory still clamped)",
+           p[0]["requests"], {"cpu": "900m", "memory": "256Mi"})
+
+    # OOM interplay: the bump still raises the memory limit — that is the point
+    trap = OomEvent(namespace="ns", workload_name="api", container="app",
+                    finished_at="2026-01-01T00:00:00Z", trap_limit_bytes=256 * M)
+    for pol in ("keepLimits", "raiseLimitsIfNeeded"):
+        p, ann = _build(_cfg(limit_policy=pol), T, events={"app": trap})
+        _check(f"[oom/{pol}] fresh OOM raises the memory limit to trap x oomBumpFactor",
+               p[0]["limits"]["memory"], "384Mi")
+        _check(f"[oom/{pol}] cpu limit still pinned to the template", p[0]["limits"]["cpu"], "500m")
+        _check(f"[oom/{pol}] floor annotation recorded",
+               ann.get("kube-resource-updater.io/oom-floor.app"), "384Mi")
+        _check(f"[oom/{pol}] limit >= request after admission",
+               all(_ge(_admit(T, p)["limits"][k], p[0]["requests"][k], k) for k in ("cpu", "memory")), True)
+        sticky = {"floor": {"app": 384 * M}, "last_event": {"app": "2026-01-01T00:00:00Z"},
+                  "containers": {"app": {"requests": p[0]["requests"], "limits": p[0]["limits"]}}}
+        p2, _a = _build(_cfg(limit_policy=pol), T, state_extra=sticky)
+        _check(f"[oom/{pol}] sticky floor keeps the bumped memory limit on later syncs",
+               p2[0]["limits"]["memory"], "384Mi")
+    p, _a = _build(_cfg(limit_policy="keepLimits"), T, events={"app": trap}, prom=big)
+    _check("[oom/keep] request clamp follows the bumped limit, not the template's",
+           _parse_memory_bytes(p[0]["requests"]["memory"]) <= _parse_memory_bytes(p[0]["limits"]["memory"]), True)
+    p, ann = _build(_cfg(limit_policy="keepLimits", shrink_only=True), T, events={"app": trap},
+                    live={"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "500m", "memory": "256Mi"}})
+    _check("[oom/keep] shrinkOnly still suppresses the bump (existing precedence kept)",
+           "kube-resource-updater.io/oom-floor.app" in ann, False)
+
+    # ── invariants over the whole matrix, end to end through admission ───
+    bad = []
+    for pol in ("compute", "keepLimits", "raiseLimitsIfNeeded"):
+        for emit_cpu in (True, False):
+            for tmpl in (T, {}, {"limits": {"memory": "256Mi"}}, {"limits": {"cpu": "500m"}}):
+                for pr in (None, big):
+                    for ev in (None, trap):
+                        for mn in (0, 300):
+                            cfg = _cfg(limit_policy=pol, emit_cpu_limits=emit_cpu, min_memory_request_mi=mn)
+                            payload, _a = _build(cfg, tmpl, prom=pr, events={"app": ev} if ev else None)
+                            if not payload:
+                                continue
+                            res = _admit(tmpl, payload)
+                            lim, req = res.get("limits", {}), res.get("requests", {})
+                            for k in ("cpu", "memory"):
+                                if lim.get(k) and req.get(k) and not _ge(lim[k], req[k], k):
+                                    bad.append(("lim<req", pol, emit_cpu, k, lim, req))
+                                if pol != "compute" and (tmpl.get("limits") or {}).get(k) and not lim.get(k) \
+                                        and not (k == "cpu" and not emit_cpu):
+                                    bad.append(("template limit lost", pol, emit_cpu, k, lim))
+    _check("[invariants] limit >= request and template limits preserved over policy x emitCpu x template x oom x floor",
+           bad[:3], [])
+
+    # ── chart ────────────────────────────────────────────────────────────
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if helm and os.path.isdir(chart_dir):
+        def _cm(*sets):
+            cmd = [helm, "template", "kru", chart_dir, "--set", "config.prometheusUrl=http://p:9090",
+                   "--set", "config.writebackMode=direct", "--show-only", "templates/configmap.yaml"]
+            for kv in sets:
+                cmd += ["--set", kv]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            return r.returncode, r.stdout + r.stderr
+        rc_, out = _cm()
+        _check("[chart] default renders limitPolicy: compute", (rc_, "limitPolicy: compute" in out), (0, True))
+        rc_, out = _cm("config.limitPolicy=keepLimits", "config.memoryLimitPolicy=raiseLimitsIfNeeded",
+                       "config.limitRaiseRatio=1.5")
+        _check("[chart] policies and ratio reach the ConfigMap",
+               ("limitPolicy: keepLimits" in out, "memoryLimitPolicy: raiseLimitsIfNeeded" in out,
+                "limitRaiseRatio: \"1.5\"" in out), (True, True, True))
+        rc_, _o = _cm("config.limitPolicy=bogus")
+        _check("[chart] unknown policy rejected by the schema", rc_ != 0, True)
+        rc_, _o = _cm("config.cpuLimitPolicy=bogus")
+        _check("[chart] unknown per-resource policy rejected by the schema", rc_ != 0, True)
+        with open(os.path.join(chart_dir, "values.yaml"), encoding="utf-8") as fh:
+            _vals = fh.read()
+        _check("[chart] values.yaml documents @param config.limitPolicy", "@param config.limitPolicy " in _vals, True)
+
+
+def _run_cmd_sync(cfg, *, write_back=None, preflight=0):
+    """Drive main.cmd_sync end to end against fakes; returns (rc, write-back kwargs)."""
+    import argparse as _ap
+    import main as _main
+    from types import SimpleNamespace as _NsT
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                containers=[_CRec(container_name="app")])
+    captured: dict = {}
+    with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=preflight) as pf, \
+         patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns", annotations={})]), \
+         patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
+         patch("src.writeback_webhook.fetch_oom_state", return_value={}), \
+         patch("src.writeback_webhook.detect_oom_events", return_value={}), \
+         patch("main.write_back_webhook_all",
+               side_effect=write_back or (lambda **kw: captured.update(kw))):
+        mock_cfg_cls.load.return_value = cfg
+        rc = _main.cmd_sync(_ap.Namespace(mr=None))
+    return rc, captured, pf
+
+
+def _direct_cfg():
+    c = _base_config()
+    c.create_mr = False
+    c.writeback_mode = "direct"
+    c.prometheus_url = "http://prom:9090"
+    return c
+
+
+def section_review_fix_1_ratio_and_workload_isolation() -> None:
+    """Review fix 1: a hostile limitRaiseRatio cannot crash the sync, and any
+    single workload's failure is isolated (logged, skipped, counted)."""
+    _section("Review fix 1 — limitRaiseRatio hardening + per-workload error isolation")
+
+    from types import SimpleNamespace
+    from src.limit_policy import apply_limit_policy
+    from src.overrides import parse_annotations
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback import ResourceBounds
+    import src.writeback_webhook as _wb
+
+    P = "kube-resource-updater."
+    for bad in ("nan", "inf", "-inf", "1e9", "0.5", "-1", "abc", "11"):
+        _check(f"[ratio-annotation] {bad!r} rejected (warn + ignore)",
+               parse_annotations({P + "limitRaiseRatio": bad}, scope="workload"), {})
+    _check("[ratio-annotation] 1.5 accepted",
+           parse_annotations({P + "limitRaiseRatio": "1.5"}, scope="workload"), {"limitRaiseRatio": 1.5})
+
+    M = 1024 * 1024
+    for ratio, want in ((float("nan"), "300Mi"), (float("inf"), "3000Mi"), (1e9, "3000Mi"), (0.1, "300Mi")):
+        try:
+            out, _p, _n = apply_limit_policy(
+                {"requests": {"memory": "300Mi"}}, cpu_policy="compute", memory_policy="raiseLimitsIfNeeded",
+                raise_ratio=ratio, live=None, template={"limits": {"memory": "256Mi"}}, bounds=ResourceBounds())
+            got = out["limits"]["memory"]
+        except Exception as exc:  # noqa: BLE001
+            got = f"raised {type(exc).__name__}"
+        _check(f"[ratio-clamp] apply_limit_policy(ratio={ratio}) stays finite and sane", got, want)
+
+    # ── per-workload isolation ───────────────────────────────────────────
+    def _rec(name):
+        return _WRec(name=name, namespace="ns", target_kind="Deployment", target_name=name,
+                     containers=[_CRec(container_name="app")])
+    cfg = _base_config()
+    cfg.prometheus_url = "http://prom:9090"
+    real = _wb._build_containers_payload
+
+    def _flaky(rec, *a, **kw):
+        if rec.target_name == "boom":
+            raise ValueError("synthetic failure")
+        return [{"name": "app", "requests": {"cpu": "10m"}}], {}, {}
+    _wb.reset_workload_build_errors()
+    with patch("src.writeback_webhook._build_containers_payload", side_effect=_flaky):
+        entries, _held = _wb._build_entries([(_rec("boom"), cfg), (_rec("fine"), cfg)])
+    by_name = {e.cr_name: e for e in entries}
+    _check("[isolation] the healthy workload still gets its entry", "fine" in by_name and not by_name["fine"].dry_run, True)
+    _check("[isolation] the failing workload yields a placeholder that preserves its committed CR",
+           ("boom" in by_name, by_name.get("boom") and by_name["boom"].dry_run), (True, True))
+    _check("[isolation] the failure is counted", _wb.workload_build_errors(), [("ns", "boom")])
+    del real
+
+    # a real hostile config value through the real builder: no exception escapes
+    hostile = _base_config()
+    hostile.prometheus_url = "http://prom:9090"
+    hostile.resource.limit_policy = "raiseLimitsIfNeeded"
+    hostile.resource.limit_raise_ratio = float("nan")
+    r2 = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+               containers=[_CRec(container_name="app",
+                                 template_resources={"limits": {"memory": "256Mi"}})])
+    prom = SimpleNamespace(cpu_request_m=200, memory_request_bytes=512 * M, cpu_limit_m=800, memory_limit_bytes=1024 * M)
+    _wb.reset_workload_build_errors()
+    with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", return_value=prom):
+        entries, _h = _wb._build_entries([(r2, hostile)])
+    _check("[isolation] NaN ratio reaching the builder no longer aborts (clamped)",
+           (len(entries), _wb.workload_build_errors()), (1, []))
+
+    # ── cmd_sync: errors → exit 1 but the run completes ──────────────────
+    def _wb_with_error(**kw):
+        _wb._WORKLOAD_BUILD_ERRORS.append(("ns", "api"))
+        return [("https://x/pull/1", ["ns"])]
+    rc, _cap, _pf = _run_cmd_sync(_direct_cfg(), write_back=_wb_with_error)
+    _check("[isolation] a workload error makes the sync exit 1 after finishing the run", rc, 1)
+    rc, _cap, _pf = _run_cmd_sync(_direct_cfg(), write_back=lambda **kw: [("https://x/pull/1", ["ns"])])
+    _check("[isolation] a clean run still exits 0", rc, 0)
+
+
+def section_review_fix_2_oom_bump_alignment() -> None:
+    """Review fix 2: an OOM bump target that is not a whole number of Mi must
+    still take effect under every limit policy (it was silently dropped)."""
+    _section("Review fix 2 — OOM bump target rounded up to a whole Mi")
+
+    from types import SimpleNamespace
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback import _parse_memory_bytes
+    from src.writeback_webhook import OomEvent, _build_containers_payload
+
+    M = 1024 * 1024
+    for tmpl_mem in ("512M", "2G"):
+        trap_b = _parse_memory_bytes(tmpl_mem)
+        raw_target = int(trap_b * 1.5)
+        rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                    containers=[_CRec(container_name="app",
+                                      template_resources={"limits": {"memory": tmpl_mem}})])
+        ev = OomEvent(namespace="ns", workload_name="api", container="app",
+                      finished_at="2026-01-01T00:00:00Z", trap_limit_bytes=trap_b)
+        prom = SimpleNamespace(cpu_request_m=100, memory_request_bytes=64 * M, cpu_limit_m=200,
+                               memory_limit_bytes=128 * M)
+        for pol in ("compute", "keepLimits", "raiseLimitsIfNeeded"):
+            cfg = _base_config()
+            cfg.prometheus_url = "http://prom:9090"
+            cfg.resource.limit_policy = pol
+            with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", return_value=prom):
+                payload, ann, _h = _build_containers_payload(
+                    rec, cfg, oom_state=None, oom_events={"app": ev}, oom_eligible=True,
+                    health_gate_enabled=False)
+            lim = payload[0].get("limits", {}).get("memory", "")
+            lim_b = _parse_memory_bytes(lim) if lim else 0
+            tag = f"[oom-align {tmpl_mem}/{pol}]"
+            _check(f"{tag} memory limit covers the bump target (no rounding loss)", lim_b >= raw_target, True)
+            _check(f"{tag} limit is a whole number of Mi", lim_b % M, 0)
+            _check(f"{tag} floor annotation recorded (bump took effect)",
+                   "kube-resource-updater.io/oom-floor.app" in ann, True)
+            _check(f"{tag} history recorded", "kube-resource-updater.io/oom-boost-history.app" in ann, True)
+            _check(f"{tag} event consumed AND floor present (not consumed silently)",
+                   ("kube-resource-updater.io/oom-last-event.app" in ann,
+                    "kube-resource-updater.io/oom-floor.app" in ann), (True, True))
+
+
+def section_review_fix_3_secret_hygiene() -> None:
+    """Review fix 3: header/credential values are validated with requests' own
+    rules (incl. env/Secret-sourced ones) and never reach a log line."""
+    _section("Review fix 3 — Prometheus credential validation + exception sanitising")
+
+    import logging
+    import tempfile
+    import src.prometheus as _prom
+    from src.config import Config as _Config
+
+    def _exit(cfg):
+        try:
+            cfg.validate()
+            return None
+        except SystemExit as exc:
+            return exc.code
+
+    def _cfg(**kw):
+        c = _base_config()
+        c.prometheus_url = "http://p:9090"
+        c.create_mr = False
+        c.git_token = "t"
+        for k, v in kw.items():
+            setattr(c, k, v)
+        return c
+
+    SECRET = "s3cr3t-value-XYZ"
+    bad_values = {
+        "leading space": " " + SECRET,
+        "trailing space": SECRET + " ",
+        "embedded newline": SECRET + "\nX-Evil: 1",
+        "control char": SECRET + "\x00",
+        "non-latin1": SECRET + "☃",
+    }
+    for label, val in bad_values.items():
+        _check(f"[validate] header value with {label} rejected", _exit(_cfg(prometheus_headers={"X-Tenant-Id": val})), 2)
+        _check(f"[validate] bearer token with {label} rejected",
+               _exit(_cfg(prometheus_bearer_token=val)), 2)
+    _check("[validate] bearer token containing inner whitespace rejected",
+           _exit(_cfg(prometheus_bearer_token="a b")), 2)
+    _check("[validate] basic username/password with a control char rejected",
+           (_exit(_cfg(prometheus_basic_username="u\n", prometheus_basic_password="p")),
+            _exit(_cfg(prometheus_basic_username="u", prometheus_basic_password="p\x00"))), (2, 2))
+    _check("[validate] basic username containing ':' rejected",
+           _exit(_cfg(prometheus_basic_username="a:b", prometheus_basic_password="p")), 2)
+    _check("[validate] clean header + token accepted",
+           _exit(_cfg(prometheus_headers={"X-Tenant-Id": "acme"}, prometheus_bearer_token="tok")), None)
+
+    # validation errors name the header, never the value
+    class _Cap(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.lines = []
+
+        def emit(self, record):
+            self.lines.append(record.getMessage())
+    cap = _Cap()
+    root = logging.getLogger()
+    root.addHandler(cap)
+    old = root.level
+    root.setLevel(logging.DEBUG)
+    try:
+        _exit(_cfg(prometheus_headers={"X-Tenant-Id": " " + SECRET}))
+        _exit(_cfg(prometheus_bearer_token=SECRET + "\n"))
+        # a request with an invalid header value: requests raises InvalidHeader quoting the value
+        _prom.configure_request_auth(headers={"X-Tenant-Id": " " + SECRET})
+        for c in (_prom._cache, _prom._mem_cache, _prom._req_cpu_cache, _prom._req_mem_cache,
+                  _prom._restart_cache, _prom._sample_count_cache, _prom._scrape_interval_cache):
+            c.clear()
+        u = "http://127.0.0.1:9"
+        _prom.query_memory_max_bytes(u, "ns", "c", "w", "7d")
+        _prom.query_cpu_request_m(u, "ns", "c", "w", 0.9, "3d")
+        _prom.detect_scrape_interval(u)
+        st = _prom.check_connectivity(u)
+        ok, detail = _prom.check_data_access(u)
+        _prom.configure_request_auth(bearer_token=SECRET + "\nX: y")
+        st2 = _prom.check_connectivity(u)
+        ok2, detail2 = _prom.check_data_access(u)
+    finally:
+        root.removeHandler(cap)
+        root.setLevel(old)
+        _prom.configure_request_auth()
+    joined = "\n".join(cap.lines + [st, detail, st2, detail2])
+    _check("[no-leak] no log line / status string contains the secret value", SECRET in joined, False)
+    _check("[no-leak] InvalidHeader is mapped to a fixed message naming the header",
+           "X-Tenant-Id" in detail, True)
+
+    # direct unit: _safe_exc scrubs configured secrets + URL userinfo from arbitrary exceptions
+    _prom.configure_request_auth(bearer_token="tok-ABCDEFG", basic_username="", headers={"X-Api-Key": "key-123456"})
+    msg = _prom._safe_exc(RuntimeError("boom tok-ABCDEFG and key-123456 at http://user:pw@host:9090/x"))
+    _prom.configure_request_auth()
+    _check("[no-leak] _safe_exc scrubs bearer, header values and URL userinfo",
+           any(t in msg for t in ("tok-ABCDEFG", "key-123456", "user:pw")), False)
+
+    # env/Secret-sourced values go through the same rules (from_file path)
+    def _load(env):
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write("config:\n  prometheusUrl: http://p:9090\n")
+            path = f.name
+        try:
+            with patch.dict(os.environ, env, clear=False):
+                return _Config.from_file(path)
+        finally:
+            os.unlink(path)
+    import json as _json
+    c = _load({"PROMETHEUS_HEADERS": _json.dumps({"X-Api-Key": " lead"})})
+    c.create_mr = False
+    c.git_token = "t"
+    c.cr_writeback = CrWritebackConfig(repo_url="https://x", path="o")
+    _check("[validate] Secret-sourced header with leading space rejected", _exit(c), 2)
+    c = _load({"PROMETHEUS_BEARER_TOKEN": "tok\nX: y"})
+    c.create_mr = False
+    c.git_token = "t"
+    c.cr_writeback = CrWritebackConfig(repo_url="https://x", path="o")
+    _check("[validate] Secret-sourced bearer with a newline rejected", _exit(c), 2)
+
+    # check-prometheus validates the Prometheus access config before probing
+    import argparse as _ap
+    import main as _main
+    bad = _cfg(prometheus_headers={"X-Tenant-Id": " lead"})
+    with patch("main.Config") as mc, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("main.check_connectivity", return_value="OK (version: 1)") as cc:
+        mc.load.return_value = bad
+        try:
+            rc = _main.cmd_check_prometheus(_ap.Namespace())
+        except SystemExit as exc:
+            rc = ("exit", exc.code)
+    _check("[check-prometheus] invalid headers rejected before any request", (rc, cc.called), (("exit", 2), False))
+
+
+def section_review_fix_4_6_prometheus_wire() -> None:
+    """Review fixes 4-6 + minor: string-only header values (chart), no redirects
+    (custom headers must not follow a 3xx to another host), stripped basic-auth
+    secrets, and no Authorization in the plain ConfigMap map."""
+    _section("Review fixes 4-6 — header schema, redirects, basic-auth strip, Authorization")
+
+    import json as _json
+    import shutil
+    import subprocess
+    import tempfile
+    import src.prometheus as _prom
+    from src.config import Config as _Config
+
+    # ── 4: chart schema — string-only header values ──────────────────────
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if helm and os.path.isdir(chart_dir):
+        def _tpl(values_yaml):
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+                f.write(values_yaml)
+                path = f.name
+            try:
+                r = subprocess.run([helm, "template", "kru", chart_dir, "-f", path,
+                                    "--set", "config.prometheusUrl=http://p:9090",
+                                    "--set", "config.writebackMode=direct",
+                                    "--show-only", "templates/configmap.yaml"],
+                                   capture_output=True, text=True)
+            finally:
+                os.unlink(path)
+            return r.returncode, r.stdout + r.stderr
+        rc, out = _tpl("config:\n  prometheusHeaders:\n    X-Tenant-Id: \"0042\"\n")
+        _check("[schema] quoted numeric-looking id renders verbatim", (rc, 'X-Tenant-Id: "0042"' in out), (0, True))
+        rc, out = _tpl("config:\n  prometheusHeaders:\n    X-Tenant-Id: 0042\n")
+        _check("[schema] unquoted 0042 (YAML reads it as octal 34) is rejected, not silently mangled", rc != 0, True)
+        rc, out = _tpl("config:\n  prometheusHeaders:\n    X-Tenant-Id: 42\n")
+        _check("[schema] unquoted integer header value rejected", rc != 0, True)
+    else:
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable")
+
+    # ── 5: no redirect following ─────────────────────────────────────────
+    def _resp(status=200, location=None, result=None):
+        m = MagicMock()
+        m.status_code = status
+        m.ok = 200 <= status < 300
+        m.is_redirect = 300 <= status < 400
+        m.headers = {"Location": location} if location else {}
+        m.json.return_value = {"data": {"result": result if result is not None else [{"value": [0, "1"]}]}}
+        return m
+
+    def _clear():
+        for c in (_prom._cache, _prom._mem_cache, _prom._req_cpu_cache, _prom._req_mem_cache,
+                  _prom._restart_cache, _prom._sample_count_cache, _prom._scrape_interval_cache):
+            c.clear()
+        _prom._restart_status.clear()
+
+    seen = []
+
+    def _rec(url, params=None, timeout=None, **kw):
+        seen.append(kw)
+        if "/targets" in url:
+            return _resp()
+        return _resp()
+    _prom.configure_request_auth(headers={"X-Api-Key": "key-123456"})
+    _clear()
+    u = "http://prom-redir:9090"
+    with patch("src.prometheus.requests.get", side_effect=_rec):
+        _prom.detect_scrape_interval(u)
+        _prom.query_cpu_max_m(u, "ns", "c", "w", "7d", "15s")
+        _prom.query_memory_max_bytes(u, "ns", "c", "w", "7d")
+        _prom.query_cpu_request_m(u, "ns", "c", "w", 0.9, "3d")
+        _prom.query_mem_request_bytes(u, "ns", "c", "w", 0.9, "8d")
+        _prom.query_restart_count(u, "ns", "c", "w", "8d")
+        _prom.query_cpu_sample_count(u, "ns", "c", "w", "3d")
+        _prom.query_mem_sample_count(u, "ns", "c", "w", "8d")
+        _prom.check_connectivity(u)
+        _prom.check_data_access(u)
+    _check("[redirect] every Prometheus call (incl. scrape-interval, connectivity, sanity) sets allow_redirects=False",
+           len(seen) >= 12 and all(k.get("allow_redirects") is False for k in seen), True)
+
+    with patch("src.prometheus.requests.get", return_value=_resp(302, "https://other.example.com/prom")):
+        ok, detail = _prom.check_data_access("http://prom-redir:9090")
+        st = _prom.check_connectivity("http://prom-redir:9090")
+    _check("[redirect] 3xx → clear error naming the host and the fix",
+           (ok, "other.example.com" in detail, "prometheusUrl" in detail), (False, True, True))
+    _check("[redirect] check-prometheus does not report OK on a redirect", st.startswith("OK"), False)
+    _clear()
+    with patch("src.prometheus.requests.get", return_value=_resp(301, "https://u:pw@other.example.com/x")) as g:
+        val = _prom.query_memory_max_bytes("http://prom-redir2:9090", "ns", "c", "w", "7d")
+    _check("[redirect] a redirected query yields no value (and never follows)", (val, g.call_count), (None, 1))
+    _prom.configure_request_auth()
+
+    # ── 6 + minor: config parsing ────────────────────────────────────────
+    def _load(cm, env):
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write("config:\n  prometheusUrl: http://p:9090\n" + cm)
+            path = f.name
+        try:
+            with patch.dict(os.environ, env, clear=False):
+                c = _Config.from_file(path)
+        finally:
+            os.unlink(path)
+        c.create_mr = False
+        c.git_token = "t"
+        c.cr_writeback = CrWritebackConfig(repo_url="https://x", path="o")
+        return c
+
+    def _exit(c):
+        try:
+            c.validate()
+            return None
+        except SystemExit as exc:
+            return exc.code
+
+    c = _load("", {"PROMETHEUS_BASIC_AUTH_USERNAME": "svc\n", "PROMETHEUS_BASIC_AUTH_PASSWORD": "pw\r\n"})
+    _check("[basic-strip] username/password from a Secret are stripped like the bearer token",
+           (c.prometheus_basic_username, c.prometheus_basic_password), ("svc", "pw"))
+    _check("[basic-strip] the stripped pair validates", _exit(c), None)
+    for name in ("Authorization", "authorization", "AUTHORIZATION"):
+        c = _load(f"  prometheusHeaders:\n    {name}: Bearer x\n", {})
+        _check(f"[authz] {name} in config.prometheusHeaders rejected (credentials only via Secret)", _exit(c), 2)
+    c = _load("", {"PROMETHEUS_HEADERS": _json.dumps({"Authorization": "Bearer from-secret"})})
+    _check("[authz] a Secret-sourced Authorization header is still allowed", _exit(c), None)
+
+
+def section_review_fix_7_tls_reload_atomicity() -> None:
+    """Review fix 7: the live TLS context is only ever loaded from a private copy
+    of bytes that were already validated together; wiring is tested by behaviour."""
+    _section("Review fix 7 — TLS hot reload atomicity + wiring behaviour")
+
+    import socket
+    import ssl as _ssl
+    import stat
+    import tempfile
+    import threading
+    try:
+        from cryptography import x509
+        from src.webhook_cert import CertReconciler, _generate_cert
+    except ModuleNotFoundError as exc:
+        if exc.name == "cryptography":
+            print(f"  [{_SKIP}] cryptography not installed locally")
+            return
+        raise
+
+    svc, ns = "kube-resource-updater-webhook", "kube-resource-updater"
+    A, B = _generate_cert(svc, ns), _generate_cert(svc, ns)
+
+    def _write(d, m, key=None):
+        for name, data in (("tls.crt", m.cert_pem), ("tls.key", key or m.key_pem), ("ca.crt", m.ca_pem)):
+            with open(os.path.join(d, name), "wb") as fh:
+                fh.write(data)
+
+    def _rec(d):
+        r = CertReconciler(secret_name="s", namespace=ns, service_name=svc, webhook_configuration_name="m",
+                           cert_dir=d, core_v1=MagicMock(), admission_v1=MagicMock(), mode="existingSecret")
+        r.run_once_blocking()
+        return r
+
+    class _Serving:
+        """Real TLS listener on the live context so a broken context fails a handshake."""
+        def __init__(self, ctx):
+            self.srv = socket.socket()
+            self.srv.bind(("127.0.0.1", 0))
+            self.srv.listen(4)
+            self.port = self.srv.getsockname()[1]
+            self.stop = threading.Event()
+            self.t = threading.Thread(target=self._loop, args=(ctx,), daemon=True)
+            self.t.start()
+
+        def _loop(self, ctx):
+            self.srv.settimeout(0.2)
+            while not self.stop.is_set():
+                try:
+                    conn, _a = self.srv.accept()
+                except OSError:
+                    continue
+                try:
+                    ctx.wrap_socket(conn, server_side=True).close()
+                except OSError:
+                    pass
+
+        def serial(self):
+            cctx = _ssl.create_default_context()
+            cctx.check_hostname = False
+            cctx.verify_mode = _ssl.CERT_NONE
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=5) as raw:
+                    with cctx.wrap_socket(raw, server_hostname=svc) as s:
+                        return x509.load_der_x509_certificate(s.getpeercert(binary_form=True)).serial_number
+            except OSError as exc:
+                return f"handshake failed: {type(exc).__name__}"
+
+        def close(self):
+            self.stop.set()
+            self.t.join(timeout=2)
+            self.srv.close()
+
+    sa = x509.load_pem_x509_certificate(A.cert_pem).serial_number
+    sb = x509.load_pem_x509_certificate(B.cert_pem).serial_number
+
+    # ── harmful direction: new cert, OLD key, over a LIVE context ────────
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, A)
+        ctx = _ssl.create_default_context(_ssl.Purpose.CLIENT_AUTH)
+        ctx.load_cert_chain(os.path.join(d, "tls.crt"), os.path.join(d, "tls.key"))
+        r = _rec(d)
+        r.attach_ssl_context(ctx)
+        srv = _Serving(ctx)
+        _write(d, B, key=A.key_pem)  # cert from issuance B, key still from A
+        _check("[harm] mismatched pair is refused", r._check_external(), False)
+        _check("[harm] the live context still serves the previous cert (not left half-loaded)", srv.serial(), sa)
+        _write(d, B)
+        _check("[harm] the consistent rotated pair is then accepted", (r._check_external(), srv.serial()), (True, sb))
+        srv.close()
+
+    # ── files change between validation and live load ────────────────────
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, A)
+        ctx = _ssl.create_default_context(_ssl.Purpose.CLIENT_AUTH)
+        ctx.load_cert_chain(os.path.join(d, "tls.crt"), os.path.join(d, "tls.key"))
+        r = _rec(d)
+        r.attach_ssl_context(ctx)
+        srv = _Serving(ctx)
+        _write(d, B)
+        real_cdc = _ssl.create_default_context
+
+        def _racy(*a, **kw):
+            throwaway = real_cdc(*a, **kw)
+            real_load = throwaway.load_cert_chain
+
+            def _load(certfile, keyfile=None, *x, **y):
+                out = real_load(certfile, keyfile, *x, **y)
+                _write(d, B, key=A.key_pem)  # mounted files go inconsistent right after validation
+                return out
+            return _Proxy(throwaway, _load)
+
+        class _Proxy:
+            def __init__(self, inner, load):
+                self._inner, self.load_cert_chain = inner, load
+
+            def __getattr__(self, n):
+                return getattr(self._inner, n)
+        with patch("src.webhook_cert.ssl.create_default_context", _racy):
+            res = r._check_external()
+        _check("[race] files changing after validation cannot reach the live context",
+               (res, srv.serial()), (True, sb))
+        srv.close()
+
+    # ── the live context loads from a private 0700 copy, never the mounted path ──
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, A)
+        r = _rec(d)
+        _write(d, B)
+        calls = []
+
+        class _LiveCtx:
+            def load_cert_chain(self, certfile, keyfile=None, *a, **k):
+                calls.append((certfile, keyfile,
+                              stat.S_IMODE(os.stat(os.path.dirname(certfile)).st_mode),
+                              stat.S_IMODE(os.stat(certfile).st_mode),
+                              stat.S_IMODE(os.stat(keyfile).st_mode),
+                              open(certfile, "rb").read() == B.cert_pem))
+        r.attach_ssl_context(_LiveCtx())
+        _check("[private-copy] reload succeeds", r._check_external(), True)
+        cf, kf, dmode, cmode, kmode, same = calls[0]
+        _check("[private-copy] live load never reads the mounted paths",
+               (os.path.dirname(cf) != d, os.path.dirname(kf) != d), (True, True))
+        _check("[private-copy] copy dir is 0700 and files 0600", (dmode, cmode, kmode), (0o700, 0o600, 0o600))
+        _check("[private-copy] copy holds exactly the validated bytes", same, True)
+        _check("[private-copy] the copy is removed afterwards", os.path.exists(os.path.dirname(cf)), False)
+
+    # ── interval clamp ───────────────────────────────────────────────────
+    from src.webhook_cert import parse_reload_interval
+    _check("[interval] clamped to >= 1 second",
+           [parse_reload_interval(v) for v in ("0", "-5", "0.2", "45", "nan", "abc", "", None, "inf")],
+           [1.0, 1.0, 1.0, 45.0, 30.0, 30.0, 30.0, 30.0, 30.0])
+
+    # ── wiring, behaviourally ────────────────────────────────────────────
+    import argparse as _ap
+    import main as _main
+    import src.webhook_server as _ws
+
+    def _cmd_webhook(mode, interval="30"):
+        seen = {}
+        with tempfile.TemporaryDirectory() as d:
+            _write(d, A)
+            real_cls = CertReconciler
+
+            class _Spy(real_cls):
+                def __init__(self, **kw):
+                    seen["interval"] = kw.get("reload_interval_seconds")
+                    super().__init__(core_v1=MagicMock(), admission_v1=MagicMock(), **kw)
+                    seen["reconciler"] = self
+
+                def run_once_blocking(self):
+                    if self._mode == "existingSecret":
+                        return super().run_once_blocking()
+
+                def start(self):
+                    seen["started"] = True
+            env = {"WEBHOOK_TLS_MODE": mode, "WEBHOOK_TLS_RELOAD_INTERVAL_SECONDS": interval,
+                   "POD_NAMESPACE": ns, "WEBHOOK_SERVICE": svc}
+            with patch.dict(os.environ, env), patch("main.Config") as mc, patch("main._log_module.setup"), \
+                 patch("main.load_config"), patch("src.k8s.custom_objects_api"), \
+                 patch("src.webhook_cert.CertReconciler", _Spy), \
+                 patch("src.webhook_server.run", side_effect=lambda **kw: seen.update(run=kw)):
+                mc.load.return_value = _base_config()
+                args = _ap.Namespace(port=9443, cert_dir=d, metrics_port=8080)
+                seen["rc"] = _main.cmd_webhook(args)
+        return seen
+
+    s_ext = _cmd_webhook("existingSecret", "0")
+    _check("[wire-main] existingSecret: the reconciler is handed to the server as cert_reloader",
+           s_ext["run"].get("cert_reloader") is s_ext["reconciler"], True)
+    _check("[wire-main] existingSecret: watcher started", s_ext.get("started"), True)
+    _check("[wire-main] reload interval env 0 is clamped to >= 1", s_ext["interval"], 1.0)
+    s_self = _cmd_webhook("self")
+    _check("[wire-main] self mode: no cert_reloader passed", s_self["run"].get("cert_reloader"), None)
+    s_bad = _cmd_webhook("bogus")
+    _check("[wire-main] unknown mode exits 2 without starting the server", (s_bad["rc"], "run" in s_bad), (2, False))
+
+    # webhook_server: run() builds the TLS context through the reloader hook
+    class _Stop(Exception):
+        pass
+    holder = {}
+
+    def _capture(cert_file, key_file, cert_reloader=None):
+        holder["args"] = (cert_file, key_file, cert_reloader)
+        raise _Stop()
+    sentinel = object()
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, A)
+        with patch("src.webhook_server.NamespaceCache"), patch("src.webhook_server.ResourceOverrideCache"), \
+             patch("src.webhook_server.client"), patch("src.webhook_server._build_ssl_context", _capture):
+            try:
+                _ws.run(9443, d, 8080, MagicMock(), status_enabled=False, cert_reloader=sentinel)
+            except _Stop:
+                pass
+    _check("[wire-server] run() passes the cert files and the reloader to the context builder",
+           holder.get("args") and (holder["args"][0].endswith("tls.crt"), holder["args"][2] is sentinel), (True, True))
+
+    class _Reloader:
+        ctx = None
+
+        def attach_ssl_context(self, ctx):
+            self.ctx = ctx
+    rl = _Reloader()
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, A)
+        built = _ws._build_ssl_context(os.path.join(d, "tls.crt"), os.path.join(d, "tls.key"), rl)
+    _check("[wire-server] the built context is attached to the reloader", rl.ctx is built and built is not None, True)
+    _check("[wire-server] no reloader → plain context", _ws._build_ssl_context(
+        *(lambda d: (_write(d, A), (os.path.join(d, "tls.crt"), os.path.join(d, "tls.key")))[1])(
+            tempfile.mkdtemp()), None) is not None, True)
+
+
+def section_review_wiring_behaviour() -> None:
+    """Behavioural wiring checks (replace source greps): the commands really
+    apply the Prometheus headers/auth and run the data-access preflight."""
+    _section("Wiring — cmd_sync / check-prometheus apply Prometheus access (behaviour)")
+
+    import argparse as _ap
+    import main as _main
+    import src.prometheus as _prom
+
+    cfg = _direct_cfg()
+    cfg.prometheus_headers = {"X-Tenant-Id": "acme"}
+    cfg.prometheus_bearer_token = "tok-123"
+    _prom.configure_request_auth()
+    seen = {}
+
+    def _spy_preflight(c):
+        seen["headers"] = dict(_prom._request_headers)
+        return 0
+    with patch("main._prometheus_preflight", side_effect=_spy_preflight):
+        # _run_cmd_sync patches the preflight itself; call cmd_sync directly here
+        from types import SimpleNamespace as _NsT
+        from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+        rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                    containers=[_CRec(container_name="app")])
+        with patch("main.Config") as mc, patch("main._log_module.setup"), patch("main.load_config"), \
+             patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns", annotations={})]), \
+             patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
+             patch("src.writeback_webhook.fetch_oom_state", return_value={}), \
+             patch("src.writeback_webhook.detect_oom_events", return_value={}), \
+             patch("main.write_back_webhook_all", return_value=None):
+            mc.load.return_value = cfg
+            _main.cmd_sync(_ap.Namespace(mr=None))
+    _check("[wire-sync] headers and bearer are configured BEFORE the preflight runs",
+           seen.get("headers"), {"X-Tenant-Id": "acme", "Authorization": "Bearer tok-123"})
+
+    # the preflight is really run, and its failure aborts before any write-back
+    called = {}
+    rc, cap, pf = _run_cmd_sync(_direct_cfg(), preflight=1,
+                                write_back=lambda **kw: called.update(kw))
+    _check("[wire-sync] a failing preflight aborts the sync (exit 1) before write-back",
+           (rc, bool(called), pf.call_count), (1, False, 1))
+
+    # check-prometheus applies the config to the probe it makes
+    _prom.configure_request_auth()
+    probe = {}
+
+    def _spy_conn(url, q="count(up)"):
+        probe["headers"] = dict(_prom._request_headers)
+        return "OK (version: 1)"
+    with patch("main.Config") as mc, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("main.check_connectivity", side_effect=_spy_conn):
+        mc.load.return_value = cfg
+        rc = _main.cmd_check_prometheus(_ap.Namespace())
+    _check("[wire-check] check-prometheus probes WITH the configured headers/auth",
+           (rc, probe.get("headers")), (0, {"X-Tenant-Id": "acme", "Authorization": "Bearer tok-123"}))
+    _prom.configure_request_auth()
+
+
+def section_review_fix_8_sanity_query_and_retry() -> None:
+    """Review fix 8: the sanity query checks a series the tool actually reads, and
+    the sync preflight retries transient failures before aborting."""
+    _section("Review fix 8 — sanity query default + preflight retry/backoff")
+
+    import tempfile
+    import main as _main
+    import src.prometheus as _prom
+    from src.config import Config as _Config
+
+    want = "count(container_memory_working_set_bytes)"
+    _check("[default] module default is a series the tool reads", _prom.DEFAULT_SANITY_QUERY, want)
+    _check("[default] Config dataclass default", _base_config().prometheus_sanity_query, want)
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        f.write("config:\n  prometheusUrl: http://p:9090\n")
+        path = f.name
+    try:
+        _check("[default] ConfigMap without the key", _Config.from_file(path).prometheus_sanity_query, want)
+    finally:
+        os.unlink(path)
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if helm and os.path.isdir(chart_dir):
+        r = subprocess.run([helm, "template", "kru", chart_dir, "--set", "config.prometheusUrl=http://p:9090",
+                            "--set", "config.writebackMode=direct", "--show-only", "templates/configmap.yaml"],
+                           capture_output=True, text=True)
+        _check("[default] chart renders the same default", f"prometheusSanityQuery: {want}" in r.stdout, True)
+
+    def _resp(result=None, status=200):
+        m = MagicMock()
+        m.status_code = status
+        m.ok = 200 <= status < 300
+        m.json.return_value = {"data": {"result": result if result is not None else []}}
+        return m
+
+    cfg = _base_config()
+    cfg.prometheus_url = "http://prom-retry:9090"
+    ok_resp = _resp([{"value": [0, "9"]}])
+
+    def _run(side_effect):
+        with patch("src.prometheus.requests.get", side_effect=side_effect) as g, \
+             patch("main.time.sleep") as sl:
+            rc = _main._prometheus_preflight(cfg)
+        return rc, g.call_count, [c.args[0] for c in sl.call_args_list]
+
+    _check("[retry] first attempt succeeds: no sleep", _run([ok_resp]), (0, 1, []))
+    _check("[retry] transient blip then success: retried with 2s backoff",
+           _run([ConnectionError("blip"), ok_resp]), (0, 2, [2]))
+    _check("[retry] empty twice then data: backoff 2s, 5s",
+           _run([_resp([]), _resp([]), ok_resp]), (0, 3, [2, 5]))
+    _check("[retry] persistent failure: 1 + 3 retries with 2s/5s/10s, then abort",
+           _run([ConnectionError("down")] * 4), (1, 4, [2, 5, 10]))
+    _check("[retry] persistently empty (wrong tenant): aborts after the retries",
+           _run([_resp([])] * 4), (1, 4, [2, 5, 10]))
+    _check("[retry] 401/403 are definitive: no retry", _run([_resp(status=401)]), (1, 1, []))
+    redir = _resp(status=302)
+    redir.headers = {"Location": "https://other.example.com/"}
+    _check("[retry] a redirect is definitive: no retry", _run([redir]), (1, 1, []))
+    cfg.prometheus_sanity_query = ""
+    _check("[retry] disabled check never queries", _run([]), (0, 0, []))
+
+
+def section_limit_policy_with_apply_thresholds() -> None:
+    """Integration: limit policy x apply thresholds x ceilings x error isolation.
+
+    The apply-threshold comparison and the threshold hold must see the same
+    value the sync writes: after the limit policy, in the emitted form (a limit
+    the policy only passes through from the pod template is not in the CR).
+    """
+    _section("Integration — limit policy with apply thresholds, ceilings, isolation, preflight")
+
+    import argparse as _argparse
+    from types import SimpleNamespace
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    import src.writeback_webhook as _wb
+    from src.writeback_webhook import _build_containers_payload
+
+    M = 1024 * 1024
+    T = {"requests": {"cpu": "50m", "memory": "64Mi"}, "limits": {"cpu": "500m", "memory": "256Mi"}}
+
+    def _cfg(**kw):
+        c = _base_config()
+        c.prometheus_url = "http://prom:9090"
+        for k, v in kw.items():
+            if hasattr(c.resource, k):
+                setattr(c.resource, k, v)
+            else:
+                setattr(c, k, v)
+        return c
+
+    def _rec(template=None):
+        return _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                     containers=[_CRec(container_name="app", template_resources=template or {})])
+
+    def _build(cfg, template, live=None, prom=None, state_extra=None):
+        state = dict(state_extra or {})
+        if live is not None:
+            state["containers"] = {"app": live}
+        with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", return_value=prom):
+            payload, ann, _h = _build_containers_payload(
+                _rec(template), cfg, oom_state=state or None, oom_events={},
+                oom_eligible=True, health_gate_enabled=False)
+        return payload, ann
+
+    def _prom(cpu_m, mem_mi):
+        return SimpleNamespace(cpu_request_m=cpu_m, memory_request_bytes=mem_mi * M,
+                               cpu_limit_m=cpu_m * 4, memory_limit_bytes=mem_mi * 2 * M)
+
+    thr = dict(min_cpu_change_m=10, min_cpu_change_percent=10,
+               min_memory_change_mi=16, min_memory_change_percent=10)
+    # The live CR of a keepLimits workload carries no limits (both are the
+    # template's own, so the webhook leaves them alone).
+    live_keep = {"requests": {"cpu": "100m", "memory": "100Mi"}}
+
+    # (a) thresholds compare the value AFTER the limit policy, in the emitted form
+    p, _a = _build(_cfg(limit_policy="keepLimits", **thr), T, live=live_keep, prom=_prom(105, 102))
+    _check("[thr+keep] a small move under keepLimits is held (the passed-through limit is not a change)",
+           (p[0]["requests"], "limits" in p[0]), ({"cpu": "100m", "memory": "100Mi"}, False))
+    p, _a = _build(_cfg(limit_policy="keepLimits", **thr), T, live=live_keep, prom=_prom(150, 140))
+    _check("[thr+keep] a big move under keepLimits is written, still without limits",
+           (p[0]["requests"], "limits" in p[0]), ({"cpu": "150m", "memory": "140Mi"}, False))
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded", **thr), T, live=live_keep, prom=_prom(105, 102))
+    _check("[thr+raise] a small move under raiseLimitsIfNeeded is held",
+           (p[0]["requests"], "limits" in p[0]), ({"cpu": "100m", "memory": "100Mi"}, False))
+
+    # mixed: cpu computed, memory kept -> the kept memory limit is pinned in the CR
+    live_mixed = {"requests": {"cpu": "100m", "memory": "100Mi"},
+                  "limits": {"cpu": "400m", "memory": "256Mi"}}
+    p, _a = _build(_cfg(memory_limit_policy="keepLimits", **thr), T, live=live_mixed, prom=_prom(105, 102))
+    _check("[thr+mixed] a small move is held and the pinned kept limit stays pinned",
+           (p[0]["requests"], p[0]["limits"]), ({"cpu": "100m", "memory": "100Mi"},
+                                                {"cpu": "400m", "memory": "256Mi"}))
+
+    # the held values go through the limit policy too: a live limit that is not
+    # the template's own does not survive a hold under keepLimits
+    live_stale = {"requests": {"cpu": "100m", "memory": "100Mi"},
+                  "limits": {"cpu": "400m", "memory": "1Gi"}}
+    p, _a = _build(_cfg(limit_policy="keepLimits", **thr), T, live=live_stale, prom=_prom(105, 102))
+    _check("[thr+keep] switching from compute: the stale live limits are replaced by the template's (written)",
+           "limits" in p[0], False)
+
+    # the cpu limit policy under emitCpuLimits=false: the kept memory limit is pinned on both paths
+    p, _a = _build(_cfg(limit_policy="keepLimits", emit_cpu_limits=False, **thr), T,
+                   live={"requests": {"cpu": "100m", "memory": "100Mi"}, "limits": {"memory": "256Mi"}},
+                   prom=_prom(105, 102))
+    _check("[thr+keep+noCpuLimit] hold: kept memory limit pinned, no cpu limit",
+           (p[0]["requests"], p[0]["limits"]), ({"cpu": "100m", "memory": "100Mi"}, {"memory": "256Mi"}))
+
+    # (a) ceilings: the limit ceiling is a hard invariant and wins over a raised limit
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded", max_memory_limit_mi=400), T, prom=_prom(200, 512))
+    _check("[ceil+raise] a limit ceiling below the request: request lowered to it, limit >= request",
+           (p[0]["requests"]["memory"], p[0]["limits"]["memory"]), ("400Mi", "400Mi"))
+    # ... and a ceiling lowered below a kept live value is re-applied under a hold with a policy
+    live_big = {"requests": {"cpu": "100m", "memory": "500Mi"}, "limits": {"cpu": "400m", "memory": "900Mi"}}
+    p, _a = _build(_cfg(max_memory_limit_mi=600, **thr), T, live=live_big, prom=_prom(100, 500))
+    _check("[ceil+thr] no limit policy: a lowered ceiling still applies to values kept from the live CR",
+           p[0]["limits"]["memory"], "600Mi")
+
+    # (b) the per-workload isolation also covers the code the other branches added
+    def _entries(patch_target):
+        _wb.reset_workload_build_errors()
+        with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", return_value=_prom(150, 140)), \
+             patch(patch_target, side_effect=RuntimeError("synthetic")):
+            cfg = _cfg(limit_policy="keepLimits", **thr)
+            ent, _held = _wb._build_entries(
+                [(_rec(T), cfg)],
+                oom_state_lookup={("ns", "api"): {"containers": {"app": live_keep}}})
+        return ent, _wb.workload_build_errors()
+    for target in ("src.writeback_webhook._apply_threshold_reason",
+                   "src.writeback_webhook._clamp_to_ceilings",
+                   "src.writeback_webhook.apply_limit_policy"):
+        ent, errs = _entries(target)
+        _check(f"[isolation] a failure in {target.rsplit('.', 1)[1]} is isolated to its workload",
+               (len(ent), ent[0].dry_run, errs), (1, True, [("ns", "api")]))
+
+    import main as _main
+    rec_ok = _WRec(name="ok", namespace="ns", target_kind="Deployment", target_name="ok",
+                   containers=[_CRec(container_name="app")])
+    rec_bad = _WRec(name="bad", namespace="ns", target_kind="Deployment", target_name="bad",
+                    containers=[_CRec(container_name="app")])
+    real_resolve = _main.resolve_for_workload
+
+    def _flaky_resolve(base, ns_ann, wl_ann, *, namespace_name="", workload_name=""):
+        if workload_name == "bad":
+            raise ValueError("synthetic resolver failure")
+        return real_resolve(base, ns_ann, wl_ann, namespace_name=namespace_name,
+                            workload_name=workload_name)
+
+    captured: dict = {}
+    cfg = _base_config()
+    cfg.create_mr = False
+    cfg.writeback_mode = "direct"
+    cfg.prometheus_url = "http://prom:9090"
+    from types import SimpleNamespace as _NsT
+    with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), \
+         patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns", annotations={})]), \
+         patch("main.list_workloads", return_value=[rec_bad, rec_ok]), patch("main.client"), \
+         patch("main.resolve_for_workload", side_effect=_flaky_resolve), \
+         patch("src.writeback_webhook.fetch_oom_state", return_value={}), \
+         patch("src.writeback_webhook.detect_oom_events", return_value={}), \
+         patch("main.write_back_webhook_all", side_effect=lambda **kw: captured.update(kw)):
+        mock_cfg_cls.load.return_value = cfg
+        rc = _main.cmd_sync(_argparse.Namespace(mr=None))
+    names = [r.target_name for r, _c in captured.get("workloads_with_configs", [])]
+    _check("[isolation] a resolver failure for one workload does not abort the sync",
+           ("ok" in names, "bad" in names), (True, True))
+    _check("[isolation] the failed workload is only ever a dry-run placeholder",
+           [c.dry_run for r, c in captured.get("workloads_with_configs", []) if r.target_name == "bad"], [True])
+    _check("[isolation] ... and the run exits non-zero", rc, 1)
+
+    # (c) the Prometheus preflight still runs in dry run, and before any
+    # namespace work reaches the write-back
+    cfg_dry = _base_config()
+    cfg_dry.dry_run = True
+    cfg_dry.create_mr = False
+    cfg_dry.writeback_mode = "direct"
+    cfg_dry.prometheus_url = "http://prom:9090"
+    rc, cap, pf = _run_cmd_sync(cfg_dry, preflight=1)
+    _check("[preflight] runs in dry run (empty tenant aborts a dry run too)", (pf.call_count, rc, cap), (1, 1, {}))
+    rc, cap, pf = _run_cmd_sync(cfg_dry, preflight=0)
+    _check("[preflight] dry run with data proceeds to the write-back", (pf.call_count, rc, "dry_run" in cap), (1, 0, True))
+    cfg_inc = _base_config()
+    cfg_inc.create_mr = False
+    cfg_inc.writeback_mode = "direct"
+    cfg_inc.prometheus_url = "http://prom:9090"
+    cfg_inc.include_namespaces = ["ns"]
+    cfg_inc.release_namespace = "kru"
+    with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("main._prometheus_preflight", return_value=0) as pf2, \
+         patch("main.list_enabled_namespaces", return_value=[]), patch("main.client"), \
+         patch("main._warn_if_managed_crs_remain"):
+        mock_cfg_cls.load.return_value = cfg_inc
+        rc2 = _main.cmd_sync(_argparse.Namespace(mr=None))
+    _check("[preflight] an empty namespace selection ends the run before the preflight (nothing to read)",
+           (rc2, pf2.call_count), (0, 0))
+
+    # (d) no chart branch on a config boolean without the bool helper
+    import re as _re
+    tdir = os.path.join(os.path.dirname(__file__), "..", "charts", "kube-resource-updater", "templates")
+    bare = []
+    bools = ("dryRun", "createMr", "oomDetectionEnabled", "oomFloorEnabled", "emitCpuLimits",
+             "growOnly", "shrinkOnly", "defaultEnabled", "roundValues")
+    pat = _re.compile(r"\{\{-?\s*(?:else\s+)?(?:if|and|or|not|with)\b([^}]*)\}\}")
+    for root_, _d, files in os.walk(tdir):
+        for fn in files:
+            if not fn.endswith((".yaml", ".tpl", ".txt")):
+                continue
+            for lineno, line in enumerate(open(os.path.join(root_, fn), encoding="utf-8"), 1):
+                for m in pat.finditer(line):
+                    expr = m.group(1)
+                    for b in bools:
+                        # `kindIs "invalid"` is a nil test, not a truthy branch.
+                        if (f".Values.config.{b}" in expr and "kube-resource-updater.bool" not in expr
+                                and 'kindIs "invalid"' not in expr):
+                            bare.append(f"{fn}:{lineno}:{b}")
+    _check("[chart] every template branch on a config boolean goes through kube-resource-updater.bool",
+           bare, [])
+
+
+def section_chart_createmr_bool_forms() -> None:
+    """The createMr credential gate reads the boolean the way the Python side
+    does (`1` / `true` / `yes`, any case), not only the literal string "true"."""
+    _section("chart — createMr credential gate parses booleans like the sync")
+
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    if not helm:
+        print(f"  [{_SKIP}] helm CLI not installed — skipping")
+        return
+    chart_dir = _chart_dir()
+    base = ("config.crWriteback.repoUrl=https://x.git,config.crWriteback.path=overrides,"
+            "config.prometheusUrl=http://prom:9090")
+
+    def _rc(value, *, string=True):
+        flag = "--set-string" if string else "--set"
+        r = subprocess.run([helm, "template", "kru", chart_dir, "--set", base,
+                            flag, f"config.createMr={value}"], capture_output=True, text=True)
+        return r.returncode
+
+    for v in ("true", "yes", "1", "TRUE", "Yes"):
+        _check(f"[createMr] string {v!r} without any git credential is rejected", _rc(v) != 0, True)
+    _check("[createMr] boolean true without any git credential is rejected", _rc("true", string=False) != 0, True)
+    for v in ("false", "no", "0", ""):
+        _check(f"[createMr] string {v!r} needs no git credential", _rc(v), 0)
+    r = subprocess.run([helm, "template", "kru", chart_dir, "--set", base + ",git.token=t",
+                        "--set-string", "config.createMr=yes"], capture_output=True, text=True)
+    _check("[createMr] 'yes' with a token renders", r.returncode, 0)
+
+
+def section_observability() -> None:
+    """Bridges tools/qa_observability.py (metrics, traces, decision records,
+    explain, dashboard) into the single canonical entrypoint. Its PASS/FAIL
+    lines print inline; the failure count folds into this suite's counter."""
+    import qa_observability as _qo
+    n = _qo.run()
+    _check("[observability] tools/qa_observability.py suite green", n, 0)
+
+
+def section_integration_hpa_pipeline() -> None:
+    """HPA-aware step x apply thresholds x limit policy x ceilings x isolation x
+    namespace selection x RBAC."""
+    _section("integration — HPA step with thresholds, limit policy, ceilings, isolation, namespace selection, RBAC")
+
+    import asyncio
+    import json as _json_mod
+    from unittest.mock import AsyncMock
+    from src import decisions as _decisions
+    from src import hpa as H
+    from src.workload import ContainerRecommendation as _CRec
+    import src.writeback_webhook as _wb
+
+    def _tmpl(cpu="1000m", lim="2"):
+        return {"requests": {"cpu": cpu, "memory": "256Mi"},
+                "limits": {"cpu": lim, "memory": "512Mi"}}
+
+    app = lambda cpu="1000m", lim="2": _CRec(container_name="app", template_resources=_tmpl(cpu, lim))  # noqa: E731
+    thr = lambda c: (setattr(c.resource, "min_cpu_change_m", 5), setattr(c.resource, "min_cpu_change_percent", 10.0))  # noqa: E731
+    idle90 = lambda: _hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90)]))  # noqa: E731
+
+    # (a) the deadband compares the value AFTER the HPA step ----------------
+    # The deadband compares the request the HPA step leaves, not the pre-HPA one: Prometheus
+    # wants 69m over a live 100m (a 31m move, past a 25m threshold), but the step lifts it to
+    # 80m so the scale point keeps its headroom, and 100m -> 80m is only a 20m move.
+    live100 = {"containers": {"app": {"requests": {"cpu": "100m", "memory": "256Mi"},
+                                      "limits": {"cpu": "140m", "memory": "512Mi"}}}}
+    thr25 = lambda c: (setattr(c.resource, "min_cpu_change_m", 25),  # noqa: E731
+                       setattr(c.resource, "min_cpu_change_percent", 10.0))
+    with _decisions.capture() as sink:
+        entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(69, 60, cpu_lim=140)},
+                                   hpa_lookup=idle90(), state=live100, cfg_fn=thr25)
+    cpu_rec = [r for r in sink if r["resource"] == "cpu"][0]
+    _check("[thr+hpa] the deadband sees the request AFTER the HPA step (80m vs a live 100m = 20m < 25m): held",
+           (entries[0].containers[0]["requests"]["cpu"], cpu_rec["outcome"], cpu_rec["reason"]),
+           ("100m", "held", "apply_threshold"))
+    with _decisions.capture() as sink:
+        entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(69, 60, cpu_lim=140)},
+                                   hpa_lookup=idle90(), state=live100, cfg_fn=thr)
+    cpu_rec = [r for r in sink if r["resource"] == "cpu"][0]
+    _check("[thr+hpa] with a smaller deadband the HPA-raised 80m is what gets written",
+           (entries[0].containers[0]["requests"]["cpu"], cpu_rec["outcome"], cpu_rec["recommended_request"]),
+           ("80m", "emitted", 80))
+
+    # a hold under the deadband: same requests, same target, same anchor
+    first, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(800, 500, 1600)},
+                             hpa_lookup=_hpa_lookup(_autoscaler()))
+    e1 = first[0]
+    live_state = {"containers": {"app": {"requests": dict(e1.containers[0]["requests"]),
+                                         "limits": dict(e1.containers[0]["limits"])}},
+                  "annotations": dict(e1.hpa_annotations), "hpa": dict(e1.hpa)}
+    with _decisions.capture() as sink:
+        held, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(805, 500, 1610)},
+                                hpa_lookup=_hpa_lookup(_autoscaler()), state=live_state, cfg_fn=thr)
+    e2 = held[0]
+    rec2 = [r for r in sink if r["resource"] == "cpu"][0]
+    _check("[thr+hpa] held by the deadband: the live request is kept",
+           e2.containers[0]["requests"]["cpu"], e1.containers[0]["requests"]["cpu"])
+    _check("[thr+hpa] ...the autoscaler target does not move", e2.hpa, e1.hpa)
+    _check("[thr+hpa] ...and neither does the scale-point anchor",
+           H.parse_anchor(e2.hpa_annotations).get("m"), H.parse_anchor(e1.hpa_annotations).get("m"))
+    _check("[thr+hpa] ...recorded as held / apply_threshold",
+           (rec2["outcome"], rec2["reason"]), ("held", "apply_threshold"))
+
+    # (b) the per-workload isolation covers the HPA step ------------------------
+    _wb.reset_workload_build_errors()
+    with patch("src.hpa.plan_autoscaler", side_effect=RuntimeError("synthetic hpa failure")):
+        entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(800, 500, 1600)},
+                                   hpa_lookup=_hpa_lookup(_autoscaler()))
+    _check("[isolation] a failure in the HPA step is isolated to its workload: a dry-run placeholder",
+           (len(entries), entries[0].dry_run, entries[0].containers), (1, True, []))
+    _check("[isolation] ...and counted like any other workload error", _wb.workload_build_errors(), [("acme", "web")])
+    _wb.reset_workload_build_errors()
+
+    # (d) limit policy / ceilings after the HPA raises a request -----------------
+    big = lambda **kw: dict(prom_by_container={"app": _hpa_prom(500, 300, cpu_lim=600)},  # noqa: E731
+                            hpa_lookup=_hpa_lookup(_autoscaler()), mode="preserve", **kw)
+    entries, *_ = _hpa_entries(containers=[app(lim="600m")], **big(
+        cfg_fn=lambda c: setattr(c.resource, "limit_policy", "raiseLimitsIfNeeded")))
+    c = entries[0].containers[0]
+    _check("[hpa+raise] raiseLimitsIfNeeded: the HPA-raised request (774m) pulls the limit up with it",
+           (c["requests"]["cpu"], c["limits"]["cpu"]), ("774m", "774m"))
+    entries, *_ = _hpa_entries(containers=[app(lim="600m")], **big(
+        cfg_fn=lambda c: setattr(c.resource, "limit_policy", "keepLimits")))
+    e = entries[0]
+    c = e.containers[0]
+    _check("[hpa+keep] keepLimits: the request is clamped to the kept limit (600m), nothing exceeds it",
+           (c["requests"]["cpu"], "limits" in c), ("600m", False))
+    _check("[hpa+keep] ...and the HPA target is derived from the request that ends up in the CR",
+           (e.hpa_report[0].new_request, e.hpa["metrics"][0]["averageUtilization"]), (600, 90))
+    entries, *_ = _hpa_entries(containers=[app(lim="600m")], **big(
+        cfg_fn=lambda c: setattr(c.resource, "max_cpu_limit_m", 700)))
+    c = entries[0].containers[0]
+    _check("[hpa+ceiling] compute: the limit follows the HPA-raised request but a limit ceiling still wins "
+           "(request lowered to 700m, limit >= request)", (c["requests"]["cpu"], c["limits"]["cpu"]), ("700m", "700m"))
+
+    # (c) namespace selection reaches the HPA webhook path, like pods ------------
+    from src.namespaces import NamespacePolicy
+    from src.webhook_cache import HpaMetricOverride, HpaOverride, NamespaceCache
+    from src.webhook_server import _Metrics, _make_mutate_hpa_handler
+
+    def _ns_cache(policy, namespaces):
+        c = NamespaceCache(api=None, policy=policy)  # type: ignore[arg-type]
+        c._namespaces = {n: dict(a) for n, a in namespaces.items()}
+        c._ready.set()
+        return c
+
+    def _hpa_obj(ns):
+        return {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+                "metadata": {"name": "web", "namespace": ns},
+                "spec": {"minReplicas": 2, "maxReplicas": 10,
+                         "scaleTargetRef": {"kind": "Deployment", "name": "web"},
+                         "metrics": [{"type": "Resource", "resource": {"name": "cpu", "target": {
+                             "type": "Utilization", "averageUtilization": 70}}}]}}
+
+    def _admit_hpa(policy, ns, annotations):
+        crc = MagicMock()
+        crc.ready.return_value = True
+        crc.lookup_hpa.return_value = HpaOverride("HorizontalPodAutoscaler", "web",
+                                                  (HpaMetricOverride("cpu", 88, None),))
+        handler = _make_mutate_hpa_handler(crc, _ns_cache(policy, {ns: annotations}), _Metrics(), True)
+        req = MagicMock()
+        req.json = AsyncMock(return_value={"request": {"uid": "u", "operation": "UPDATE", "namespace": ns,
+                                                       "object": _hpa_obj(ns)}})
+        return "patch" in _json_mod.loads(asyncio.run(handler(req)).text)["response"]
+
+    on = {"kube-resource-updater.enabled": "true"}
+    _check("[hpa-ns] annotated namespace: patched",
+           _admit_hpa(NamespacePolicy(), "acme", on), True)
+    _check("[hpa-ns] unannotated namespace: left alone", _admit_hpa(NamespacePolicy(), "acme", {}), False)
+    _check("[hpa-ns] includeNamespaces selects it without an annotation",
+           _admit_hpa(NamespacePolicy(include=("ac*",)), "acme", {}), True)
+    _check("[hpa-ns] defaultEnabled selects every namespace",
+           _admit_hpa(NamespacePolicy(default_enabled=True), "acme", {}), True)
+    _check("[hpa-ns] excludeNamespaces wins over the annotation",
+           _admit_hpa(NamespacePolicy(exclude=("acme",)), "acme", on), False)
+    _check("[hpa-ns] annotated enabled=false opts out under defaultEnabled",
+           _admit_hpa(NamespacePolicy(default_enabled=True), "acme",
+                      {"kube-resource-updater.enabled": "false"}), False)
+    _check("[hpa-ns] the release namespace is never patched, even when annotated",
+           _admit_hpa(NamespacePolicy(release_namespace="acme"), "acme", on), False)
+    _check("[hpa-ns] kube-system is never patched",
+           _admit_hpa(NamespacePolicy(default_enabled=True), "kube-system", on), False)
+
+    # the sync discovers autoscalers only in the namespaces its policy selects
+    import argparse as _argparse
+    import main as _main
+    from src.discovery import list_enabled_namespaces as _real_list
+    from src.workload import WorkloadRecommendation as _WRec
+    cfg = _base_config()
+    cfg.create_mr = False
+    cfg.writeback_mode = "direct"
+    cfg.prometheus_url = "http://prom:9090"
+    cfg.include_namespaces = ["acme"]
+    cfg.release_namespace = "kru"
+    cfg.resource.hpa_mode = "adjust"
+    fake_core = MagicMock()
+    namespaces = []
+    for name in ("acme", "globex", "kru"):
+        meta = MagicMock()
+        meta.name = name
+        meta.annotations = {"kube-resource-updater.enabled": "true"} if name == "kru" else {}
+        meta.labels = {}
+        namespaces.append(MagicMock(metadata=meta))
+    fake_core.list_namespace.return_value = MagicMock(items=namespaces, metadata=MagicMock(_continue=None))
+    seen_pairs = {}
+
+    def _spy_discover(co_api, pairs, failed=None):
+        seen_pairs["ns"] = sorted({r.namespace for r, _c in pairs})
+        return {}
+    recs = [_WRec(name="web", namespace=n, target_kind="Deployment", target_name="web",
+                  containers=[_CRec(container_name="app")]) for n in ("acme", "globex", "kru")]
+    with patch("main.Config") as mcfg, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("main._prometheus_preflight", return_value=0), patch("main.client"), \
+         patch("main.list_enabled_namespaces",
+               side_effect=lambda policy=None: _real_list(core_api=fake_core, policy=policy)), \
+         patch("main.list_workloads", side_effect=lambda api, nss, **kw: [r for r in recs if r.namespace in nss]), \
+         patch("src.hpa.discover_for_workloads", side_effect=_spy_discover), \
+         patch("src.writeback_webhook.fetch_oom_state", return_value={}), \
+         patch("src.writeback_webhook.detect_oom_events", return_value={}), \
+         patch("src.writeback_webhook.list_pods", return_value=({}, set())), \
+         patch("main.write_back_webhook_all", return_value=None):
+        mcfg.load.return_value = cfg
+        _main.cmd_sync(_argparse.Namespace(mr=None))
+    _check("[hpa-ns] the sync reads autoscalers only in selected namespaces (not globex, not the release namespace)",
+           seen_pairs.get("ns"), ["acme"])
+
+    # (f) RBAC: the dry-run read-only cut and the autoscaler read gate both hold --
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    if helm:
+        base = ("config.crWriteback.repoUrl=https://x.git,config.crWriteback.path=overrides,"
+                "config.prometheusUrl=http://prom:9090,gitlab.token=qa")
+
+        def _role(*sets):
+            r = subprocess.run([helm, "template", "kru", _chart_dir(), "--set", base,
+                                *[a for s_ in sets for a in ("--set", s_)],
+                                "--show-only", "templates/clusterrole.yaml"], capture_output=True, text=True)
+            return r.stdout if r.returncode == 0 else "__ERR__" + r.stderr
+
+        def _verbs(text, resource):
+            import yaml as _yaml
+            doc = _yaml.safe_load(text)
+            return sorted({v for rule in doc.get("rules") or [] if resource in (rule.get("resources") or [])
+                           for v in rule.get("verbs") or []})
+        dry_hpa = _role("config.dryRun=true", "config.writebackMode=direct", "config.hpaMode=adjust")
+        _check("[rbac] dry run + hpaMode adjust: the autoscaler read is granted",
+               _verbs(dry_hpa, "horizontalpodautoscalers"), ["get", "list", "watch"])
+        _check("[rbac] ...but the sync still gets no write verb on resourceoverrides or events",
+               (_verbs(dry_hpa, "resourceoverrides"), _verbs(dry_hpa, "events")), (["get", "list"], []))
+        live_ignore = _role("config.dryRun=false", "config.writebackMode=direct")
+        _check("[rbac] live direct mode with hpaMode ignore: write verbs, no autoscaler read",
+               (_verbs(live_ignore, "resourceoverrides"), _verbs(live_ignore, "horizontalpodautoscalers")),
+               (["create", "delete", "get", "list", "patch"], []))
+        opt_in = _role("rbac.autoscalerRead=true")
+        _check("[rbac] rbac.autoscalerRead grants the read under a global ignore",
+               _verbs(opt_in, "horizontalpodautoscalers"), ["get", "list", "watch"])
+        _check("[rbac] the pods read is rendered for the HPA step even with OOM detection off",
+               _verbs(_role("config.oomDetectionEnabled=false", "config.hpaMode=adjust"), "pods"), ["get", "list"])
+        _check("[rbac] string booleans go through the bool helper (dryRun 'true' string = dry run)",
+               _verbs(subprocess.run([helm, "template", "kru", _chart_dir(), "--set", base,
+                                      "--set-string", "config.dryRun=true", "--set", "config.writebackMode=direct",
+                                      "--set", "config.hpaMode=adjust", "--show-only", "templates/clusterrole.yaml"],
+                                     capture_output=True, text=True).stdout, "resourceoverrides"), ["get", "list"])
+
+
+def section_release_review_fixes() -> None:
+    """Cross-feature review findings: webhook caBundle for the autoscaler entry, cert expiry
+    in existingSecret mode, and a gitops CR that survives a sync that computed nothing."""
+    _section("release review — HPA webhook caBundle, existingSecret cert expiry, gitops keeps a skipped CR")
+
+    import shutil
+    import subprocess
+    import tempfile
+    import yaml as _yaml
+
+    # (3) the /mutate-hpa entry carries the same caBundle as the pod entry --------------
+    helm = shutil.which("helm")
+    if helm and os.path.isdir(_chart_dir()):
+        pem_b64 = base64.b64encode(b"-----BEGIN CERTIFICATE-----\nMIIBqa\n-----END CERTIFICATE-----\n").decode()
+
+        def _mwc(*sets):
+            cmd = [helm, "template", "kru", _chart_dir(), "--set", "config.prometheusUrl=http://p:9090",
+                   "--set", "config.writebackMode=direct", "--set", "webhook.enabled=true",
+                   "--set", "webhook.hpa.enabled=true", "--show-only",
+                   "templates/webhook/mutatingwebhookconfiguration.yaml"]
+            for kv in sets:
+                cmd += ["--set", kv]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            return r.returncode, ([d for d in _yaml.safe_load_all(r.stdout) if d] or [{}])[0]
+        rc, doc = _mwc("webhook.tls.mode=existingSecret", "webhook.tls.secretName=s",
+                       f"webhook.tls.caBundle={pem_b64}")
+        hooks = {h["name"]: h["clientConfig"].get("caBundle") for h in doc.get("webhooks", [])}
+        _check("[hpa-ca] existingSecret: every webhook entry, the autoscaler one included, carries the caBundle",
+               (rc, len(hooks), set(hooks.values())), (0, 2, {pem_b64}))
+        rc, doc = _mwc()
+        _check("[hpa-ca] self mode: no caBundle on any entry (the reconciler owns it)",
+               (rc, [h["clientConfig"].get("caBundle") for h in doc.get("webhooks", [])]), (0, [None, None]))
+        rc, doc = _mwc(f"webhook.caBundle={pem_b64}")
+        _check("[hpa-ca] the legacy webhook.caBundle still reaches both entries in self mode",
+               {h["clientConfig"].get("caBundle") for h in doc.get("webhooks", [])}, {pem_b64})
+
+    # (5) the cert-expiry gauge exists where nothing renews the cert ---------------------
+    try:
+        from src.webhook_cert import CertReconciler, _generate_cert
+    except ModuleNotFoundError:
+        print(f"  [{_SKIP}] cryptography not installed locally — cert asserts skipped")
+    else:
+        svc, ns = "kube-resource-updater-webhook", "kube-resource-updater"
+        for label, mat in (("first", _generate_cert(svc, ns)), ("rotated", _generate_cert(svc, ns))):
+            with tempfile.TemporaryDirectory() as d:
+                for name, data in (("tls.crt", mat.cert_pem), ("tls.key", mat.key_pem), ("ca.crt", mat.ca_pem)):
+                    with open(os.path.join(d, name), "wb") as fh:
+                        fh.write(data)
+                rec = CertReconciler(secret_name="s", namespace=ns, service_name=svc,
+                                     webhook_configuration_name="mwc", validating_webhook_configuration_name="vwc",
+                                     cert_dir=d, core_v1=MagicMock(), admission_v1=MagicMock(),
+                                     mode="existingSecret", reload_interval_seconds=0.05)
+                rec.run_once_blocking()
+                remaining = rec.expiry_seconds()
+                _check(f"[cert-expiry] existingSecret ({label} cert): the expiry is known after bootstrap",
+                       remaining is not None and remaining > 0, True)
+        # a rotation updates it: mount a second cert, run a check with a live context
+        import ssl as _ssl
+        with tempfile.TemporaryDirectory() as d:
+            m1, m2 = _generate_cert(svc, ns), _generate_cert(svc, ns)
+            for m, tag in ((m1, "1"),):
+                for name, data in (("tls.crt", m.cert_pem), ("tls.key", m.key_pem), ("ca.crt", m.ca_pem)):
+                    with open(os.path.join(d, name), "wb") as fh:
+                        fh.write(data)
+            rec = CertReconciler(secret_name="s", namespace=ns, service_name=svc,
+                                 webhook_configuration_name="mwc", validating_webhook_configuration_name="vwc",
+                                 cert_dir=d, core_v1=MagicMock(), admission_v1=MagicMock(),
+                                 mode="existingSecret", reload_interval_seconds=0.05)
+            rec.run_once_blocking()
+            first = rec.cert_expires_at
+            ctx = _ssl.create_default_context(_ssl.Purpose.CLIENT_AUTH)
+            rec.attach_ssl_context(ctx)
+            for name, data in (("tls.crt", m2.cert_pem), ("tls.key", m2.key_pem)):
+                with open(os.path.join(d, name), "wb") as fh:
+                    fh.write(data)
+            rec._check_external()
+            _check("[cert-expiry] a rotated mounted cert refreshes the expiry",
+                   rec.cert_expires_at is not None and rec.cert_expires_at >= first, True)
+
+    # (8) gitops: a workload that produced nothing keeps its committed CR ------------------
+    import subprocess as _sp
+    from src.config import CrWritebackConfig as _CRW
+    from src.git_provider import GitLabProvider as _GLP
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback_webhook import write_back_webhook_all
+
+    prior = (
+        "---\napiVersion: kube-resource-updater.io/v1\nkind: ResourceOverride\n"
+        "metadata:\n  name: web\n  namespace: ns\n  labels:\n"
+        "    app.kubernetes.io/managed-by: kube-resource-updater\n"
+        "spec:\n  selector:\n    matchLabels:\n      app: \"web\"\n  containers:\n"
+        "    - name: app\n      requests:\n        cpu: 300m\n"
+        "---\napiVersion: kube-resource-updater.io/v1\nkind: ResourceOverride\n"
+        "metadata:\n  name: api\n  namespace: ns\n  labels:\n"
+        "    app.kubernetes.io/managed-by: kube-resource-updater\n"
+        "spec:\n  selector:\n    matchLabels:\n      app: \"api\"\n  containers:\n"
+        "    - name: app\n      requests:\n        cpu: 100m\n"
+    )
+    cases = {
+        "no Prometheus data": lambda cfg: None,
+        "bounds conflict": lambda cfg: (setattr(cfg.resource, "min_cpu_request_m", 500),
+                                        setattr(cfg.resource, "max_cpu_request_m", 100)),
+    }
+    for label, tweak in cases.items():
+        written: dict = {}
+
+        def _run(cmd, allow_nonzero=False, timeout=None):
+            if cmd[:2] == ["git", "clone"]:
+                d = os.path.join(cmd[-1], "overrides")
+                os.makedirs(d, exist_ok=True)
+                with open(os.path.join(d, "ns.resource-override.yaml"), "w") as fh:
+                    fh.write(prior)
+            if "add" in cmd:
+                with open(os.path.join(cmd[2], cmd[-1])) as fh:
+                    written["content"] = fh.read()
+            if "rm" in cmd:
+                written["removed"] = cmd[-1]
+            return _sp.CompletedProcess(cmd, 1 if "--quiet" in cmd else 0, "", "")
+        cfg = _base_config()
+        cfg.prometheus_url = "http://prom:9090"
+        cfg.create_mr = False
+        tweak(cfg)
+        web = _WRec(name="web", namespace="ns", target_kind="Deployment", target_name="web",
+                    containers=[_CRec(container_name="app")])
+        api = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                    containers=[_CRec(container_name="app")])
+
+        def _prom(c, rec, url, rc):
+            if rec.target_name == "web":
+                return None            # no data for web: nothing computed for it
+            return type("P", (), {"cpu_request_m": 200, "memory_request_bytes": 64 << 20,
+                                  "cpu_limit_m": 400, "memory_limit_bytes": 128 << 20, "raw": {},
+                                  "observed_cpu_m": None, "observed_memory_bytes": None})()
+        with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", side_effect=_prom), \
+             patch("src.writeback_webhook._run", side_effect=_run):
+            write_back_webhook_all(
+                workloads_with_configs=[(web, cfg), (api, cfg)],
+                cr_writeback=_CRW(repo_url="https://git.example/r.git", path="overrides"),
+                provider=_GLP(gitlab_url="https://git.example", token="t", username=""),
+                git_author_name="k", git_author_email="k@e")
+        content = written.get("content", "")
+        if label == "bounds conflict":
+            _check("[gitops-keep] bounds conflict (both skipped): the namespace file is neither pruned nor emptied",
+                   (written.get("removed"), (not content) or ("name: web" in content and "name: api" in content)),
+                   (None, True))
+        else:
+            _check("[gitops-keep] a workload with no Prometheus data keeps its committed doc, verbatim",
+                   ("name: web" in content, "cpu: 300m" in content), (True, True))
+            _check("[gitops-keep] ...while its sibling is updated and the namespace file is not pruned",
+                   ("cpu: 200m" in content, written.get("removed")), (True, None))
+
+
+def section_pipeline_fuzz() -> None:
+    """Bridges tools/qa_fuzz.py: a seeded fuzz of the per-workload pipeline across three syncs
+    plus the regressions of the cross-feature review. Its PASS/FAIL lines print inline."""
+    import qa_fuzz as _qf
+    n = _qf.run()
+    _check("[fuzz] tools/qa_fuzz.py suite green", n, 0)
 
 
 def section_overrides_unit_file() -> None:
@@ -13119,6 +17183,2232 @@ def section_github_app_auth() -> None:
            _r_mr.returncode, 0)
 
 
+# --------------------------------------------------------------------------- #
+# HPA-aware rightsizing                                                        #
+# --------------------------------------------------------------------------- #
+
+class _LogCapture:
+    """Capture WARNING+ records of one logger for the duration of a `with`."""
+
+    def __init__(self, name: str):
+        import logging as _logging
+        import io as _io
+        self._logging = _logging
+        self.buf = _io.StringIO()
+        self.handler = _logging.StreamHandler(self.buf)
+        self.handler.setLevel(_logging.DEBUG)
+        self.logger = _logging.getLogger(name)
+        self._old_level = self.logger.level
+
+    def __enter__(self):
+        self.logger.addHandler(self.handler)
+        self.logger.setLevel(self._logging.DEBUG)
+        return self
+
+    def __exit__(self, *exc):
+        self.logger.removeHandler(self.handler)
+        self.logger.setLevel(self._old_level)
+
+    @property
+    def text(self) -> str:
+        return self.buf.getvalue()
+
+
+def section_hpa_config() -> None:
+    """HPA-aware knobs — defaults, ConfigMap/env parsing, annotation hierarchy,
+    validation. The resolver treats them like every other value-bearing key."""
+    _section("HPA-aware — config, env, annotations, validation")
+
+    from src.overrides import KNOWN_KEYS, parse_annotations
+    P = "kube-resource-updater."
+    rc = ResourceConfig()
+    _check("[default] hpaMode = ignore (no behaviour change on upgrade)", rc.hpa_mode, "ignore")
+    _check("[default] ConfigMap without hpaMode is ignore too", ResourceConfig.from_dict({}).hpa_mode, "ignore")
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("HPA_MODE", None)
+        _check("[default] env without HPA_MODE is ignore too", ResourceConfig.from_env().hpa_mode, "ignore")
+    _check("[default] hpaTargetMin = 50", rc.hpa_target_min, 50)
+    _check("[default] hpaTargetMax = 90", rc.hpa_target_max, 90)
+    _check("[default] hpaSkipScaledResources = false", rc.hpa_skip_scaled_resources, False)
+    _check("[default] hpaScalePointHeadroom = 0.2", rc.hpa_scale_point_headroom, 0.2)
+    _check("[default] hpaTargetDeadband = 2", rc.hpa_target_deadband, 2)
+    _check("[config] hpaTargetDeadband from the ConfigMap",
+           ResourceConfig.from_dict({"hpaTargetDeadband": "3"}).hpa_target_deadband, 3)
+    with patch.dict(os.environ, {"HPA_TARGET_DEADBAND": "0"}):
+        _check("[env] HPA_TARGET_DEADBAND", ResourceConfig.from_env().hpa_target_deadband, 0)
+
+    parsed = ResourceConfig.from_dict({
+        "hpaMode": "preserve", "hpaTargetMin": "40", "hpaTargetMax": 85,
+        "hpaSkipScaledResources": "true", "hpaScalePointHeadroom": "0.35"})
+    _check("[config] hpaMode from the ConfigMap", parsed.hpa_mode, "preserve")
+    _check("[config] hpaTargetMin from the ConfigMap", parsed.hpa_target_min, 40)
+    _check("[config] hpaTargetMax from the ConfigMap", parsed.hpa_target_max, 85)
+    _check("[config] hpaSkipScaledResources from the ConfigMap", parsed.hpa_skip_scaled_resources, True)
+    _check("[config] hpaScalePointHeadroom from the ConfigMap", parsed.hpa_scale_point_headroom, 0.35)
+    _check("[config] mode is matched case-insensitively and normalised",
+           ResourceConfig.from_dict({"hpaMode": "PreserveUnlessUnderProvisioned"}).hpa_mode,
+           "preserveUnlessUnderProvisioned")
+
+    env = {"HPA_MODE": "ignore", "HPA_TARGET_MIN": "30", "HPA_TARGET_MAX": "95",
+           "HPA_SKIP_SCALED_RESOURCES": "yes", "HPA_SCALE_POINT_HEADROOM": "0.5"}
+    with patch.dict(os.environ, env):
+        e = ResourceConfig.from_env()
+    _check("[env] HPA_MODE", e.hpa_mode, "ignore")
+    _check("[env] HPA_TARGET_MIN / MAX", (e.hpa_target_min, e.hpa_target_max), (30, 95))
+    _check("[env] HPA_SKIP_SCALED_RESOURCES", e.hpa_skip_scaled_resources, True)
+    _check("[env] HPA_SCALE_POINT_HEADROOM", e.hpa_scale_point_headroom, 0.5)
+
+    for key in ("hpaMode", "hpaTargetMin", "hpaTargetMax", "hpaSkipScaledResources",
+                "hpaScalePointHeadroom", "hpaTargetDeadband"):
+        _check(f"[known] {key} is a known annotation key", key in KNOWN_KEYS, True)
+
+    eff = resolve_for_workload(
+        _base_config(),
+        {P + "hpaMode": "preserve", P + "hpaTargetMax": "80"},
+        {P + "hpaMode": "adjust", P + "hpaSkipScaledResources": "true"})
+    _check("[hier] workload annotation beats namespace for hpaMode", eff.resource.hpa_mode, "adjust")
+    _check("[hier] namespace annotation applies when the workload is silent",
+           eff.resource.hpa_target_max, 80)
+    _check("[hier] workload annotation turns hpaSkipScaledResources on",
+           eff.resource.hpa_skip_scaled_resources, True)
+
+    # Annotation parse errors: dropped with a warning, never raised.
+    with _LogCapture("src.overrides") as cap:
+        got = parse_annotations({
+            P + "hpaMode": "sideways",
+            P + "hpaTargetMin": "abc",
+            P + "hpaTargetMax": "0",
+            P + "hpaScalePointHeadroom": "-0.1",
+            P + "hpaTargetDeadband": "-1",
+            P + "hpaSkipScaledResources": "maybe",
+        }, scope="workload", source="ns/wl")
+    _check("[annotation] every malformed HPA annotation is dropped", got, {})
+    for needle in ("hpaMode", "hpaTargetMin", "hpaTargetMax", "hpaScalePointHeadroom",
+                   "hpaSkipScaledResources"):
+        _check(f"[annotation] warning names {needle}", needle in cap.text, True)
+    _check("[annotation] hpaMode warning lists the allowed modes",
+           "preserveUnlessUnderProvisioned" in cap.text, True)
+    eff = resolve_for_workload(_base_config(), {P + "hpaMode": "preserve"},
+                               {P + "hpaMode": "sideways"})
+    _check("[annotation] a bad workload value falls back to the namespace layer",
+           eff.resource.hpa_mode, "preserve")
+
+    # Startup validation.
+    def _rejected(**fields) -> bool:
+        cfg = _base_config()
+        cfg.prometheus_url = "http://prom:9090"
+        cfg.create_mr = False
+        for k, v in fields.items():
+            setattr(cfg.resource, k, v)
+        try:
+            cfg.validate()
+            return False
+        except SystemExit:
+            return True
+
+    _check("[validate] defaults pass", _rejected(), False)
+    _check("[validate] unknown hpaMode rejected", _rejected(hpa_mode="sideways"), True)
+    _check("[validate] hpaTargetMin > hpaTargetMax rejected",
+           _rejected(hpa_mode="adjust", hpa_target_min=95, hpa_target_max=60), True)
+    _check("[validate] hpaTargetMin < 1 rejected", _rejected(hpa_mode="adjust", hpa_target_min=0), True)
+    _check("[validate] hpaTargetMax > 100 rejected", _rejected(hpa_mode="adjust", hpa_target_max=150), True)
+    _check("[validate] negative hpaTargetDeadband rejected",
+           _rejected(hpa_mode="adjust", hpa_target_deadband=-1), True)
+    _check("[validate] negative hpaScalePointHeadroom rejected",
+           _rejected(hpa_mode="adjust", hpa_scale_point_headroom=-0.5), True)
+    _check("[validate] hpaMode ignore with odd bounds is fine (bounds unused)",
+           _rejected(hpa_mode="ignore", hpa_target_min=95, hpa_target_max=60), False)
+
+    # Optional scaler adapters: none by default, named by id, validated.
+    _check("[adapters] none by default (HPAs only)", _base_config().hpa_adapters, [])
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        f.write("config:\n  hpaAdapters: [Keda]\n  prometheusUrl: http://p\n")
+    _check("[adapters] hpaAdapters list read from the ConfigMap (ids lower-cased)",
+           Config.from_file(f.name).hpa_adapters, ["keda"])
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        f.write("config:\n  hpaAdapters: keda, \n  prometheusUrl: http://p\n")
+    _check("[adapters] ...or as a CSV string", Config.from_file(f.name).hpa_adapters, ["keda"])
+    with patch.dict(os.environ, {"HPA_ADAPTERS": "keda"}):
+        _check("[adapters] HPA_ADAPTERS read from the environment", Config.from_env().hpa_adapters, ["keda"])
+    cfg = _base_config()
+    cfg.prometheus_url = "http://prom:9090"
+    cfg.create_mr = False
+    cfg.hpa_adapters = ["nope"]
+    try:
+        cfg.validate()
+        bad_adapter = False
+    except SystemExit:
+        bad_adapter = True
+    _check("[adapters] an unknown adapter id is rejected at startup", bad_adapter, True)
+
+
+def _hpa_cfg(**kw):
+    """ResourceConfig with HPA fields overridden — the planner's `rc`."""
+    rc = ResourceConfig()
+    for k, v in kw.items():
+        setattr(rc, "hpa_" + k, v)
+    return rc
+
+
+def _hpa_obj(name="web", target="web", target_kind="Deployment", metrics=None,
+             min_r=2, max_r=10, current=3, owner=None):
+    obj = {
+        "metadata": {"name": name, "namespace": "acme"},
+        "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": target_kind, "name": target},
+                 "minReplicas": min_r, "maxReplicas": max_r,
+                 "metrics": metrics if metrics is not None else [
+                     {"type": "Resource", "resource": {"name": "cpu", "target": {
+                         "type": "Utilization", "averageUtilization": 70}}}]},
+        "status": {"currentReplicas": current},
+    }
+    if owner:
+        obj["metadata"]["ownerReferences"] = [{"kind": "ScaledObject", "name": owner}]
+    return obj
+
+
+def _scaled_object(name="web", target="web", triggers=None):
+    return {
+        "metadata": {"name": name, "namespace": "acme"},
+        "spec": {"scaleTargetRef": {"name": target}, "maxReplicaCount": 10,
+                 "triggers": triggers if triggers is not None else [
+                     {"type": "cpu", "metricType": "Utilization", "metadata": {"value": "70"}}]},
+    }
+
+
+def _hpa_api(hpas=None, scaled=None, keda_status=None, hpa_error=None):
+    """CustomObjectsApi double: lists by plural, optionally failing."""
+    from kubernetes.client.rest import ApiException
+    api = MagicMock()
+    calls = []
+
+    def _list(group, version, namespace, plural, **kw):
+        calls.append((plural, namespace))
+        if plural == "horizontalpodautoscalers":
+            if hpa_error is not None:
+                raise ApiException(status=hpa_error)
+            return {"items": (hpas or {}).get(namespace, [])}
+        if plural == "scaledobjects":
+            if keda_status is not None:
+                raise ApiException(status=keda_status)
+            return {"items": (scaled or {}).get(namespace, [])}
+        raise AssertionError(plural)
+    api.list_namespaced_custom_object.side_effect = _list
+    api.calls = calls
+    return api
+
+
+def section_hpa_discovery() -> None:
+    """Autoscaler discovery — HPA v2, KEDA ScaledObject, absent KEDA CRD."""
+    _section("HPA-aware — discovery (HPA, KEDA ScaledObject, absent CRD)")
+
+    from src import hpa as H
+    from src import hpa_adapters as A
+
+    # ── metric kinds ────────────────────────────────────────────────────
+    a = H.parse_hpa(_hpa_obj(metrics=[
+        {"type": "Resource", "resource": {"name": "cpu", "target": {
+            "type": "Utilization", "averageUtilization": 80}}},
+        {"type": "Resource", "resource": {"name": "memory", "target": {
+            "type": "AverageValue", "averageValue": "500Mi"}}},
+        {"type": "ContainerResource", "containerResource": {
+            "name": "cpu", "container": "app", "target": {
+                "type": "Utilization", "averageUtilization": 60}}},
+        {"type": "External", "external": {"metric": {"name": "q"}, "target": {
+            "type": "AverageValue", "averageValue": "5"}}},
+    ]))
+    _check("[hpa] target ref parsed", (a.kind, a.name, a.target_kind, a.target_name),
+           ("HorizontalPodAutoscaler", "web", "Deployment", "web"))
+    _check("[hpa] Resource/Utilization parsed with its percentage",
+           (a.metrics[0].resource, a.metrics[0].kind, a.metrics[0].target), ("cpu", "Utilization", 80))
+    _check("[hpa] Resource/AverageValue is absolute (no target)",
+           (a.metrics[1].resource, a.metrics[1].kind, a.metrics[1].target),
+           ("memory", "AverageValue", None))
+    _check("[hpa] ContainerResource keeps its container",
+           (a.metrics[2].container, a.metrics[2].target), ("app", 60))
+    _check("[hpa] external metric is not a cpu/memory metric but is noted",
+           (len(a.metrics), a.has_other_metrics), (3, True))
+    _check("[hpa] only the Utilization metrics need a target",
+           [m.resource for m in a.utilization_metrics()], ["cpu", "cpu"])
+    ext = H.parse_hpa(_hpa_obj(metrics=[{"type": "External", "external": {}}]))
+    _check("[hpa] external-only HPA has no cpu/memory metrics", (ext.metrics, ext.has_other_metrics),
+           ([], True))
+
+    withsrc = _hpa_obj()
+    withsrc["metadata"]["annotations"] = {"kube-resource-updater.io/hpa-source": '{"cpu":{"src":70,"set":88}}'}
+    _check("[hpa] the webhook's source annotation is read off the object",
+           H.parse_hpa(withsrc).source_targets, {"cpu": {"src": 70, "set": 88}})
+    withsrc["metadata"]["annotations"] = {"kube-resource-updater.io/hpa-source": "nope"}
+    _check("[hpa] a corrupt source annotation reads as none", H.parse_hpa(withsrc).source_targets, {})
+
+    sat = H.parse_hpa(_hpa_obj(max_r=5, current=5))
+    _check("[hpa] currentReplicas == maxReplicas is saturated", sat.saturated, True)
+    _check("[hpa] below maxReplicas is not saturated",
+           H.parse_hpa(_hpa_obj(max_r=5, current=3)).saturated, False)
+    nostatus = _hpa_obj()
+    nostatus["status"] = {}
+    _check("[hpa] unknown currentReplicas is not saturated", H.parse_hpa(nostatus).saturated, False)
+
+    # ── KEDA ────────────────────────────────────────────────────────────
+    so = A.KEDA.parse(_scaled_object(triggers=[
+        {"type": "cpu", "metricType": "Utilization", "metadata": {"value": "65", "containerName": "app"}},
+        {"type": "memory", "metadata": {"type": "AverageValue", "value": "300Mi"}},
+        {"type": "kafka", "metadata": {"topic": "t"}},
+    ]))
+    _check("[keda] cpu trigger -> Utilization metric with container scope",
+           (so.metrics[0].resource, so.metrics[0].kind, so.metrics[0].target, so.metrics[0].container),
+           ("cpu", "Utilization", 65, "app"))
+    _check("[keda] legacy metadata.type AverageValue is absolute",
+           (so.metrics[1].resource, so.metrics[1].kind), ("memory", "AverageValue"))
+    _check("[keda] non-resource trigger is noted, not a metric",
+           (len(so.metrics), so.has_other_metrics, so.kind, so.target_kind),
+           (2, True, "ScaledObject", "Deployment"))
+    gen = _hpa_obj(name="keda-hpa-web", max_r=10, current=10, owner="web")
+    so2 = A.KEDA.parse(_scaled_object(), gen)
+    _check("[keda] generated HPA supplies replica counts for saturation", so2.saturated, True)
+    _check("[keda] ref points at the ScaledObject",
+           so2.ref, {"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject", "name": "web"})
+
+    # ── discover_autoscalers ────────────────────────────────────────────
+    api = _hpa_api(hpas={"acme": [_hpa_obj(name="web"),
+                                  _hpa_obj(name="keda-hpa-job", target="job", owner="job"),
+                                  _hpa_obj(name="other", target="db", target_kind="StatefulSet")]},
+                   scaled={"acme": [_scaled_object(name="job", target="job")]})
+    failed: set = set()
+    found = H.discover_autoscalers(api, ["acme"], failed, adapters=[A.KEDA])
+    _check("[discover] HPA indexed by (ns, kind, name) of its target",
+           [x.name for x in found[("acme", "Deployment", "web")]], ["web"])
+    _check("[discover] StatefulSet target indexed under its kind",
+           [x.name for x in found[("acme", "StatefulSet", "db")]], ["other"])
+    _check("[discover] KEDA ScaledObject indexed under its target",
+           [(x.kind, x.name) for x in found[("acme", "Deployment", "job")]],
+           [("ScaledObject", "job")])
+    _check("[discover] the HPA KEDA generated is not listed twice", len(found), 3)
+    _check("[discover] clean run reports no failed namespace", failed, set())
+
+    api = _hpa_api(hpas={"acme": [_hpa_obj()], "globex": [_hpa_obj(name="g", target="g")]},
+                   keda_status=404)
+    failed = set()
+    found = H.discover_autoscalers(api, ["acme", "globex"], failed, adapters=[A.KEDA])
+    _check("[keda-absent] 404 on the ScaledObject CRD is not a failure", failed, set())
+    _check("[keda-absent] HPAs are still discovered", sorted(k[2] for k in found), ["g", "web"])
+    _check("[keda-absent] the missing CRD is asked about only once",
+           sum(1 for c in api.calls if c[0] == "scaledobjects"), 1)
+
+    api = _hpa_api(hpas={"acme": [_hpa_obj()], "globex": [_hpa_obj(name="g", target="g")]},
+                   keda_status=403)
+    failed = set()
+    with _LogCapture("src.hpa") as cap:
+        found = H.discover_autoscalers(api, ["acme", "globex"], failed, adapters=[A.KEDA])
+    _check("[keda-denied] a 403 skips the adapter loudly, once; HPAs are still discovered; the namespaces "
+           "are unknown (403 is not absent)",
+           (failed, sorted(k[2] for k in found), cap.text.count("not allowed to list")),
+           ({"acme", "globex"}, ["g", "web"], 1))
+    api = _hpa_api(hpas={"acme": [_hpa_obj()]})
+    H.discover_autoscalers(api, ["acme"], set())
+    _check("[no-adapters] no adapter configured: the ScaledObject API is never asked",
+           [c[0] for c in api.calls], ["horizontalpodautoscalers"])
+    owned_only = _hpa_api(hpas={"acme": [_hpa_obj(name="keda-hpa-job", target="job", owner="job")]})
+    found = H.discover_autoscalers(owned_only, ["acme"], set())
+    gen = found[("acme", "Deployment", "job")][0]
+    _check("[no-adapters] an HPA a scaler generates is kept, flagged with its owner (not adjustable)",
+           (gen.name, gen.owner), ("keda-hpa-job", ("ScaledObject", "job")))
+    api = _hpa_api(hpas={"acme": [_hpa_obj()]}, scaled={"acme": [{"metadata": {}, "spec": {}}]},
+                   keda_status=500)
+    failed = set()
+    H.discover_autoscalers(api, ["acme"], failed, adapters=[A.KEDA])
+    _check("[keda-error] any other adapter list failure marks the namespace unknown", failed, {"acme"})
+
+    api = _hpa_api(hpa_error=500)
+    failed = set()
+    found = H.discover_autoscalers(api, ["acme", "globex"], failed)
+    _check("[hpa-error] a failed HPA list marks the namespace unknown, not empty",
+           (found, failed), ({}, {"acme", "globex"}))
+
+    # ── adapter registry: other scalers plug in without touching the core ──
+    _check("[registry] the HPA kind and every adapter kind may be referenced by a CR",
+           A.ref_kinds(), ("HorizontalPodAutoscaler", "ScaledObject"))
+    _check("[registry] adapters_for ignores unknown ids and duplicates",
+           [x.id for x in A.adapters_for(["keda", "nope", "keda"])], ["keda"])
+    _check("[registry] known ids", A.known_ids(), ("keda",))
+
+    def _fake_parse(obj, generated):
+        return H.Autoscaler(kind="FleetScaler", name=obj["metadata"]["name"], namespace="acme",
+                            target_kind="Deployment", target_name=obj["spec"]["target"],
+                            metrics=[H.HpaMetric("cpu", "Utilization", obj["spec"]["cpuTarget"])],
+                            api_version="scale.example.com/v1")
+    fake = A.ScalerAdapter(
+        id="fleet", kind="FleetScaler", api_version="scale.example.com/v1", group="scale.example.com",
+        version="v1", plural="fleetscalers", parse=_fake_parse,
+        owns_hpa=lambda h: None,
+        patch_ops=lambda obj, ov: [("replace", "/spec/cpuTarget", ov.metrics[0].average_utilization,
+                                    "cpu", obj["spec"]["cpuTarget"])])
+    api = _hpa_api()
+    real = api.list_namespaced_custom_object.side_effect
+
+    def _list(group, version, namespace, plural, **kw):
+        if plural == "fleetscalers":
+            return {"items": [{"metadata": {"name": "f"}, "spec": {"target": "web", "cpuTarget": 60}}]}
+        return real(group, version, namespace, plural, **kw)
+    api.list_namespaced_custom_object.side_effect = _list
+    found = H.discover_autoscalers(api, ["acme"], set(), adapters=[fake])
+    _check("[registry] a new adapter is discovered through the same path",
+           [(x.kind, x.metrics[0].target) for x in found[("acme", "Deployment", "web")]],
+           [("FleetScaler", 60)])
+    from src.webhook_cache import _parse
+    from src.webhook_hpa import build_hpa_patches
+    with patch.dict(A.ADAPTERS, {"fleet": fake}):
+        ro = _parse(_cr_doc_with_hpa(kind="FleetScaler", ref_name="f"))
+        ops = build_hpa_patches({"kind": "FleetScaler", "metadata": {"name": "f"},
+                                 "spec": {"cpuTarget": 60}}, ro.hpa, "acme/web")
+    _check("[registry] ...parsed from a CR and patched through the same webhook path",
+           (ro.hpa.kind, [(o.op, o.path, o.value) for o in ops][0]),
+           ("FleetScaler", ("replace", "/spec/cpuTarget", 88)))
+    _check("[registry] outside the registry an unknown kind is rejected again",
+           _parse(_cr_doc_with_hpa(kind="FleetScaler", ref_name="f")).hpa, None)
+
+
+def _hc(name, base=None, new=None, usage=None):
+    """ContainerState shorthand: cpu values in millicores."""
+    from src.hpa import ContainerState
+    return ContainerState(name, baseline={"cpu": base} if base is not None else {},
+                          new={"cpu": new} if new is not None else {},
+                          usage={"cpu": usage} if usage is not None else {})
+
+
+def _hpa_plan(mode="adjust", containers=None, metrics=None, saturated=False, rc=None,
+              cr_hpa=None, oom_memory_up=False, anchors=None, source_targets=None, **cfg):
+    from src import hpa as H
+    metrics = metrics if metrics is not None else [H.HpaMetric("cpu", "Utilization", 70)]
+    a = H.Autoscaler(kind="HorizontalPodAutoscaler", name="web", namespace="acme",
+                     target_kind="Deployment", target_name="web", metrics=metrics,
+                     min_replicas=2, max_replicas=10, current_replicas=10 if saturated else 3,
+                     source_targets=source_targets or {})
+    rc = rc or _hpa_cfg(mode=mode, **cfg)
+    return H.plan_autoscaler(a, containers, rc, cr_hpa=cr_hpa, anchors=anchors,
+                             oom_memory_up=oom_memory_up), rc
+
+
+def section_hpa_planning() -> None:
+    """The scale-point math: adjust / preserve / preserveUnlessUnderProvisioned,
+    bounds, the idle-HPA headroom rule, multi-container sums, skip."""
+    _section("HPA-aware — planning math (modes, bounds, idle rule, multi-container)")
+
+    from src import hpa as H
+
+    # ── adjust: in bounds ───────────────────────────────────────────────
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 800, 500)])
+    m = plan.metrics[0]
+    _check("[adjust] new target = round(1000m x 70% / 800m) = 88", m.new_target, 88)
+    _check("[adjust] the old target is the HPA's", (m.old_target, m.live_target), (70, 70))
+    _check("[adjust] request sums are pod-level", (m.old_request, m.new_request), (1000, 800))
+    _check("[adjust] scale point 700m -> 704m (round-off only)",
+           (m.old_scale_point, m.new_scale_point), (700.0, 704.0))
+    _check("[adjust] branch adjusted, request untouched", (m.branch, m.request_action, plan.requests),
+           ("adjusted", "", {}))
+    _check("[adjust] the CR section carries the ref and the new target",
+           plan.section(),
+           {"ref": {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "name": "web"},
+            "metrics": [{"resource": "cpu", "averageUtilization": 88}]})
+    _check("[adjust] the log text shows the math and the anchor",
+           "round(700m x 100 / 800m)" in m.detail and "anchored at 1000m x 70%" in m.detail
+           and "scale point 700m -> 704m" in m.detail, True)
+    _check("[adjust] a changed target needs the autoscaler object changed", m.needs_autoscaler_change, True)
+
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 1000, 500)])
+    m = plan.metrics[0]
+    _check("[adjust] unchanged request keeps the target and says so",
+           (m.new_target, m.branch, m.needs_autoscaler_change), (70, "unchanged", False))
+    _check("[adjust] unchanged target is still carried (the webhook keeps applying it)",
+           plan.section()["metrics"][0]["averageUtilization"], 70)
+
+    # ── adjust: out of bounds, headroom rule ────────────────────────────
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 500, 300)])
+    m = plan.metrics[0]
+    _check("[adjust-oob] needed 140% > 90%: target set to the bound", (m.new_target, m.branch), (90, "bounded"))
+    _check("[adjust-oob] usage 300m: 500m x 90% = 450m >= 300m x 1.2 -> request kept",
+           (m.new_request, m.request_action, plan.requests), (500, "", {}))
+    _check("[adjust-oob] the log says which branch fired",
+           "nearest bound 90%" in m.detail and "headroom checked" in m.detail, True)
+
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 500, 450)])
+    m = plan.metrics[0]
+    _check("[adjust-oob] usage 450m: scale point would sit below usage + 20% -> request raised",
+           (m.new_request, m.request_action, plan.requests), (600, "raised-for-headroom", {"app": {"cpu": 600}}))
+    _check("[adjust-oob] ...and the target stays at the bound", (m.new_target, m.branch), (90, "bounded"))
+    _check("[adjust-oob] raised scale point is >= usage x 1.2", m.new_scale_point >= 450 * 1.2, True)
+
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 100, 900)])
+    _check("[adjust-oob] the raise never goes above the current request",
+           plan.metrics[0].new_request, 1000)
+
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 33, 30)],
+                        metrics=[H.HpaMetric("cpu", "Utilization", 90)])
+    m = plan.metrics[0]
+    _check("[idle] 90% target, 3% usage: request rises just enough for the headroom (33m -> 40m)",
+           m.new_request, 40)
+    _check("[idle] the HPA target is not touched (no GitOps drift)",
+           (m.new_target, m.live_target, m.needs_autoscaler_change), (90, 90, False))
+
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 500, None)])
+    m = plan.metrics[0]
+    _check("[adjust-oob] unknown usage: the request is held, never accepted unchecked",
+           (m.new_target, m.new_request, m.request_action), (70, 1000, "held-usage-unknown"))
+
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 500, 450)], scale_point_headroom=0.0)
+    _check("[adjust-oob] headroom is configurable (0 -> 450m x 100 / 90 = 500m, no raise)",
+           plan.metrics[0].new_request, 500)
+
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 2000, 900)])
+    m = plan.metrics[0]
+    _check("[adjust-oob] request grows past the low bound: target 50%, scale point rises, no raise needed",
+           (m.new_target, m.new_request, m.branch), (50, 2000, "bounded"))
+
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 1000, 300)],
+                        metrics=[H.HpaMetric("cpu", "Utilization", 95)])
+    _check("[adjust] a target already above the max is not pulled in",
+           (plan.metrics[0].new_target, plan.metrics[0].branch), (95, "unchanged"))
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 900, 300)],
+                        metrics=[H.HpaMetric("cpu", "Utilization", 95)])
+    _check("[adjust] ...even when the needed target (106%) is out of range: kept at 95",
+           plan.metrics[0].new_target, 95)
+
+    # ── preserve ────────────────────────────────────────────────────────
+    plan, _ = _hpa_plan("preserve", [_hc("app", 1000, 500, 300)])
+    m = plan.metrics[0]
+    _check("[preserve] a request cut that would need >90% is clamped (500m -> 774m)",
+           (m.new_request, m.request_action, plan.requests), (774, "clamped", {"app": {"cpu": 774}}))
+    _check("[preserve] the target lands inside the bounds and the scale point is kept",
+           (m.new_target, abs(m.new_scale_point - m.old_scale_point) < 7), (90, True))
+    plan, _ = _hpa_plan("preserve", [_hc("app", 1000, 2000, 300)])
+    _check("[preserve] a request increase that would need <50% is clamped (2000m -> 1414m)",
+           (plan.metrics[0].new_request, plan.metrics[0].new_target), (1414, 50))
+    plan, _ = _hpa_plan("preserve", [_hc("app", 1000, 800, 300)])
+    _check("[preserve] in bounds: request untouched, target adjusts",
+           (plan.metrics[0].new_request, plan.metrics[0].new_target, plan.requests), (800, 88, {}))
+    plan, _ = _hpa_plan("preserve", [_hc("app", 1000, 33, 30)],
+                        metrics=[H.HpaMetric("cpu", "Utilization", 90)])
+    _check("[preserve] idle 90% HPA: the request cannot drop (33m -> 995m); this is the documented cost",
+           (plan.metrics[0].new_request, plan.metrics[0].new_target), (995, 90))
+    plan, _ = _hpa_plan("preserve", [_hc("app", 1000, 2000, 300)], oom_memory_up=True)
+    _check("[preserve] OOM exemption only covers memory: cpu is still clamped",
+           plan.metrics[0].new_request, 1414)
+    from src.hpa import ContainerState
+    mem = ContainerState("app", baseline={"memory": 1024 << 20}, new={"memory": 2048 << 20},
+                         usage={"memory": 900 << 20})
+    plan, _ = _hpa_plan("preserve", [mem], metrics=[H.HpaMetric("memory", "Utilization", 70)],
+                        oom_memory_up=True)
+    _check("[preserve] OOM-driven memory growth is not clamped",
+           (plan.metrics[0].new_request, plan.requests), (2048 << 20, {}))
+    plan, _ = _hpa_plan("preserve", [mem], metrics=[H.HpaMetric("memory", "Utilization", 70)])
+    _check("[preserve] ...but a plain memory increase is, to a whole MiB",
+           plan.metrics[0].new_request % (1 << 20), 0)
+
+    # ── preserveUnlessUnderProvisioned ──────────────────────────────────
+    plan, _ = _hpa_plan("preserveUnlessUnderProvisioned", [_hc("app", 1000, 1500, 900)], saturated=True)
+    m = plan.metrics[0]
+    _check("[unless] saturated at maxReplicas + request increase: request allowed",
+           (m.new_request, plan.requests), (1500, {}))
+    _check("[unless] ...target kept, the scale point rises 700m -> 1050m",
+           (m.new_target, m.branch, m.new_scale_point), (70, "saturated-increase", 1050.0))
+    plan, _ = _hpa_plan("preserveUnlessUnderProvisioned", [_hc("app", 1000, 1500, 900)], saturated=False)
+    _check("[unless] not saturated: behaves like preserve (1500m needs 47%, clamped to 1414m)",
+           plan.metrics[0].new_request, 1414)
+    plan, _ = _hpa_plan("preserveUnlessUnderProvisioned", [_hc("app", 1000, 500, 300)], saturated=True)
+    _check("[unless] saturated but a decrease: still clamped like preserve",
+           plan.metrics[0].new_request, 774)
+
+    # ── ignore / non-utilization ────────────────────────────────────────
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 800, 500)],
+                        metrics=[H.HpaMetric("cpu", "AverageValue", None)])
+    _check("[averagevalue] absolute target: nothing to adjust, nothing carried",
+           (plan.metrics, plan.requests, plan.section()), ([], {}, None))
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 800, 500)], metrics=[])
+    _check("[external-only] no cpu/memory metric: nothing to adjust",
+           (plan.metrics, plan.section()), ([], None))
+
+    # ── multi-container: Utilization is on the pod sum ──────────────────
+    two = [_hc("app", 600, 500, 200), _hc("side", 400, 400, 100)]
+    plan, _ = _hpa_plan(containers=two)
+    m = plan.metrics[0]
+    _check("[multi] old/new request are the pod sums (1000m -> 900m)", (m.old_request, m.new_request), (1000, 900))
+    _check("[multi] target uses the sum: round(1000 x 70% / 900) = 78 (per-container math would give 84)",
+           m.new_target, 78)
+    two = [_hc("app", 600, 300, 200), _hc("side", 400, 400, 100)]
+    plan, _ = _hpa_plan("preserve", two)
+    m = plan.metrics[0]
+    got = plan.requests
+    _check("[multi] preserve clamps the SUM (700m -> >=774m) and spreads it over both containers",
+           (m.new_request >= 774, got["app"]["cpu"] > 300, got["side"]["cpu"] > 400), (True, True, True))
+    _check("[multi] spread keeps the ratio (within rounding)",
+           abs(got["app"]["cpu"] / got["side"]["cpu"] - 300 / 400) < 0.01, True)
+    _check("[multi] clamped sum lands the target in bounds", 50 <= m.new_target <= 90, True)
+    fixed = [_hc("app", 600, 300, 200), _hc("side", 400, None, None)]
+    plan, _ = _hpa_plan("preserve", fixed)
+    _check("[multi] a container the tool does not manage keeps its request; the managed one absorbs the clamp",
+           (plan.requests, plan.metrics[0].new_request), ({"app": {"cpu": 374}}, 774))
+    scoped = [_hc("app", 600, 300, 200), _hc("side", 400, 400, 100)]
+    plan, _ = _hpa_plan(containers=scoped, metrics=[H.HpaMetric("cpu", "Utilization", 70, "app")])
+    m = plan.metrics[0]
+    _check("[container-scoped] a container metric (ContainerResource / KEDA containerName) uses that container only",
+           (m.old_request, m.new_request, m.new_target, m.scope), (600, 300, 90, ("app",)))
+    _check("[container-scoped] the CR entry names the container",
+           plan.section()["metrics"][0].get("container"), "app")
+    plan, _ = _hpa_plan(containers=scoped, metrics=[H.HpaMetric("cpu", "Utilization", 70, "nope")])
+    _check("[container-scoped] a container the workload does not have: no change, a note",
+           (plan.metrics, len(plan.notes)), ([], 1))
+    plan, _ = _hpa_plan(containers=[_hc("app", None, 300, 200)])
+    _check("[no-baseline] a container with no request to preserve: target not adjusted, a note",
+           (plan.metrics, len(plan.notes)), ([], 1))
+
+    # ── hpaSkipScaledResources ──────────────────────────────────────────
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 300, 200)], skip_scaled_resources=True)
+    m = plan.metrics[0]
+    _check("[skip] the scaled resource is held at what pods run with (300m -> 1000m)",
+           plan.requests, {"app": {"cpu": 1000}})
+    _check("[skip] target untouched, nothing carried onto the CR",
+           (m.new_target, m.branch, m.emit, plan.section()), (70, "skipped", False, None))
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 300, 200)], skip_scaled_resources=True,
+                        cr_hpa={"ref": {"kind": "HorizontalPodAutoscaler", "name": "web"},
+                                "metrics": [{"resource": "cpu", "averageUtilization": 88}]})
+    _check("[skip] a target the CR already carries keeps being carried (no silent revert)",
+           (plan.metrics[0].new_target, plan.section()["metrics"][0]["averageUtilization"]), (88, 88))
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 300, 200)], skip_scaled_resources=True,
+                        metrics=[H.HpaMetric("cpu", "AverageValue", None)])
+    _check("[skip] AverageValue resources are held too", plan.requests, {"app": {"cpu": 1000}})
+
+    import json as _json_a
+    # ── anchor: every target derives from the scale point, not the last target ──
+    cr88 = {"ref": {"kind": "HorizontalPodAutoscaler", "name": "web"},
+            "metrics": [{"resource": "cpu", "averageUtilization": 88}]}
+    anchor = {"ref": "HorizontalPodAutoscaler/web", "m": {"cpu": {"sp": 70000, "src": 70}}}
+    plan, _ = _hpa_plan(containers=[_hc("app", 800, 800, 500)], cr_hpa=cr88, anchors=anchor)
+    m = plan.metrics[0]
+    _check("[anchor] the CR's target is what is in effect; the anchor decides the new one",
+           (m.old_target, m.new_target, m.live_target, m.branch), (88, 88, 70, "unchanged"))
+    _check("[anchor] ...and the autoscaler object is flagged as needing the change",
+           m.needs_autoscaler_change, True)
+    _check("[anchor] the plan re-emits the same scale point and source (nothing re-derived), "
+           "records the target asked for and the pod-sum composition",
+           _json_a.loads(plan.anchor_annotation())["m"]["cpu"],
+           {"sp": 70000, "src": 70, "set": 88, "names": ["app"], "fixed": 0})
+    plan, _ = _hpa_plan(containers=[_hc("app", 800, 800, 500)], cr_hpa=cr88)
+    _check("[anchor] no anchor yet: the autoscaler's own target x the current request is taken",
+           (plan.metrics[0].anchor_sp, plan.metrics[0].new_target, plan.metrics[0].reanchored),
+           (800 * 70, 70, True))
+    plan, _ = _hpa_plan(containers=[_hc("app", 800, 800, 500)], cr_hpa={
+        "ref": {"kind": "HorizontalPodAutoscaler", "name": "someone-else"},
+        "metrics": [{"resource": "cpu", "averageUtilization": 88}]}, anchors=anchor)
+    _check("[anchor] a CR section for another autoscaler is ignored", plan.metrics[0].old_target, 70)
+    other = {"ref": "ScaledObject/web", "m": {"cpu": {"sp": 99999, "src": 70}}}
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 1000, 500)], anchors=other)
+    _check("[anchor] an anchor recorded for another autoscaler (identity change) is not reused",
+           (plan.metrics[0].anchor_sp, plan.metrics[0].reanchored), (70000, True))
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 2000, 500)], anchors=anchor)
+    _check("[anchor] a request GROWTH lowers the target against the anchor (35% -> bounded at 50%)",
+           (plan.metrics[0].new_target, plan.metrics[0].branch), (50, "bounded"))
+    _check("[anchor] anchors for metrics the autoscaler dropped are discarded",
+           _hpa_plan(containers=[_hc("app", 1000, 1000, 500)], anchors=anchor,
+                     metrics=[H.HpaMetric("memory", "AverageValue", None)])[0].anchor_annotation(), None)
+
+    # ── operator edits are respected (re-anchor) ─────────────────────────
+    with _LogCapture("src.hpa") as _c:
+        plan, _ = _hpa_plan(containers=[_hc("app", 800, 800, 500)],
+                            metrics=[H.HpaMetric("cpu", "Utilization", 60)], cr_hpa=cr88, anchors=anchor)
+    m = plan.metrics[0]
+    _check("[operator] the autoscaler's own target changed (70 -> 60): re-anchor on 60% x the current request",
+           (m.anchor_sp, m.src, m.reanchored, m.new_target), (800 * 60, 60, True, 60))
+    _check("[operator] ...the old CR target is not kept; the operator's value wins",
+           (m.old_target, m.branch), (60, "unchanged"))
+    _check("[operator] the re-anchor is reported at INFO",
+           any(n.startswith("INFO") and "re-anchoring" in n for n in plan.notes), True)
+    webhook_on = {"cpu": {"src": 70, "set": 88}}
+    plan, _ = _hpa_plan(containers=[_hc("app", 800, 800, 500)],
+                        metrics=[H.HpaMetric("cpu", "Utilization", 88)], cr_hpa=cr88,
+                        anchors=anchor, source_targets=webhook_on)
+    _check("[operator] webhook on: the live 88% is its own patch, the recorded source (70) is the autoscaler's own",
+           (plan.metrics[0].src, plan.metrics[0].reanchored, plan.metrics[0].new_target), (70, False, 88))
+    plan, _ = _hpa_plan(containers=[_hc("app", 800, 800, 500)],
+                        metrics=[H.HpaMetric("cpu", "Utilization", 88)], cr_hpa=cr88,
+                        anchors=anchor, source_targets={"cpu": {"src": 60, "set": 88}})
+    _check("[operator] webhook on: the manifest now says 60 -> re-anchor on 60 (recorded at the patch)",
+           (plan.metrics[0].src, plan.metrics[0].reanchored, plan.metrics[0].new_target), (60, True, 60))
+    plan, _ = _hpa_plan(containers=[_hc("app", 800, 800, 500)],
+                        metrics=[H.HpaMetric("cpu", "Utilization", 75)], cr_hpa=cr88,
+                        anchors=anchor, source_targets=webhook_on)
+    _check("[operator] webhook on, live value is neither the recorded write nor the anchor's source: "
+           "somebody edited the object -> their value is the source",
+           (plan.metrics[0].src, plan.metrics[0].reanchored), (75, True))
+
+    # ── deadband ────────────────────────────────────────────────────────
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 990, 500)])
+    m = plan.metrics[0]
+    _check("[deadband] 71% recomputed vs 70% in effect: inside the 2-point deadband, target kept",
+           (m.new_target, m.branch, plan.section()["metrics"][0]["averageUtilization"]), (70, "unchanged"
+           , 70))
+    _check("[deadband] ...the anchor is untouched, so it cannot accumulate", plan.anchors["cpu"]["sp"], 70000)
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 980, 500)])
+    _check("[deadband] 71.4 -> 71%: still inside (1 point)", plan.metrics[0].new_target, 70)
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 970, 500)])
+    _check("[deadband] 72% is 2 points away: written", plan.metrics[0].new_target, 72)
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 990, 500)], target_deadband=0)
+    _check("[deadband] hpaTargetDeadband 0 follows every change", plan.metrics[0].new_target, 71)
+
+    # ── drift / ratchet over many noisy syncs ───────────────────────────
+    import random as _random
+    rng = _random.Random(7)
+    rc_sim = _hpa_cfg(mode="adjust", target_min=20, target_max=100)
+    req, cr, ann = 1000, None, None
+    worst, targets, grown = 0.0, [], []
+    for i in range(60):
+        want = rng.randint(600, 1400)
+        cs = [_hc("app", req, want, 500)]
+        a = H.Autoscaler(kind="HorizontalPodAutoscaler", name="web", namespace="acme",
+                         target_kind="Deployment", target_name="web",
+                         metrics=[H.HpaMetric("cpu", "Utilization", 50)], min_replicas=2,
+                         max_replicas=10, current_replicas=3)     # webhook off: the HPA keeps its 50
+        plan = H.plan_autoscaler(a, cs, rc_sim, cr_hpa=cr, anchors=H.parse_anchor(
+            {H.HPA_ANCHOR_ANNOTATION: ann} if ann else None))
+        m = plan.metrics[0]
+        req, cr, ann = m.new_request, plan.section(), plan.anchor_annotation()
+        worst = max(worst, abs(req * m.new_target - 50 * 1000) / (50 * 1000))
+        targets.append((req, m.new_target))
+    _check("[drift] 60 noisy syncs from a 50% start: the scale point never leaves the anchor by more "
+           "than the deadband + rounding (<= 8%; the previous-target rebasing drifted 31%)", worst <= 0.08, True)
+    same = {t for r, t in targets if r == 1000}
+    _check("[ratchet] the same request always maps to the same target (no memory of the path)",
+           len(same) <= 1 or max(same) - min(same) <= 2, True)
+    for r in (500, 1000, 2000):
+        a = H.Autoscaler(kind="HorizontalPodAutoscaler", name="web", namespace="acme",
+                         target_kind="Deployment", target_name="web",
+                         metrics=[H.HpaMetric("cpu", "Utilization", 50)])
+        pl = H.plan_autoscaler(a, [_hc("app", r, r, 400)], rc_sim, anchors=H.parse_anchor(
+            {H.HPA_ANCHOR_ANNOTATION: ann}))
+        grown.append(abs(pl.metrics[0].anchor_sp - 50 * 1000))
+    _check("[ratchet] the anchor itself never moves while the autoscaler's own target is unchanged",
+           grown, [0, 0, 0])
+
+    # ── finalize: hard invariants move the request ──────────────────────
+    cs = [_hc("app", 1000, 800, 500)]
+    plan, rc = _hpa_plan(containers=cs)
+    H.finalize_plan(plan, cs, {"app": {"cpu": 1000}}, rc)
+    m = plan.metrics[0]
+    _check("[finalize] target is re-derived from the request that ends up in the CR",
+           (m.new_request, m.new_target), (1000, 70))
+    cs = [_hc("app", 1000, 500, 450)]
+    plan, rc = _hpa_plan("preserve", cs)
+    H.finalize_plan(plan, cs, {"app": {"cpu": 500}}, rc)
+    m = plan.metrics[0]
+    _check("[finalize] a max bound that undoes a preserve clamp: target falls back to the bound",
+           (m.new_request, m.new_target, m.branch), (500, 90, "bounded"))
+
+    # ── pure helpers ────────────────────────────────────────────────────
+    _check("[math] needed_target rounds half up (87.5 -> 88)", H.needed_target(1000 * 70, 800), 88)
+    _check("[math] same request, same target", H.needed_target(1000 * 70, 1000), 70)
+
+
+def _hpa_entries(*, containers, prom_by_container, hpa_lookup, state=None, mode="adjust",
+                 failed=(), annotations=None, webhook=False, cfg_fn=None, name="web",
+                 target_kind="Deployment", skip_containers=(), pod_requests=None, usage_fn=None,
+                 unreadable=()):
+    """Run `_build_entries` for one workload with Prometheus mocked per container."""
+    from types import SimpleNamespace
+    from src.workload import WorkloadRecommendation as _WRec
+    from src.writeback_webhook import _build_entries
+
+    rec = _WRec(name=name, namespace="acme", target_kind=target_kind, target_name=name,
+                containers=containers, annotations=annotations or {})
+    rec.skip_containers = list(skip_containers)
+    cfg = _base_config()
+    cfg.prometheus_url = "http://prom:9090"
+    cfg.resource.hpa_mode = mode
+    cfg.hpa_webhook_enabled = webhook
+    if cfg_fn:
+        cfg_fn(cfg)
+
+    def _prom(container, _rec, _url, _rc):
+        return SimpleNamespace(**prom_by_container[container.container_name])
+
+    usage = usage_fn if usage_fn is not None else (lambda *_a: None)
+    with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", side_effect=_prom), \
+            patch("src.writeback_webhook._hpa_query_usage", side_effect=usage):
+        entries, held = _build_entries(
+            [(rec, cfg)],
+            oom_state_lookup={("acme", name): state} if state else None,
+            hpa_lookup=hpa_lookup, hpa_failed_namespaces=set(failed),
+            pod_requests_lookup=pod_requests, hpa_unreadable_namespaces=set(unreadable))
+    return entries, rec, cfg
+
+
+def _hpa_prom(cpu_req, observed=None, cpu_lim=None, mem_req=256, mem_lim=512):
+    M = 1024 * 1024
+    return {"cpu_request_m": cpu_req, "memory_request_bytes": mem_req * M,
+            "cpu_limit_m": cpu_lim if cpu_lim is not None else max(cpu_req * 2, 1),
+            "memory_limit_bytes": mem_lim * M,
+            "observed_cpu_m": observed, "observed_memory_bytes": None}
+
+
+def _hpa_lookup(*autoscalers):
+    out: dict = {}
+    for a in autoscalers:
+        out.setdefault((a.namespace, a.target_kind, a.target_name), []).append(a)
+    return out
+
+
+def _autoscaler(metrics=None, kind="HorizontalPodAutoscaler", name="web", target="web",
+                target_kind="Deployment", saturated=False):
+    from src import hpa as H
+    return H.Autoscaler(
+        kind=kind, name=name, namespace="acme", target_kind=target_kind, target_name=target,
+        metrics=metrics if metrics is not None else [H.HpaMetric("cpu", "Utilization", 70)],
+        min_replicas=2, max_replicas=10, current_replicas=10 if saturated else 3,
+        api_version="keda.sh/v1alpha1" if kind == "ScaledObject" else "autoscaling/v2")
+
+
+def section_hpa_writeback() -> None:
+    """HPA planning inside the sync: where it sits in the pipeline, what the CR
+    carries, the invariants it must not break, the MR text and the logs."""
+    _section("HPA-aware — write-back (pipeline order, CR spec.hpa, MR, logs)")
+
+    import json as _json_mod
+    from src import hpa as H
+    from src.workload import ContainerRecommendation as _CRec
+    from src.writeback_webhook import (
+        _direct_apply_body, _direct_unchanged, _log_hpa_manual_summary, _mr_description,
+        _render_cr_doc, fetch_oom_state,
+    )
+
+    def _tmpl(cpu="1000m"):
+        return {"requests": {"cpu": cpu, "memory": "256Mi"},
+                "limits": {"cpu": "2", "memory": "512Mi"}}
+
+    app = lambda cpu="1000m": _CRec(container_name="app", template_resources=_tmpl(cpu))  # noqa: E731
+
+    # ── adjust ──────────────────────────────────────────────────────────
+    entries, rec, cfg = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(800, 500, 1600)},
+        hpa_lookup=_hpa_lookup(_autoscaler()))
+    e = entries[0]
+    _check("[adjust] requests are rightsized as before (HPA never clamps in adjust)",
+           e.containers[0]["requests"]["cpu"], "800m")
+    _check("[adjust] the entry carries spec.hpa with the recomputed target",
+           e.hpa, {"ref": {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+                           "name": "web"},
+                   "metrics": [{"resource": "cpu", "averageUtilization": 88}]})
+    _check("[adjust] the plan is kept for logs and the MR (old/new target + math)",
+           (e.hpa_report[0].old_target, e.hpa_report[0].new_target,
+            e.hpa_report[0].old_request, e.hpa_report[0].new_request), (70, 88, 1000, 800))
+    _check("[observed] usage the planner needs is captured on the container",
+           rec.containers[0].observed_cpu_m, 500)
+
+    # ── no HPA / ignore / not a cpu-memory Utilization HPA ──────────────
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(800)},
+                               hpa_lookup={})
+    _check("[none] workload without an autoscaler: no spec.hpa", entries[0].hpa, None)
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(800)},
+                               hpa_lookup=_hpa_lookup(_autoscaler()), mode="ignore")
+    _check("[ignore] hpaMode ignore: no spec.hpa and the request is the plain recommendation",
+           (entries[0].hpa, entries[0].containers[0]["requests"]["cpu"]), (None, "800m"))
+    for label, metrics in (
+            ("AverageValue", [H.HpaMetric("cpu", "AverageValue", None)]),
+            ("external-only", [])):
+        entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(300)},
+                                   hpa_lookup=_hpa_lookup(_autoscaler(metrics)), mode="preserve")
+        _check(f"[{label}] still rightsized, no spec.hpa",
+               (entries[0].hpa, entries[0].containers[0]["requests"]["cpu"]), (None, "300m"))
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(800)},
+        hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("memory", "Utilization", 70)])))
+    _check("[other-resource] an HPA on memory only leaves the cpu recommendation alone",
+           entries[0].containers[0]["requests"]["cpu"], "800m")
+
+    # ── KEDA ────────────────────────────────────────────────────────────
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(800, 500)},
+        hpa_lookup=_hpa_lookup(_autoscaler(kind="ScaledObject")))
+    _check("[keda] a ScaledObject cpu trigger gets its own ref and target",
+           (entries[0].hpa["ref"], entries[0].hpa["metrics"]),
+           ({"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject", "name": "web"},
+            [{"resource": "cpu", "averageUtilization": 88}]))
+
+    # ── preserve + invariants ───────────────────────────────────────────
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(500, 300, cpu_lim=600)},
+        hpa_lookup=_hpa_lookup(_autoscaler()), mode="preserve")
+    c = entries[0].containers[0]
+    _check("[preserve] request clamped so the target stays <= 90 (500m -> 774m)",
+           c["requests"]["cpu"], "774m")
+    _check("[preserve] a clamp-up never leaves request > limit: the limit follows (600m -> 774m)",
+           c["limits"]["cpu"], "774m")
+    _check("[preserve] spec.hpa carries the in-bounds target",
+           entries[0].hpa["metrics"][0]["averageUtilization"], 90)
+
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(500, 300, cpu_lim=600)},
+        hpa_lookup=_hpa_lookup(_autoscaler()), mode="preserve",
+        cfg_fn=lambda cfg: setattr(cfg.resource, "max_cpu_request_m", 600))
+    e = entries[0]
+    _check("[order] the max request bound is a hard invariant: it wins over the preserve clamp",
+           e.containers[0]["requests"]["cpu"], "600m")
+    _check("[order] ...and the target is re-derived from the request that ends up in the CR (bound, 90%)",
+           (e.hpa["metrics"][0]["averageUtilization"], e.hpa_report[0].branch), (90, "bounded"))
+    _check("[order] the log text says a bound moved the request off the plan",
+           "bound or floor moved the request" in e.hpa_report[0].detail, True)
+
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(500, 300, cpu_lim=600)},
+        hpa_lookup=_hpa_lookup(_autoscaler()), mode="preserve",
+        cfg_fn=lambda cfg: setattr(cfg.resource, "min_cpu_request_m", 800))
+    _check("[order] the min request floor still applies after the HPA step",
+           entries[0].containers[0]["requests"]["cpu"], "800m")
+
+    # idle HPA at 90%: target untouched, request lifted just enough for the headroom
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(33, 30, cpu_lim=66)},
+        hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90)])))
+    e = entries[0]
+    _check("[idle] request lifted to 40m so scale point 36m stays 20% above usage 30m",
+           e.containers[0]["requests"]["cpu"], "40m")
+    _check("[idle] the limit is never below the request", e.containers[0]["limits"]["cpu"], "66m")
+    _check("[idle] the HPA target is not changed", e.hpa_report[0].needs_autoscaler_change, False)
+
+    # ── interplay with the other guardrails ─────────────────────────────
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(500, 300, cpu_lim=1000)},
+        hpa_lookup=_hpa_lookup(_autoscaler()),
+        state={"containers": {"app": {"requests": {"cpu": "1000m", "memory": "256Mi"},
+                                      "limits": {"cpu": "2", "memory": "512Mi"}}}},
+        cfg_fn=lambda cfg: setattr(cfg.resource, "max_change_percent", 10))
+    e = entries[0]
+    _check("[max-change] the change cap runs first (1000m -> 900m)...",
+           e.containers[0]["requests"]["cpu"], "900m")
+    _check("[max-change] ...and the HPA target follows the capped request (round(1000 x 70 / 900) = 78)",
+           e.hpa["metrics"][0]["averageUtilization"], 78)
+
+    from datetime import datetime, timezone
+    recent = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(500, 300, cpu_lim=1000)},
+        hpa_lookup=_hpa_lookup(_autoscaler()),
+        state={"containers": {"app": {"requests": {"cpu": "1000m", "memory": "256Mi"},
+                                      "limits": {"cpu": "2", "memory": "512Mi"}}},
+               "annotations": {"kube-resource-updater.io/last-changed": recent}},
+        cfg_fn=lambda cfg: setattr(cfg.resource, "cooldown_hours", 24))
+    e = entries[0]
+    _check("[cooldown] values kept -> the target does not move (still the HPA's 70)",
+           (e.containers[0]["requests"]["cpu"], e.hpa["metrics"][0]["averageUtilization"]),
+           ("1000m", 70))
+
+    live = {"containers": {"app": {"requests": {"cpu": "800m", "memory": "256Mi"},
+                                   "limits": {"cpu": "2", "memory": "512Mi"}}},
+            "annotations": {"kube-resource-updater.io/hpa-anchor":
+                            '{"m":{"cpu":{"sp":70000,"src":70}},"ref":"HorizontalPodAutoscaler/web"}'},
+            "hpa": {"ref": {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+                            "name": "web"},
+                    "metrics": [{"resource": "cpu", "averageUtilization": 88}]}}
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(800, 500, 1600)},
+        hpa_lookup=_hpa_lookup(_autoscaler()), state=live)
+    _check("[baseline] the live CR's request AND target are the baseline: a steady sync keeps 88%",
+           (entries[0].hpa["metrics"][0]["averageUtilization"], entries[0].hpa_report[0].old_target),
+           (88, 88))
+
+    anchor_ann = _json_mod.loads(entries[0].hpa_annotations["kube-resource-updater.io/hpa-anchor"])
+    _check("[anchor] the entry carries the anchor as a CR annotation (scale point, the source it came from, "
+           "the target asked for, the composition, when it was last seen)",
+           {k: v for k, v in anchor_ann.items() if k != "seen"},
+           {"m": {"cpu": {"sp": 70000, "src": 70, "set": 88, "names": ["app"], "fixed": 0}},
+            "ref": "HorizontalPodAutoscaler/web"})
+    _check("[anchor] ...with a last-seen stamp", isinstance(anchor_ann["seen"], int), True)
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(800, 500, 1600)},
+        hpa_lookup=_hpa_lookup(_autoscaler()))
+    _check("[anchor] first sight: anchored on the HPA's own target x what pods run (1000m x 70%)",
+           {k: v for k, v in _json_mod.loads(
+               entries[0].hpa_annotations["kube-resource-updater.io/hpa-anchor"])["m"]["cpu"].items()
+            if k in ("sp", "src")},
+           {"sp": 70000, "src": 70})
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(800)}, hpa_lookup={})
+    _check("[anchor] no autoscaler: no anchor annotation", entries[0].hpa_annotations, {})
+
+    # ── multi-container ─────────────────────────────────────────────────
+    two = [_CRec(container_name="app", template_resources=_tmpl("600m")),
+           _CRec(container_name="side", template_resources=_tmpl("400m"))]
+    entries, *_ = _hpa_entries(
+        containers=two,
+        prom_by_container={"app": _hpa_prom(500, 200, 1000), "side": _hpa_prom(400, 100, 800)},
+        hpa_lookup=_hpa_lookup(_autoscaler()))
+    _check("[multi] target computed on the pod sum (1000m -> 900m): 78, not the 84 of app alone",
+           entries[0].hpa["metrics"][0]["averageUtilization"], 78)
+    two_skip = [_CRec(container_name="app", template_resources=_tmpl("600m")),
+                _CRec(container_name="side", template_resources=_tmpl("400m"))]
+    entries, *_ = _hpa_entries(
+        containers=two_skip,
+        prom_by_container={"app": _hpa_prom(300, 200, 1000), "side": _hpa_prom(400, 100, 800)},
+        hpa_lookup=_hpa_lookup(_autoscaler()), mode="preserve",
+        skip_containers=["side"])
+    cs = {x["name"]: x for x in entries[0].containers}
+    _check("[multi] a skipped sidecar still counts in the pod sum; the managed container absorbs the clamp",
+           (list(cs), cs["app"]["requests"]["cpu"]), (["app"], "374m"))
+
+    # ── hpaSkipScaledResources ──────────────────────────────────────────
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(300, 200, 600)},
+        hpa_lookup=_hpa_lookup(_autoscaler()),
+        cfg_fn=lambda cfg: setattr(cfg.resource, "hpa_skip_scaled_resources", True))
+    e = entries[0]
+    _check("[skip] the scaled resource keeps what pods run with; memory is still rightsized",
+           (e.containers[0]["requests"]["cpu"], e.containers[0]["requests"]["memory"]),
+           ("1000m", "256Mi"))
+    _check("[skip] the limit is never below the held request",
+           e.containers[0]["limits"]["cpu"], "1000m")
+    _check("[skip] no spec.hpa", e.hpa, None)
+
+    # ── an HPA a scaler generates cannot hold a patched target ──────────
+    owned = _autoscaler(name="keda-hpa-web")
+    owned.owner = ("ScaledObject", "web")
+    with _LogCapture("src.writeback_webhook") as cap:
+        entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(800)},
+                                   hpa_lookup=_hpa_lookup(owned))
+    _check("[owned] a generated HPA with no adapter: warned, never given spec.hpa, its scaled resource held "
+           "(detail in section_hpa_unknown_state)",
+           (entries[0].hpa, "config.hpaAdapters" in cap.text, entries[0].containers[0]["requests"]["cpu"]),
+           (None, True, "1000m"))
+
+    # ── cases the planner cannot decide ─────────────────────────────────
+    entries, *_ = _hpa_entries(
+        containers=[_CRec(container_name="app")],
+        prom_by_container={"app": _hpa_prom(800)}, hpa_lookup=_hpa_lookup(_autoscaler()))
+    _check("[no-baseline] no request anywhere to preserve: rightsized, no spec.hpa",
+           (entries[0].hpa, entries[0].containers[0]["requests"]["cpu"]), (None, "800m"))
+
+    with _LogCapture("src.writeback_webhook") as cap:
+        entries, *_ = _hpa_entries(
+            containers=[app()], prom_by_container={"app": _hpa_prom(800)},
+            hpa_lookup=_hpa_lookup(_autoscaler(), _autoscaler(kind="ScaledObject", name="web-so")))
+    _check("[multiple] two autoscalers on one workload: warned and not adjusted",
+           (entries[0].hpa, "more than one autoscaler" in cap.text), (None, True))
+
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(800)}, hpa_lookup={},
+        failed={"acme"}, state=live)
+    _check("[failed-ns] autoscalers unknown (list failed): the CR's spec.hpa is carried forward",
+           entries[0].hpa, live["hpa"])
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(800)}, hpa_lookup={}, state=live)
+    _check("[gone] discovery succeeded and the autoscaler is gone: spec.hpa is dropped",
+           entries[0].hpa, None)
+
+    with _LogCapture("src.writeback_webhook") as cap:
+        entries, *_ = _hpa_entries(
+            containers=[app()], prom_by_container={"app": _hpa_prom(800)},
+            hpa_lookup=_hpa_lookup(_autoscaler()), state=live,
+            cfg_fn=lambda cfg: (setattr(cfg.resource, "hpa_target_min", 95),
+                                setattr(cfg.resource, "hpa_target_max", 80)))
+    _check("[bounds-conflict] min > max after the annotation merge: HPA step skipped with a warning, spec.hpa carried",
+           (entries[0].hpa, "hpaTargetMin" in cap.text), (live["hpa"], True))
+
+    # ── logs + MR: old/new target, math, mutation disabled ──────────────
+    with _LogCapture("src.writeback_webhook") as cap:
+        entries, *_ = _hpa_entries(
+            containers=[app()], prom_by_container={"app": _hpa_prom(800, 500, 1600)},
+            hpa_lookup=_hpa_lookup(_autoscaler()), webhook=False)
+    _check("[log] the log line shows old/new target and the scale-point math",
+           all(t in cap.text for t in ("acme/web", "HorizontalPodAutoscaler/web", "70%", "88%",
+                                       "anchored at 1000m x 70%", "scale point 700m -> 704m")), True)
+    _check("[log] a per-workload line never repeats the manual-change warning (one summary per run)",
+           "webhook.hpa.enabled" in cap.text, False)
+    with _LogCapture("src.writeback_webhook") as cap2:
+        entries_on, *_ = _hpa_entries(
+            containers=[app()], prom_by_container={"app": _hpa_prom(800, 500, 1600)},
+            hpa_lookup=_hpa_lookup(_autoscaler()), webhook=True)
+        _log_hpa_manual_summary(entries_on)
+    _check("[log] with HPA mutation on there is no manual-change summary", "webhook.hpa.enabled" in cap2.text, False)
+    with _LogCapture("src.writeback_webhook") as cap3:
+        _log_hpa_manual_summary(entries + entries)
+    _check("[log] mutation off: ONE summary warning for the run, listing every target to change",
+           (cap3.text.count("must change"), cap3.text.count("HorizontalPodAutoscaler/web cpu 70% -> 88%")),
+           (1, 2))
+    _check("[log] nothing to change: no summary",
+           (lambda c: (_log_hpa_manual_summary([]), c.text)[1])(_LogCapture("src.writeback_webhook").__enter__()), "")
+
+    e_off, e_on = entries[0], entries_on[0]
+    desc_off = _mr_description([e_off], {}, "overrides")
+    desc_on = _mr_description([e_on], {}, "overrides")
+    _check("[mr] an HPA section lists the autoscaler with old -> new target and the math",
+           all(t in desc_off for t in ("## HPA targets", "HorizontalPodAutoscaler/web", "70% -> 88%",
+                                       "anchored at 1000m x 70%")), True)
+    _check("[mr] mutation off: the description says the target is NOT applied automatically",
+           "NOT applied" in desc_off and "webhook.hpa.enabled" in desc_off, True)
+    _check("[mr] mutation on: the description says it is applied at admission",
+           "NOT applied" not in desc_on and "at admission" in desc_on, True)
+    plain = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(800)},
+                         hpa_lookup={})[0][0]
+    _check("[mr] no HPA anywhere: no HPA section at all",
+           "HPA targets" in _mr_description([plain], {}, "overrides"), False)
+    _check("[mr] the HPA rows do not inflate the container-row count used by truncation",
+           __import__("src.writeback_webhook", fromlist=["x"])._count_container_rows(desc_on),
+           1)
+
+    # ── rendering: git and direct ───────────────────────────────────────
+    doc = _render_cr_doc(e_on, None)
+    _check("[render] gitops CR doc carries spec.hpa", doc["spec"]["hpa"], e_on.hpa)
+    _check("[render] ...and the anchor annotation",
+           doc["metadata"]["annotations"]["kube-resource-updater.io/hpa-anchor"],
+           e_on.hpa_annotations["kube-resource-updater.io/hpa-anchor"])
+    stale = _render_cr_doc(plain, {"metadata": {"annotations": {
+        "kube-resource-updater.io/hpa-anchor": "{}", "team": "x"}}})
+    _check("[render] a stale anchor on the previous doc is dropped when the entry has none; others kept",
+           stale["metadata"]["annotations"].get("kube-resource-updater.io/hpa-anchor", "GONE"), "GONE")
+    _check("[render] operator annotations survive", stale["metadata"]["annotations"]["team"], "x")
+    plain_doc = _render_cr_doc(plain, None)
+    _check("[render] no spec.hpa key when there is nothing to carry", "hpa" in plain_doc["spec"], False)
+    body = _direct_apply_body(e_on, None)
+    _check("[direct] the server-side-apply body carries spec.hpa", body["spec"]["hpa"], e_on.hpa)
+    live_cr = {"containers": {"app": dict(e_on.containers[0])},
+               "selector": dict(e_on.selector_labels), "labels": {
+                   "app.kubernetes.io/managed-by": "kube-resource-updater"},
+               "annotations": dict(body["metadata"]["annotations"]), "managed_fields": []}
+    _check("[direct] identical live CR (incl. hpa): nothing to apply",
+           _direct_unchanged(body, {**live_cr, "hpa": e_on.hpa}), True)
+    _check("[direct] a live CR with a different target is re-applied",
+           _direct_unchanged(body, {**live_cr, "hpa": {**e_on.hpa, "metrics": [
+               {"resource": "cpu", "averageUtilization": 70}]}}), False)
+    _check("[direct] a live CR without spec.hpa is re-applied", _direct_unchanged(body, live_cr), False)
+    body_plain = _direct_apply_body(plain, None)
+    live_plain = {**live_cr, "containers": {"app": dict(plain.containers[0])},
+                  "annotations": dict(body_plain["metadata"]["annotations"])}
+    _check("[direct] the apply body carries the anchor",
+           body["metadata"]["annotations"]["kube-resource-updater.io/hpa-anchor"],
+           e_on.hpa_annotations["kube-resource-updater.io/hpa-anchor"])
+    _check("[direct] a live anchor the new state drops is removed by an apply",
+           _direct_unchanged(body_plain := _direct_apply_body(plain, None), {
+               "containers": {"app": dict(plain.containers[0])},
+               "selector": dict(plain.selector_labels),
+               "labels": {"app.kubernetes.io/managed-by": "kube-resource-updater"},
+               "annotations": {**body_plain["metadata"]["annotations"],
+                               "kube-resource-updater.io/hpa-anchor": "{}"},
+               "managed_fields": []}), False)
+    _check("[direct] a live spec.hpa the new state drops is removed by an apply",
+           _direct_unchanged(body_plain, {**live_plain, "hpa": e_on.hpa}), False)
+    _check("[direct] no hpa on either side: unchanged",
+           _direct_unchanged(body_plain, live_plain), True)
+
+    # ── live CR state read ──────────────────────────────────────────────
+    api = MagicMock()
+    api.list_namespaced_custom_object.return_value = {"items": [
+        {"metadata": {"name": "web"}, "spec": {"containers": [{"name": "app"}],
+                                               "hpa": live["hpa"]}},
+        {"metadata": {"name": "db"}, "spec": {"containers": [{"name": "app"}]}}]}
+    state = fetch_oom_state(api, ["acme"])
+    _check("[state] fetch_oom_state exposes the live spec.hpa",
+           (state[("acme", "web")]["hpa"], state[("acme", "db")]["hpa"]), (live["hpa"], {}))
+
+    # ── plumbing: the public entrypoint hands discovery results to the build ──
+    from src.writeback_webhook import write_back_webhook_all
+    from src.workload import WorkloadRecommendation as _WRec2
+    rec2 = _WRec2(name="web", namespace="acme", target_kind="Deployment", target_name="web",
+                  containers=[app()])
+    cfg2 = _base_config()
+    cfg2.prometheus_url = "http://prom:9090"
+    cfg2.dry_run = True
+    cfg2.resource.hpa_mode = "adjust"
+    with _no_health_gate(), patch("src.writeback_webhook._query_prom_values",
+                                  return_value=__import__("types").SimpleNamespace(
+                                      **_hpa_prom(800, 500, 1600))), \
+            _LogCapture("src.writeback_webhook") as cap:
+        write_back_webhook_all([(rec2, cfg2)], cfg2.cr_writeback, None, "n", "e@x", dry_run=True,
+                               hpa_lookup=_hpa_lookup(_autoscaler()), hpa_failed_namespaces=set())
+    _check("[plumbing] write_back_webhook_all passes the discovered autoscalers into the build",
+           "[hpa] acme/web" in cap.text, True)
+    _check("[plumbing] ...and emits the single manual-change summary (mutation is off)",
+           cap.text.count("must change"), 1)
+
+    # ── a zero recommendation cannot be divided by ──────────────────────
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(0, 0, 0)},
+        hpa_lookup=_hpa_lookup(_autoscaler()))
+    _check("[zero] a zero request recommendation never reaches the division", entries[0].hpa, None)
+
+    # ── the chart's ConfigMap loads into the same Config ────────────────
+    # (covered in section_hpa_chart: values -> ConfigMap -> Config.from_file)
+
+    # ── discovery scope ─────────────────────────────────────────────────
+    from src.workload import WorkloadRecommendation as _WRec
+    mk = lambda ns, mode: (  # noqa: E731
+        _WRec(name="w", namespace=ns, target_kind="Deployment", target_name="w"),
+        resolve_for_workload(_base_config(), {}, {"kube-resource-updater.hpaMode": mode}))
+    api = _hpa_api()
+    found = H.discover_for_workloads(api, [mk("acme", "ignore"), mk("globex", "ignore")], set())
+    _check("[scope] every workload on ignore: the HPA API is never called",
+           (found, api.list_namespaced_custom_object.call_count), ({}, 0))
+    api = _hpa_api()
+    H.discover_for_workloads(api, [mk("acme", "ignore"), mk("globex", "adjust")], set())
+    _check("[scope] only namespaces with a non-ignore workload are listed",
+           sorted({c[1] for c in api.calls}), ["globex"])
+    api = _hpa_api()
+    pairs = [mk("globex", "adjust")]
+    pairs[0][1].hpa_adapters = ["keda"]
+    H.discover_for_workloads(api, pairs, set())
+    _check("[scope] the adapters named in the config are the ones asked about",
+           sorted({c[0] for c in api.calls}), ["horizontalpodautoscalers", "scaledobjects"])
+
+    # ── Config plumbing ─────────────────────────────────────────────────
+    import main as _main
+    base_cfg = _base_config()
+    eff = resolve_for_workload(base_cfg, {}, {"kube-resource-updater.hpaMode": "preserve",
+                                              "kube-resource-updater.hpaTargetMax": "80"})
+    with _LogCapture("main") as cap:
+        _main._log_effective_overrides(
+            _WRec(name="w", namespace="acme", target_kind="Deployment", target_name="w"),
+            eff, base_cfg)
+        _main._log_global_config(eff)
+    _check("[main] per-workload HPA overrides show up in the sync log",
+           "hpaMode=preserve" in cap.text and "hpaTargetMax=80%" in cap.text, True)
+
+    _check("[config] hpa_webhook_enabled defaults to false", _base_config().hpa_webhook_enabled, False)
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        f.write("config:\n  hpaWebhookEnabled: true\n  prometheusUrl: http://p\n")
+    _check("[config] hpaWebhookEnabled read from the ConfigMap",
+           Config.from_file(f.name).hpa_webhook_enabled, True)
+    with patch.dict(os.environ, {"HPA_WEBHOOK_ENABLED": "true"}):
+        _check("[config] HPA_WEBHOOK_ENABLED read from the environment",
+               Config.from_env().hpa_webhook_enabled, True)
+
+
+def _apply_jsonpatch(doc: dict, ops: list[dict]) -> dict:
+    """Minimal RFC 6902 applier (add / replace / remove) for the QA — proves a
+    patch is valid against the object, not merely well-formed."""
+    import copy
+    out = copy.deepcopy(doc)
+    for op in ops:
+        parts = [p.replace("~1", "/").replace("~0", "~") for p in op["path"].split("/")[1:]]
+        node = out
+        for key in parts[:-1]:
+            node = node[int(key)] if isinstance(node, list) else node[key]
+        last = parts[-1]
+        if isinstance(node, list):
+            idx = int(last)
+            if op["op"] == "add":
+                node.insert(idx, op["value"])
+            elif op["op"] == "replace":
+                assert idx < len(node), f"replace past the end: {op['path']}"
+                node[idx] = op["value"]
+            else:
+                del node[idx]
+        elif op["op"] == "replace":
+            assert last in node, f"replace of a missing key: {op['path']}"
+            node[last] = op["value"]
+        elif op["op"] == "add":
+            node[last] = op["value"]
+        else:
+            del node[last]
+    return out
+
+
+def _cr_doc_with_hpa(name="web", ns="acme", kind="HorizontalPodAutoscaler", metrics=None,
+                     ref_name="web"):
+    return {
+        "metadata": {"namespace": ns, "name": name},
+        "spec": {"selector": {"matchLabels": {"app": "web"}},
+                 "containers": [{"name": "app", "requests": {"cpu": "800m"}}],
+                 "hpa": {"ref": {"kind": kind, "name": ref_name},
+                         "metrics": metrics if metrics is not None else [
+                             {"resource": "cpu", "averageUtilization": 88}]}},
+    }
+
+
+def _hpa_v2(name="web", ns="acme", metrics=None, annotations=None):
+    obj = {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+           "metadata": {"name": name, "namespace": ns},
+           "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"},
+                    "minReplicas": 2, "maxReplicas": 10,
+                    "metrics": metrics if metrics is not None else [
+                        {"type": "Resource", "resource": {"name": "cpu", "target": {
+                            "type": "Utilization", "averageUtilization": 70}}}]}}
+    if annotations is not None:
+        obj["metadata"]["annotations"] = annotations
+    return obj
+
+
+def _scaled_obj(name="web", ns="acme", triggers=None, annotations=None):
+    obj = {"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject",
+           "metadata": {"name": name, "namespace": ns},
+           "spec": {"scaleTargetRef": {"name": "web"},
+                    "triggers": triggers if triggers is not None else [
+                        {"type": "cpu", "metricType": "Utilization", "metadata": {"value": "70"}}]}}
+    if annotations is not None:
+        obj["metadata"]["annotations"] = annotations
+    return obj
+
+
+def _fake_pod(name, owner_kind, owner_name, containers, phase="Running", created="2026-01-01T00:00:00Z",
+              deleting=False):
+    """kubernetes-client-shaped pod. `containers`: {name: {"cpu": "100m", "memory": "64Mi"}}."""
+    from types import SimpleNamespace as NS
+    return NS(
+        metadata=NS(name=name, namespace="acme", owner_references=[NS(kind=owner_kind, name=owner_name)],
+                    creation_timestamp=created, deletion_timestamp="x" if deleting else None),
+        spec=NS(containers=[NS(name=n, resources=NS(requests=r, limits=None)) for n, r in containers.items()]),
+        status=NS(phase=phase, container_statuses=[]))
+
+
+def section_hpa_unknown_state() -> None:
+    """Unknown / ambiguous autoscaler state must not shrink the requests the
+    autoscaler scales on: they are held and the CR's spec.hpa is carried."""
+    _section("HPA-aware — unknown state holds the scaled resources; static HPAs; owned HPAs")
+
+    from src import hpa as H
+    from src import hpa_adapters as A
+    from src.workload import ContainerRecommendation as _CRec
+    import src.writeback_webhook as WW
+
+    def _tmpl(cpu="1000m"):
+        return {"requests": {"cpu": cpu, "memory": "256Mi"}, "limits": {"cpu": "2", "memory": "512Mi"}}
+    app = lambda: _CRec(container_name="app", template_resources=_tmpl())  # noqa: E731
+    live = {"containers": {"app": {"requests": {"cpu": "1000m", "memory": "256Mi"},
+                                   "limits": {"cpu": "2", "memory": "512Mi"}}},
+            "annotations": {"kube-resource-updater.io/hpa-anchor":
+                            '{"m":{"cpu":{"sp":70000,"src":70}},"ref":"HorizontalPodAutoscaler/web"}'},
+            "hpa": {"ref": {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "name": "web"},
+                    "metrics": [{"resource": "cpu", "averageUtilization": 70}]}}
+    prom = {"app": _hpa_prom(300, 200, 600, mem_req=128, mem_lim=256)}
+
+    def _held(**kw):
+        with _LogCapture("src.writeback_webhook") as cap:
+            entries, *_ = _hpa_entries(containers=[app()], prom_by_container=prom, **kw)
+        return entries[0], cap.text
+
+    # (a) the HPA list failed / was denied: unknown, not absent
+    e, log = _held(hpa_lookup={}, failed={"acme"}, state=live)
+    _check("[unknown] list failed: the autoscaler's resource (cpu) is held at the live CR value, not rightsized",
+           e.containers[0]["requests"]["cpu"], "1000m")
+    _check("[unknown] ...the other resource is sized as usual", e.containers[0]["requests"]["memory"], "128Mi")
+    _check("[unknown] ...spec.hpa and the anchor are carried unchanged",
+           (e.hpa, e.hpa_annotations), (live["hpa"], {"kube-resource-updater.io/hpa-anchor":
+                                                      live["annotations"]["kube-resource-updater.io/hpa-anchor"]}))
+    _check("[unknown] exactly one WARNING for the workload, naming the reason",
+           (log.count("[hpa] acme/web"), "discovery failed or was not permitted" in log), (1, True))
+    _check("[unknown] the held limit is never below the held request",
+           int(e.containers[0]["limits"]["cpu"].rstrip("m")) >= 1000, True)
+    e, log = _held(hpa_lookup={}, failed={"acme"})
+    _check("[unknown] no CR section to tell which resources are scaled: both cpu and memory are held "
+           "(at the pod-template value when there is no live CR)",
+           (e.containers[0]["requests"]["cpu"], e.containers[0]["requests"]["memory"], e.hpa),
+           ("1000m", "256Mi", None))
+
+    # (a) contradictory bounds
+    e, log = _held(hpa_lookup=_hpa_lookup(_autoscaler()), state=live,
+                   cfg_fn=lambda cfg: (setattr(cfg.resource, "hpa_target_min", 95),
+                                       setattr(cfg.resource, "hpa_target_max", 80)))
+    _check("[bounds] contradictory merged bounds: scaled resource held, spec.hpa carried, one warning",
+           (e.containers[0]["requests"]["cpu"], e.hpa, log.count("[hpa] acme/web")),
+           ("1000m", live["hpa"], 1))
+
+    # (b) two autoscalers
+    both = _hpa_lookup(_autoscaler(), _autoscaler(kind="ScaledObject", name="web-so"))
+    e, log = _held(hpa_lookup=both, state=live)
+    _check("[ambiguous] two autoscalers: scaled resource held, spec.hpa carried (not dropped), one warning",
+           (e.containers[0]["requests"]["cpu"], e.hpa, log.count("[hpa] acme/web"),
+            "more than one autoscaler" in log), ("1000m", live["hpa"], 1, True))
+
+    # (c) adapter denied -> namespace unknown (discovery) and the generated HPA is not swallowed
+    gen = _hpa_obj(name="keda-hpa-web", owner="web")
+    api = _hpa_api(hpas={"acme": [gen]}, keda_status=403)
+    failed: set = set()
+    found = H.discover_autoscalers(api, ["acme", "globex"], failed, adapters=[A.KEDA])
+    _check("[adapter-403] every namespace is unknown when an enabled adapter may not be listed", failed,
+           {"acme", "globex"})
+    gen_a = found[("acme", "Deployment", "web")][0]
+    _check("[adapter-403] the HPA the denied adapter generates is kept (flagged with its owner), not swallowed",
+           (gen_a.name, gen_a.owner), ("keda-hpa-web", ("ScaledObject", "web")))
+    api = _hpa_api(hpas={"acme": [_hpa_obj()]}, keda_status=404)
+    failed = set()
+    H.discover_autoscalers(api, ["acme"], failed, adapters=[A.KEDA])
+    _check("[adapter-404] an absent CRD is still just absent", failed, set())
+    api = _hpa_api(hpa_error=403)
+    failed = set()
+    H.discover_autoscalers(api, ["acme"], failed)
+    _check("[hpa-403] 403 on the HPA list is unknown, not absent", failed, {"acme"})
+
+    # generated HPA without a working adapter: its target cannot be adjusted -> hold
+    owned = _autoscaler(name="keda-hpa-web")
+    owned.owner = ("ScaledObject", "web")
+    e, log = _held(hpa_lookup=_hpa_lookup(owned), state=live)
+    _check("[owned] a generated HPA with no adapter: scaled resource held, warned once, spec.hpa carried",
+           (e.containers[0]["requests"]["cpu"], log.count("[hpa] acme/web"), "config.hpaAdapters" in log,
+            e.hpa), ("1000m", 1, True, live["hpa"]))
+
+    # ── (8) min == max is not horizontal scaling ────────────────────────
+    static = _autoscaler()
+    static.min_replicas = static.max_replicas = 3
+    WW._HPA_STATIC_LOGGED.clear()
+    with _LogCapture("src.writeback_webhook") as cap:
+        e, _ = _held(hpa_lookup=_hpa_lookup(static), state=live)[0], None
+        e2, *_ = _hpa_entries(containers=[app()], prom_by_container=prom, hpa_lookup=_hpa_lookup(static),
+                              state=live, name="web")
+    _check("[static] minReplicas == maxReplicas: sized as if there were no HPA (cpu 300m, no hpa section)",
+           (e.containers[0]["requests"]["cpu"], e.hpa, e.hpa_report), ("300m", None, []))
+    _check("[static] noted once per autoscaler per run", cap.text.count("minReplicas == maxReplicas"), 1)
+    sat = _autoscaler(saturated=True)
+    sat.min_replicas = sat.max_replicas = 10
+    e, _l = _held(hpa_lookup=_hpa_lookup(sat), state=live, mode="preserveUnlessUnderProvisioned")
+    _check("[static] ...so a static HPA at its max is not 'saturated' and does not clamp a preserve mode",
+           (e.containers[0]["requests"]["cpu"], e.hpa), ("300m", None))
+    kedaso = _autoscaler(kind="ScaledObject", name="so")
+    kedaso.min_replicas, kedaso.max_replicas = 0, 10
+    e, _l = _held(hpa_lookup=_hpa_lookup(kedaso))
+    _check("[static] scale-to-zero (min 0, max 10) is real horizontal scaling", e.hpa is not None, True)
+
+
+def section_hpa_running_pods() -> None:
+    """The pod-level request sum comes from a running pod (injected sidecars
+    included); usage of containers the tool does not size is read too."""
+    _section("HPA-aware — running-pod sums (injected containers), unmanaged-container usage")
+
+    from kubernetes.client.rest import ApiException
+    from src import hpa as H
+    from src.workload import ContainerRecommendation as _CRec
+    import src.writeback_webhook as WW
+
+    M = 1024 * 1024
+    # ── pod listing: one list shared with OOM detection ─────────────────
+    api = MagicMock()
+    ok = [_fake_pod("web-1", "ReplicaSet", "web-79c8d8d8f", {"app": {"cpu": "600m", "memory": "256Mi"}})]
+    api.list_namespaced_pod.side_effect = lambda ns: (
+        (_ for _ in ()).throw(ApiException(status=403)) if ns == "bad" else MagicMock(items=ok))
+    pods, failed = WW.list_pods(api, ["acme", "bad", "acme"])
+    _check("[pods] listed once per namespace; a failing namespace is reported, not guessed",
+           (sorted(pods), failed, api.list_namespaced_pod.call_count), (["acme"], {"bad"}, 2))
+    api2 = MagicMock()
+    oom_pod = _fake_pod("web-2", "ReplicaSet", "web-79c8d8d8f", {"app": {"cpu": "1", "memory": "1Gi"}})
+    from types import SimpleNamespace as NS
+    oom_pod.status.container_statuses = [NS(name="app", last_state=NS(terminated=NS(
+        reason="OOMKilled", finished_at="2026-10-15T00:00:00Z")))]
+    oom_pod.spec.containers[0].resources.limits = {"memory": "1Gi"}
+    ev = WW.detect_oom_events(api2, ["acme"], {("acme", "web")}, pods_by_ns={"acme": [oom_pod]})
+    _check("[pods] OOM detection reuses the listed pods (no second API call) and still detects",
+           (api2.list_namespaced_pod.called, list(ev)), (False, [("acme", "web", "app")]))
+    ev = WW.detect_oom_events(api2, ["acme", "bad"], {("acme", "web")}, pods_by_ns={"acme": [oom_pod]})
+    _check("[pods] a namespace missing from the shared listing is skipped (already warned)",
+           api2.list_namespaced_pod.called, False)
+
+    # ── request lookup ──────────────────────────────────────────────────
+    pods_by_ns = {"acme": [
+        _fake_pod("web-old", "ReplicaSet", "web-aaa", {"app": {"cpu": "1000m"}}, created="2026-01-01T00:00:00Z"),
+        _fake_pod("web-new", "ReplicaSet", "web-bbb",
+                  {"app": {"cpu": "600m", "memory": "256Mi"}, "istio": {"cpu": "400m", "memory": "128Mi"}},
+                  created="2026-02-01T00:00:00Z"),
+        _fake_pod("web-pend", "ReplicaSet", "web-ccc", {"app": {"cpu": "9"}}, phase="Pending",
+                  created="2026-03-01T00:00:00Z"),
+        _fake_pod("web-term", "ReplicaSet", "web-ddd", {"app": {"cpu": "8"}}, deleting=True,
+                  created="2026-03-02T00:00:00Z"),
+        _fake_pod("db-0", "StatefulSet", "db", {"pg": {"cpu": "2"}}),
+        _fake_pod("other-1", "ReplicaSet", "other-eee", {"x": {"cpu": "1"}}),
+    ]}
+    look = WW.build_pod_requests_lookup(pods_by_ns, {("acme", "web"), ("acme", "db")})
+    _check("[lookup] the newest Running, non-terminating pod of the workload; injected container included",
+           look[("acme", "web")],
+           {"app": {"cpu": 600, "memory": 256 * M}, "istio": {"cpu": 400, "memory": 128 * M}})
+    _check("[lookup] StatefulSet pods map to their workload; workloads that were not asked for are absent",
+           (look[("acme", "db")], ("acme", "other") in look), ({"pg": {"cpu": 2000, "memory": None}}, False))
+
+    def _tmpl(cpu="600m"):
+        return {"requests": {"cpu": cpu, "memory": "256Mi"}, "limits": {"cpu": "2", "memory": "512Mi"}}
+    app = lambda: _CRec(container_name="app", template_resources=_tmpl())  # noqa: E731
+    prom = {"app": _hpa_prom(500, 300, 1600)}
+    pod = {"app": {"cpu": 600, "memory": 256 * M}, "istio": {"cpu": 400, "memory": 128 * M}}
+
+    # ── injected sidecar: the HPA sums the sidecar's request too ────────
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container=prom,
+                               hpa_lookup=_hpa_lookup(_autoscaler()),
+                               pod_requests={("acme", "web"): pod})
+    e = entries[0]
+    m = e.hpa_report[0]
+    _check("[injected] the pod sum includes the sidecar the workload spec does not list (600m + 400m)",
+           (m.old_request, m.new_request), (1000, 900))
+    _check("[injected] ...so the target is round(1000 x 70 / 900) = 78, not the 84 the spec alone would give",
+           e.hpa["metrics"][0]["averageUtilization"], 78)
+    _check("[injected] only the managed container is in the CR", [c["name"] for c in e.containers], ["app"])
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(300, 200, 1600)},
+                               hpa_lookup=_hpa_lookup(_autoscaler()), mode="preserve",
+                               pod_requests={("acme", "web"): pod})
+    _check("[injected] preserve clamps the pod SUM: the managed container absorbs it beside the fixed sidecar",
+           (entries[0].containers[0]["requests"]["cpu"], entries[0].hpa_report[0].new_request),
+           ("374m", 774))
+
+    # running pods differ from the live CR mid-rollout: the pod is what the HPA sees
+    live = {"containers": {"app": {"requests": {"cpu": "500m", "memory": "256Mi"},
+                                   "limits": {"cpu": "2", "memory": "512Mi"}}}}
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container=prom,
+                               hpa_lookup=_hpa_lookup(_autoscaler()), state=live,
+                               pod_requests={("acme", "web"): pod})
+    _check("[window] the baseline is what the pod actually runs (600m), not the CR that is still rolling out (500m)",
+           entries[0].hpa_report[0].old_request, 1000)
+
+    # no running pod readable -> unknown -> hold
+    with _LogCapture("src.writeback_webhook") as cap:
+        entries, *_ = _hpa_entries(containers=[app()], prom_by_container=prom,
+                                   hpa_lookup=_hpa_lookup(_autoscaler()), pod_requests={})
+    _check("[no-pod] pods were listed but none of the workload is running/readable: scaled resource held, "
+           "one warning, no spec.hpa invented",
+           (entries[0].containers[0]["requests"]["cpu"], entries[0].hpa,
+            cap.text.count("[hpa] acme/web"), "no running pod" in cap.text), ("600m", None, 1, True))
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container=prom,
+                               hpa_lookup=_hpa_lookup(_autoscaler()), pod_requests=None)
+    _check("[no-pod] callers that give no pod listing at all fall back to the CR / pod template baseline",
+           (entries[0].hpa_report[0].old_request, entries[0].hpa_report[0].new_request), (600, 500))
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container=prom, hpa_lookup={}, pod_requests={})
+    _check("[no-pod] no autoscaler: the missing pod does not matter", entries[0].containers[0]["requests"]["cpu"],
+           "500m")
+
+    # ── usage of containers the tool does not size ──────────────────────
+    side = _CRec(container_name="side", template_resources=_tmpl("400m"))
+    two = [_CRec(container_name="app", template_resources=_tmpl("600m")), side]
+    calls: list = []
+
+    def _usage(cfg, rec, container, resource):
+        calls.append((container, resource))
+        return {"side": 380, "istio": 150}.get(container)
+    p2 = {"app": _hpa_prom(150, 100, 600), "side": _hpa_prom(100, 50, 400)}
+    entries, *_ = _hpa_entries(containers=two, prom_by_container=p2, skip_containers=["side"],
+                               hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90)])),
+                               usage_fn=_usage)
+    e = entries[0]
+    _check("[usage] the skipped container's usage is queried (same percentile / window), by name",
+           ("side", "cpu") in calls, True)
+    _check("[usage] ...and included: 100m + 380m of usage x 1.2 needs the pod request raised (app 150m -> 240m)",
+           (e.containers[0]["requests"]["cpu"], e.hpa_report[0].request_action),
+           ("240m", "raised-for-headroom"))
+    entries, *_ = _hpa_entries(containers=two, prom_by_container=p2, skip_containers=["side"],
+                               hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90)])),
+                               usage_fn=lambda *a: None)
+    e = entries[0]
+    _check("[usage] still unknown after the query: the scaled resource is held, not accepted unchecked "
+           "(app stays 600m instead of dropping to 150m)",
+           (e.containers[0]["requests"]["cpu"], e.hpa_report[0].request_action), ("600m", "held-usage-unknown"))
+    _check("[usage] ...and the target stays at the anchor's", e.hpa["metrics"][0]["averageUtilization"], 90)
+    calls.clear()
+    _hpa_entries(containers=two, prom_by_container=p2, skip_containers=["side"], mode="preserve",
+                 hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90)])), usage_fn=_usage)
+    _check("[usage] the preserve modes do not need usage: nothing is queried", calls, [])
+    calls.clear()
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(150, 100, 600)},
+                               hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90)])),
+                               pod_requests={("acme", "web"): {**pod, "app": {"cpu": 600, "memory": 256 * M}}},
+                               usage_fn=_usage)
+    _check("[usage] an injected container (not in the workload spec) is queried by its name",
+           ("istio", "cpu") in calls, True)
+    _check("[usage] ...100m + 150m of usage x 1.2 = 300m must stay under the 90% scale point of the pod",
+           entries[0].hpa_report[0].new_scale_point >= (100 + 150) * 1.2, True)
+
+    # planner: a managed container whose own usage is unknown holds too
+    cs = [_hc("app", 1000, 500, None)]
+    plan, _ = _hpa_plan(containers=cs, metrics=[H.HpaMetric("cpu", "Utilization", 90)], anchors=None)
+    _check("[planner] unknown usage out of bounds: request held (not accepted unchecked)",
+           (plan.metrics[0].new_request, plan.metrics[0].request_action, any("headroom" in n for n in plan.notes)),
+           (1000, "held-usage-unknown", True))
+
+
+def section_hpa_anchor_safety() -> None:
+    """Anchor lifecycle and trust: grace window, unreadable live state, pending
+    (manually applied) targets, sanity, pod composition, OOM safety in every
+    hold path, and the guards that used to be untested."""
+    _section("HPA-aware — anchor lifecycle, trust, composition, OOM in hold paths")
+
+    import json as _json
+    from datetime import datetime, timedelta, timezone
+    from src import hpa as H
+    from src import hpa_adapters as A
+    from src.workload import ContainerRecommendation as _CRec
+    import src.writeback_webhook as WW
+
+    ANCH = "kube-resource-updater.io/hpa-anchor"
+    NOW = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    M = 1024 * 1024
+
+    def _aj(sp=70000, src=70, ref="HorizontalPodAutoscaler/web", seen=NOW - timedelta(hours=1), **extra):
+        entry = {"sp": sp, "src": src, **extra}
+        body = {"ref": ref, "m": {"cpu": entry}}
+        if seen is not None:
+            body["seen"] = int(seen.timestamp())
+        return _json.dumps(body, separators=(",", ":"), sort_keys=True)
+
+    def _state(cpu="800m", anchor=None, hpa=True):
+        st = {"containers": {"app": {"requests": {"cpu": cpu, "memory": "256Mi"},
+                                     "limits": {"cpu": "2", "memory": "512Mi"}}},
+              "annotations": {ANCH: anchor} if anchor else {}}
+        if hpa:
+            st["hpa"] = {"ref": {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+                                 "name": "web"},
+                         "metrics": [{"resource": "cpu", "averageUtilization": 88}]}
+        return st
+
+    tmpl = {"requests": {"cpu": "600m", "memory": "256Mi"}, "limits": {"cpu": "2", "memory": "512Mi"}}
+    app = lambda: _CRec(container_name="app", template_resources=dict(tmpl))  # noqa: E731
+    prom = {"app": _hpa_prom(800, 500, 1600)}
+
+    def _run(state=None, lookup=None, mode="adjust", log="src.writeback_webhook", **kw):
+        with patch("src.writeback_webhook._utcnow", return_value=NOW), _LogCapture(log) as cap:
+            entries, *_ = _hpa_entries(
+                containers=[app()], prom_by_container=prom, mode=mode, state=state,
+                hpa_lookup=_hpa_lookup(_autoscaler()) if lookup is None else lookup, **kw)
+        return entries[0], cap.text
+
+    class _Absent(dict):
+        """Every lookup of a missing anchor (or a missing key of one) is absent, so a
+        wrong anchor fails the assert instead of aborting the section."""
+        def __missing__(self, k):
+            return _Absent()
+
+    anchor_of = lambda e: (_json.loads(e.hpa_annotations[ANCH], object_hook=_Absent)  # noqa: E731
+                           if e.hpa_annotations.get(ANCH) else _Absent())
+
+    # ── (1a) live CRs unreadable: unknown, not "no anchor" ─────────────
+    e, log = _run(unreadable={"acme"})
+    _check("[unreadable] the live CRs could not be read: scaled resource held at the pod-template value "
+           "(800m would be the live CR, 600m the template — none is readable), warned once",
+           (e.containers[0]["requests"]["cpu"], log.count("[hpa] acme/web"), "could not be read" in log),
+           ("600m", 1, True))
+
+    # ── (1b) the autoscaler is absent for a while: the anchor survives ──
+    e, _ = _run(state=_state(anchor=_aj()), lookup={})
+    _check("[grace] autoscaler absent: spec.hpa goes, the anchor is carried forward unchanged (seen not extended)",
+           (e.hpa, anchor_of(e)["m"]["cpu"]["sp"], anchor_of(e)["seen"]),
+           (None, 70000, int((NOW - timedelta(hours=1)).timestamp())))
+    e, _ = _run(state=_state(anchor=_aj(seen=NOW - timedelta(hours=200))), lookup={})
+    _check("[grace] ...but not past hpaAnchorRetentionHours (default 168h)", e.hpa_annotations, {})
+    e, _ = _run(state=_state(anchor=_aj(seen=NOW - timedelta(hours=200))), lookup={},
+                cfg_fn=lambda c: setattr(c.resource, "hpa_anchor_retention_hours", 300.0))
+    _check("[grace] the window is configurable", bool(e.hpa_annotations), True)
+    e, _ = _run(state=_state(anchor=_aj()), lookup={}, cfg_fn=lambda c: setattr(
+        c.resource, "hpa_anchor_retention_hours", 0.0))
+    _check("[grace] 0 hours = no grace at all", e.hpa_annotations, {})
+    e, _ = _run(state=_state(anchor=_aj()), mode="ignore")
+    _check("[grace] hpaMode ignore: spec.hpa dropped, anchor carried",
+           (e.hpa, anchor_of(e)["m"]["cpu"]["sp"]), (None, 70000))
+    e, _ = _run(state=_state(anchor=_aj()), lookup=_hpa_lookup(_autoscaler([])))
+    _check("[grace] an autoscaler with no cpu/memory metric: anchor carried", anchor_of(e)["m"]["cpu"]["sp"], 70000)
+    e, _ = _run(state=_state(anchor=_aj(seen=NOW - timedelta(hours=100))), lookup={})
+    e2, _ = _run(state=_state(cpu="800m", anchor=e.hpa_annotations.get(ANCH)))
+    _check("[grace] the autoscaler reappears inside the window: the old anchor is reused "
+           "(target 88 from sp 70000 / 800m; a fresh anchor would say 70)",
+           e2.hpa["metrics"][0]["averageUtilization"], 88)
+    e, _ = _run(state=_state(anchor=_aj()))
+    _check("[seen] a sync that sees the autoscaler refreshes the stamp", anchor_of(e)["seen"], int(NOW.timestamp()))
+
+    # ── (1c/d) identity change, broken anchor ───────────────────────────
+    e, log = _run(state=_state(anchor=_aj(ref="ScaledObject/web")))
+    _check("[ref] the autoscaler changed identity (HPA -> ScaledObject migration): re-anchor with INFO, "
+           "no warning", (anchor_of(e)["ref"], anchor_of(e)["m"]["cpu"]["sp"], "WARNING" in log),
+           ("HorizontalPodAutoscaler/web", 800 * 70, False))
+    e, log = _run(state=_state(anchor="{not json"))
+    _check("[broken] an unparseable anchor is a WARNING naming the workload, then a re-anchor",
+           ("acme/web" in log and "anchor" in log, anchor_of(e)["m"]["cpu"]["sp"]), (True, 800 * 70))
+
+    # ── (2) the operator applies the printed target by hand ─────────────
+    e, _ = _run(state=_state(anchor=_aj(set=88)), lookup=_hpa_lookup(_autoscaler()))
+    live88 = _autoscaler()
+    live88.metrics = [H.HpaMetric("cpu", "Utilization", 88)]
+    e, _ = _run(state=_state(anchor=_aj(set=88)), lookup=_hpa_lookup(live88))
+    _check("[pending] the live target equals the one the tool last asked for: it is the tool's own value, "
+           "the anchor stays (sp 70000, src 70)",
+           (anchor_of(e)["m"]["cpu"]["sp"], anchor_of(e)["m"]["cpu"]["src"],
+            e.hpa["metrics"][0]["averageUtilization"]), (70000, 70, 88))
+    live75 = _autoscaler()
+    live75.metrics = [H.HpaMetric("cpu", "Utilization", 75)]
+    e, _ = _run(state=_state(anchor=_aj(set=88)), lookup=_hpa_lookup(live75))
+    _check("[pending] any other value is an operator edit: re-anchor on it", 
+           (anchor_of(e)["m"]["cpu"]["src"], anchor_of(e)["m"]["cpu"]["sp"]), (75, 800 * 75))
+    _check("[pending] the target asked for is recorded for the next sync", anchor_of(_run(state=_state())[0])["m"]["cpu"]["set"], 70)
+
+    # ── (3) sanity of a stored anchor ───────────────────────────────────
+    for label, sp in (("a unit slip (x1000)", 70_000_000), ("far too small", 100), ("beyond any sane value", 10**20)):
+        e, log = _run(state=_state(anchor=_aj(sp=sp)))
+        _check(f"[sanity] {label}: warned, re-anchored from the autoscaler (not trusted)",
+               (anchor_of(e)["m"]["cpu"]["sp"], "acme/web" in log and "anchor" in log), (800 * 70, True))
+    e, log = _run(state=_state(anchor=_aj(sp=int(800 * 70 * 4.9))))
+    _check("[sanity] within 0.2x-5x of the current request x target: trusted", anchor_of(e)["m"]["cpu"]["sp"],
+           int(800 * 70 * 4.9))
+
+    # ── (4) pod-sum composition ─────────────────────────────────────────
+    pod = {"app": {"cpu": 800, "memory": 256 * M}}
+    pod_mesh = {"app": {"cpu": 800, "memory": 256 * M}, "istio": {"cpu": 400, "memory": 128 * M}}
+    e, _ = _run(state=_state(anchor=_aj(sp=56000, names=["app"], fixed=0)),
+                pod_requests={("acme", "web"): pod})
+    _check("[composition] unchanged composition: anchor reused (sp 56000)", anchor_of(e)["m"]["cpu"]["sp"], 56000)
+    e, log = _run(state=_state(anchor=_aj(sp=56000, names=["app"], fixed=0)),
+                  pod_requests={("acme", "web"): pod_mesh})
+    _check("[composition] a sidecar injected since: re-anchored with INFO naming old and new composition "
+           "(the new pod sum counts it)",
+           (anchor_of(e)["m"]["cpu"]["names"], anchor_of(e)["m"]["cpu"]["fixed"],
+            "composition" in log and "istio" in log and "WARNING" not in log),
+           (["app", "istio"], 400, True))
+    e, _ = _run(state=_state(anchor=_aj(sp=56000 + 28000, names=["app", "istio"], fixed=400)),
+                pod_requests={("acme", "web"): {**pod_mesh, "istio": {"cpu": 600, "memory": 128 * M}}})
+    _check("[composition] the unsized containers' summed request changed: re-anchored",
+           anchor_of(e)["m"]["cpu"]["fixed"], 600)
+
+    # ── (5) OOM safety wins in every hold / skip path ───────────────────
+    memres = lambda: [H.HpaMetric("memory", "Utilization", 70)]  # noqa: E731
+    pm = {"app": _hpa_prom(500, 300, 1600, mem_req=128, mem_lim=256)}
+    oom_state = {"containers": {"app": {"requests": {"cpu": "800m", "memory": "256Mi"},
+                                        "limits": {"cpu": "2", "memory": "512Mi"}}},
+                 "floor": {"app": 2048 * M}}
+    plain_e, *_ = _hpa_entries(containers=[app()], prom_by_container=pm, hpa_lookup={}, state=oom_state)
+    want_mem = plain_e[0].containers[0]["requests"]["memory"]
+    want_lim = plain_e[0].containers[0]["limits"]["memory"]
+    for label, kw in (("unknown state", {"failed": {"acme"}}),
+                      ("hpaSkipScaledResources", {"cfg_fn": lambda c: setattr(
+                          c.resource, "hpa_skip_scaled_resources", True)})):
+        with _LogCapture("src.writeback_webhook"):
+            entries, *_ = _hpa_entries(
+                containers=[app()], prom_by_container=pm, state={**oom_state, "hpa": {
+                    "ref": {"kind": "HorizontalPodAutoscaler", "name": "web"},
+                    "metrics": [{"resource": "memory", "averageUtilization": 70}]}},
+                hpa_lookup=_hpa_lookup(_autoscaler(memres())) if "failed" not in kw else {}, **kw)
+        c = entries[0].containers[0]
+        _check(f"[oom] {label}: the OOM-driven memory request ({want_mem}) beats the held 256Mi, "
+               f"limit {want_lim} kept", (c["requests"]["memory"], c["limits"]["memory"]), (want_mem, want_lim))
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container=pm, state=oom_state,
+                               hpa_lookup=_hpa_lookup(_autoscaler(memres())), failed={"acme"})
+    _check("[oom] unknown state with no CR section (both resources held): memory still gets the OOM bump",
+           entries[0].containers[0]["requests"]["memory"], want_mem)
+
+    # ── (6) a hold that cannot happen is not reported ───────────────────
+    plan, _ = _hpa_plan(containers=[H.ContainerState("app", baseline={"cpu": 1000}, new={"cpu": 150},
+                                                     usage={"cpu": None}, held={"cpu": None})],
+                        metrics=[H.HpaMetric("cpu", "Utilization", 90)])
+    _check("[hold-none] nothing to hold at: the request is not written (dropped), no hold is claimed, warned",
+           (plan.requests, [m.request_action for m in plan.metrics], any("no current request" in n for n in plan.notes)),
+           ({"app": {"cpu": None}}, [], True))
+    notmpl = _CRec(container_name="app", template_resources={})
+    p2 = {"app": _hpa_prom(150, None, 600)}
+    entries, *_ = _hpa_entries(
+        containers=[notmpl], prom_by_container=p2,
+        hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90)])),
+        pod_requests={("acme", "web"): {"app": {"cpu": 600, "memory": None}}}, usage_fn=lambda *a: None)
+    _check("[hold-pod] no CR value and no template value: held at what the running pod has (600m)",
+           (entries[0].containers[0]["requests"]["cpu"], entries[0].hpa_report[0].request_action),
+           ("600m", "held-usage-unknown"))
+
+    # ── hygiene: tests that used to pass with the code removed ──────────
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(990, 500, 1600)},
+                               hpa_lookup=_hpa_lookup(_autoscaler()),
+                               state=_state(cpu="1000m", anchor=_aj(sp=70000), hpa=False))
+    _check("[deadband] through _build_entries: 1000m -> 990m would be 71%, inside the 2-point deadband, "
+           "so the CR keeps 70", entries[0].hpa["metrics"][0]["averageUtilization"], 70)
+    live_st = {"containers": {"app": {"requests": {"cpu": "1000m", "memory": "256Mi"}}}}
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(300, 200, 600)},
+                               hpa_lookup={}, failed={"acme"},
+                               state={**live_st, "hpa": _state()["hpa"]})
+    _check("[hold-live] held at the LIVE CR value (1000m), not the template's (600m)",
+           entries[0].containers[0]["requests"]["cpu"], "1000m")
+    so_obj = _scaled_object()
+    so_obj["metadata"]["annotations"] = {"kube-resource-updater.io/hpa-source": '{"cpu":{"src":70,"set":88}}'}
+    api = _hpa_api(scaled={"acme": [so_obj]})
+    found = H.discover_autoscalers(api, ["acme"], set(), adapters=[A.KEDA])
+    _check("[keda-source] the webhook's source annotation is read off a ScaledObject too (no false re-anchor)",
+           found[("acme", "Deployment", "web")][0].source_targets, {"cpu": {"src": 70, "set": 88}})
+    _check("[parse] anchor: non-JSON, non-object, bad entries", (
+        H.parse_anchor({ANCH: "{x"}), H.parse_anchor({ANCH: "[]"}), H.parse_anchor({ANCH: '{"m":[]}'}),
+        H.parse_anchor({ANCH: '{"ref":"a","m":{"cpu":{"sp":1.5,"src":70},"mem":{"sp":true,"src":1},'
+                              '"x":{"sp":5,"src":7}}}'})["m"], H.parse_anchor(None), H.parse_anchor({})),
+        ({}, {}, {}, {"x": {"sp": 5, "src": 7, "set": None, "names": None, "fixed": None}}, {}, {}))
+    _check("[parse] source targets: non-JSON, non-object, wrong types",
+           (H.parse_source_targets({"kube-resource-updater.io/hpa-source": "nope"}),
+            H.parse_source_targets({"kube-resource-updater.io/hpa-source": "[1]"}),
+            H.parse_source_targets({"kube-resource-updater.io/hpa-source":
+                                    '{"cpu":{"src":"x","set":1},"mem":{"src":1,"set":2}}'}),
+            H.parse_source_targets(None)), ({}, {}, {"mem": {"src": 1, "set": 2}}, {}))
+    # anchors survive the skip and unusable paths (with and without a CR target)
+    anchors = {"ref": "HorizontalPodAutoscaler/web", "m": {"cpu": {"sp": 70000, "src": 70}}}
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 300, 200)], skip_scaled_resources=True, anchors=anchors)
+    _check("[skip-anchor] hpaSkipScaledResources keeps the anchor (even with no CR section yet)",
+           plan.anchors, {"cpu": {"sp": 70000, "src": 70}})
+    plan, _ = _hpa_plan(containers=[_hc("app", None, 300, 200)], anchors=anchors)
+    _check("[unusable-anchor] an unusable metric keeps the anchor too", plan.anchors, {"cpu": {"sp": 70000, "src": 70}})
+
+    # ── (8) the manual-change summary names the right place ─────────────
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(800, 500, 1600)},
+                               hpa_lookup=_hpa_lookup(_autoscaler()))
+    with _LogCapture("src.writeback_webhook") as cap:
+        WW._log_hpa_manual_summary(entries)
+    with _LogCapture("src.writeback_webhook") as cap_d:
+        WW._log_hpa_manual_summary(entries, direct=True)
+    _check("[summary] gitops: points at the MR description",
+           ("MR description" in cap.text, "ResourcesUpdated" in cap.text), (True, False))
+    _check("[summary] direct: no MR exists; points at the CR and its Events",
+           ("MR description" in cap_d.text, "spec.hpa" in cap_d.text and "ResourcesUpdated" in cap_d.text),
+           (False, True))
+
+    # ── config: retention ───────────────────────────────────────────────
+    _check("[config] hpaAnchorRetentionHours defaults to 168", ResourceConfig().hpa_anchor_retention_hours, 168.0)
+    _check("[config] ...from the ConfigMap and env",
+           (ResourceConfig.from_dict({"hpaAnchorRetentionHours": "24"}).hpa_anchor_retention_hours,
+            (lambda: (os.environ.__setitem__("HPA_ANCHOR_RETENTION_HOURS", "12"),
+                      ResourceConfig.from_env().hpa_anchor_retention_hours)[1])()), (24.0, 12.0))
+    os.environ.pop("HPA_ANCHOR_RETENTION_HOURS", None)
+    cfg = _base_config()
+    cfg.prometheus_url = "http://prom:9090"
+    cfg.create_mr = False
+    cfg.resource.hpa_mode = "adjust"
+    cfg.resource.hpa_anchor_retention_hours = -1.0
+    try:
+        cfg.validate()
+        bad = False
+    except SystemExit:
+        bad = True
+    _check("[config] negative retention rejected", bad, True)
+    from src.overrides import parse_annotations
+    _check("[config] annotation hpaAnchorRetentionHours parsed; negative dropped",
+           (parse_annotations({"kube-resource-updater.hpaAnchorRetentionHours": "48"}, scope="workload"),
+            parse_annotations({"kube-resource-updater.hpaAnchorRetentionHours": "-3"}, scope="workload")),
+           ({"hpaAnchorRetentionHours": 48.0}, {}))
+
+
+def section_hpa_webhook() -> None:
+    """Webhook side: spec.hpa parsing, the autoscaler lookup, JSONPatch for an
+    HPA / KEDA ScaledObject, and the admission handler with its opt-in flag."""
+    _section("HPA-aware — webhook (CR parse, lookup, JSONPatch, handler, opt-in)")
+
+    import asyncio
+    import json as _json
+    from unittest.mock import AsyncMock
+    from src.webhook_cache import HpaMetricOverride, HpaOverride, ResourceOverrideCache, _parse
+    from src.webhook_hpa import build_hpa_patches
+    from src.webhook_patch import patches_to_jsonpatch
+    from src.webhook_server import _Metrics, _make_mutate_hpa_handler
+
+    # ── CR parsing ──────────────────────────────────────────────────────
+    ro = _parse(_cr_doc_with_hpa())
+    _check("[parse] spec.hpa becomes an HpaOverride",
+           ro.hpa, HpaOverride("HorizontalPodAutoscaler", "web",
+                               (HpaMetricOverride("cpu", 88, None),)))
+    _check("[parse] container-scoped entry keeps its container",
+           _parse(_cr_doc_with_hpa(metrics=[{"resource": "memory", "averageUtilization": 60,
+                                             "container": "app"}])).hpa.metrics,
+           (HpaMetricOverride("memory", 60, "app"),))
+    plain = _cr_doc_with_hpa()
+    del plain["spec"]["hpa"]
+    _check("[parse] a CR without spec.hpa has none (no-op for the webhook)", _parse(plain).hpa, None)
+    with _LogCapture("src.webhook_cache") as cap:
+        bad_kind = _parse(_cr_doc_with_hpa(kind="Deployment"))
+        bad_metrics = _parse(_cr_doc_with_hpa(metrics=[
+            {"resource": "disk", "averageUtilization": 50},
+            {"resource": "cpu", "averageUtilization": "abc"},
+            {"resource": "cpu", "averageUtilization": 0},
+            {"resource": "cpu"}]))
+        partly = _parse(_cr_doc_with_hpa(metrics=[
+            {"resource": "disk", "averageUtilization": 50},
+            {"resource": "cpu", "averageUtilization": 77}]))
+    _check("[parse] unknown autoscaler kind: spec.hpa ignored, the container patching still works",
+           (bad_kind.hpa, len(bad_kind.containers)), (None, 1))
+    _check("[parse] every malformed metric entry dropped -> no hpa", bad_metrics.hpa, None)
+    _check("[parse] a malformed entry does not take its valid siblings down",
+           partly.hpa.metrics, (HpaMetricOverride("cpu", 77, None),))
+    _check("[parse] the problems are logged", "spec.hpa" in cap.text, True)
+
+    # ── lookup ──────────────────────────────────────────────────────────
+    cache = ResourceOverrideCache(MagicMock())
+    cache._apply_event({"type": "ADDED", "object": _cr_doc_with_hpa()})
+    cache._apply_event({"type": "ADDED", "object": _cr_doc_with_hpa(
+        name="so", kind="ScaledObject", ref_name="web-so")})
+    _check("[lookup] by namespace + kind + name",
+           cache.lookup_hpa("acme", "HorizontalPodAutoscaler", "web").metrics[0].average_utilization, 88)
+    _check("[lookup] the ScaledObject ref resolves to its own CR",
+           cache.lookup_hpa("acme", "ScaledObject", "web-so") is not None, True)
+    _check("[lookup] other namespace: none", cache.lookup_hpa("globex", "HorizontalPodAutoscaler", "web"), None)
+    _check("[lookup] other kind: none", cache.lookup_hpa("acme", "ScaledObject", "web"), None)
+    _check("[lookup] other name: none", cache.lookup_hpa("acme", "HorizontalPodAutoscaler", "nope"), None)
+    cache._apply_event({"type": "DELETED", "object": _cr_doc_with_hpa()})
+    _check("[lookup] a deleted CR stops matching",
+           cache.lookup_hpa("acme", "HorizontalPodAutoscaler", "web"), None)
+
+    # ── HPA patch ───────────────────────────────────────────────────────
+    hpa_cr = _parse(_cr_doc_with_hpa()).hpa
+    obj = _hpa_v2(annotations={"team": "x"})
+    ops = patches_to_jsonpatch(build_hpa_patches(obj, hpa_cr, "acme/web"))
+    _check("[patch] Resource/Utilization target replaced in place",
+           ops[0], {"op": "replace", "path": "/spec/metrics/0/resource/target/averageUtilization",
+                    "value": 88})
+    patched = _apply_jsonpatch(obj, ops)
+    _check("[patch] the patch applies cleanly and only the target changed",
+           (patched["spec"]["metrics"][0]["resource"]["target"]["averageUtilization"],
+            patched["spec"]["minReplicas"], patched["spec"]["maxReplicas"]), (88, 2, 10))
+    _check("[patch] the source CR is recorded on the object",
+           patched["metadata"]["annotations"]["kube-resource-updater.applied-from"], "acme/web")
+    _check("[patch] existing annotations are kept", patched["metadata"]["annotations"]["team"], "x")
+    bare = _apply_jsonpatch(_hpa_v2(), patches_to_jsonpatch(build_hpa_patches(_hpa_v2(), hpa_cr, "acme/web")))
+    _check("[patch] an HPA with no annotations at all gets the whole map atomically",
+           bare["metadata"]["annotations"],
+           {"kube-resource-updater.applied-from": "acme/web",
+            "kube-resource-updater.io/hpa-source": '{"cpu":{"set":88,"src":70}}'})
+    _check("[source] the value the object carried before the patch is recorded (manifest / operator value)",
+           _json.loads(patched["metadata"]["annotations"]["kube-resource-updater.io/hpa-source"]),
+           {"cpu": {"set": 88, "src": 70}})
+    touched = _hpa_v2(metrics=[{"type": "Resource", "resource": {"name": "cpu", "target": {
+        "type": "Utilization", "averageUtilization": 88}}}],
+        annotations={"kube-resource-updater.io/hpa-source": '{"cpu":{"set":88,"src":70}}'})
+    new_cr = _parse(_cr_doc_with_hpa(metrics=[{"resource": "cpu", "averageUtilization": 85}])).hpa
+    touched_p = _apply_jsonpatch(touched, patches_to_jsonpatch(build_hpa_patches(touched, new_cr, "acme/web")))
+    _check("[source] a re-admission of the webhook's own earlier value keeps the recorded source (70), "
+           "records the new write",
+           _json.loads(touched_p["metadata"]["annotations"]["kube-resource-updater.io/hpa-source"]),
+           {"cpu": {"set": 85, "src": 70}})
+    edited = _hpa_v2(metrics=[{"type": "Resource", "resource": {"name": "cpu", "target": {
+        "type": "Utilization", "averageUtilization": 60}}}],
+        annotations={"kube-resource-updater.io/hpa-source": '{"cpu":{"set":88,"src":70}}'})
+    edited_p = _apply_jsonpatch(edited, patches_to_jsonpatch(build_hpa_patches(edited, hpa_cr, "acme/web")))
+    _check("[source] an incoming value that is not the webhook's own (manifest change / operator edit) becomes "
+           "the new source",
+           _json.loads(edited_p["metadata"]["annotations"]["kube-resource-updater.io/hpa-source"]),
+           {"cpu": {"set": 88, "src": 60}})
+    junk = _hpa_v2(annotations={"kube-resource-updater.io/hpa-source": "{not json"})
+    junk_p = _apply_jsonpatch(junk, patches_to_jsonpatch(build_hpa_patches(junk, hpa_cr, "acme/web")))
+    _check("[source] a corrupt annotation is replaced, not fatal",
+           _json.loads(junk_p["metadata"]["annotations"]["kube-resource-updater.io/hpa-source"]),
+           {"cpu": {"set": 88, "src": 70}})
+    same = _hpa_v2(metrics=[{"type": "Resource", "resource": {"name": "cpu", "target": {
+        "type": "Utilization", "averageUtilization": 88}}}])
+    _check("[patch] already at the target: no patch at all (idempotent, no annotation churn)",
+           build_hpa_patches(same, hpa_cr, "acme/web"), [])
+    avg = _hpa_v2(metrics=[{"type": "Resource", "resource": {"name": "cpu", "target": {
+        "type": "AverageValue", "averageValue": "500m"}}}])
+    _check("[patch] an AverageValue metric is never rewritten as a percentage",
+           build_hpa_patches(avg, hpa_cr, "acme/web"), [])
+    mem_only = _hpa_v2(metrics=[{"type": "Resource", "resource": {"name": "memory", "target": {
+        "type": "Utilization", "averageUtilization": 70}}}])
+    _check("[patch] a metric the CR has no entry for is left alone",
+           build_hpa_patches(mem_only, hpa_cr, "acme/web"), [])
+    both = _hpa_v2(metrics=[
+        {"type": "External", "external": {"metric": {"name": "q"}, "target": {
+            "type": "AverageValue", "averageValue": "5"}}},
+        {"type": "Resource", "resource": {"name": "memory", "target": {
+            "type": "Utilization", "averageUtilization": 70}}},
+        {"type": "Resource", "resource": {"name": "cpu", "target": {
+            "type": "Utilization", "averageUtilization": 70}}}])
+    _check("[patch] the right entry is addressed by index among other metrics",
+           [o["path"] for o in patches_to_jsonpatch(build_hpa_patches(both, hpa_cr, "acme/web"))][0],
+           "/spec/metrics/2/resource/target/averageUtilization")
+    cont_cr = _parse(_cr_doc_with_hpa(metrics=[
+        {"resource": "cpu", "averageUtilization": 55, "container": "app"}])).hpa
+    cont = _hpa_v2(metrics=[
+        {"type": "ContainerResource", "containerResource": {
+            "name": "cpu", "container": "side", "target": {"type": "Utilization",
+                                                            "averageUtilization": 70}}},
+        {"type": "ContainerResource", "containerResource": {
+            "name": "cpu", "container": "app", "target": {"type": "Utilization",
+                                                           "averageUtilization": 70}}}])
+    _check("[patch] ContainerResource matched by container name",
+           [o["path"] for o in patches_to_jsonpatch(build_hpa_patches(cont, cont_cr, "acme/web"))][0],
+           "/spec/metrics/1/containerResource/target/averageUtilization")
+    _check("[patch] a pod-level CR entry does not touch a ContainerResource metric",
+           build_hpa_patches(cont, hpa_cr, "acme/web"), [])
+
+    # ── KEDA patch ──────────────────────────────────────────────────────
+    so_cr = _parse(_cr_doc_with_hpa(kind="ScaledObject", metrics=[
+        {"resource": "cpu", "averageUtilization": 88}])).hpa
+    so = _scaled_obj(annotations={"a": "b"})
+    ops = patches_to_jsonpatch(build_hpa_patches(so, so_cr, "acme/web"))
+    _check("[keda] the cpu trigger's metadata.value is rewritten, as a string",
+           ops[0], {"op": "replace", "path": "/spec/triggers/0/metadata/value", "value": "88"})
+    _check("[keda] the patch applies cleanly",
+           _apply_jsonpatch(so, ops)["spec"]["triggers"][0]["metadata"]["value"], "88")
+    _check("[keda] the pre-patch trigger value is recorded as the source too",
+           _json.loads(_apply_jsonpatch(so, ops)["metadata"]["annotations"]
+                       ["kube-resource-updater.io/hpa-source"]), {"cpu": {"set": 88, "src": 70}})
+    mixed = _scaled_obj(triggers=[
+        {"type": "kafka", "metadata": {"topic": "t", "value": "5"}},
+        {"type": "memory", "metricType": "Utilization", "metadata": {"value": "70"}},
+        {"type": "cpu", "metadata": {"type": "AverageValue", "value": "500m"}},
+        {"type": "cpu", "metadata": {"type": "Utilization", "value": "60", "containerName": "side"}},
+        {"type": "cpu", "metricType": "Utilization", "metadata": {"value": "70"}}])
+    _check("[keda] only the pod-level cpu Utilization trigger matches (not kafka, memory, AverageValue, "
+           "or a container-scoped one)",
+           [o["path"] for o in patches_to_jsonpatch(build_hpa_patches(mixed, so_cr, "acme/web"))][0],
+           "/spec/triggers/4/metadata/value")
+    so_cont = _parse(_cr_doc_with_hpa(kind="ScaledObject", metrics=[
+        {"resource": "cpu", "averageUtilization": 44, "container": "side"}])).hpa
+    _check("[keda] legacy metadata.type Utilization + containerName matches the container entry",
+           [o["path"] for o in patches_to_jsonpatch(build_hpa_patches(mixed, so_cont, "acme/web"))][0],
+           "/spec/triggers/3/metadata/value")
+    _check("[keda] already at the target: no patch",
+           build_hpa_patches(_scaled_obj(triggers=[
+               {"type": "cpu", "metricType": "Utilization", "metadata": {"value": "88"}}]),
+               so_cr, "acme/web"), [])
+    _check("[keda] the CR kind must match the object kind (an HPA CR never patches a ScaledObject)",
+           build_hpa_patches(so, hpa_cr, "acme/web"), [])
+
+    # ── admission handler ───────────────────────────────────────────────
+    def _review(obj, dry_run=False):
+        return {"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview",
+                "request": {"uid": "u1", "operation": "UPDATE", "dryRun": dry_run,
+                            "namespace": obj["metadata"]["namespace"], "object": obj}}
+
+    def _call(handler, review):
+        req = MagicMock()
+        req.json = AsyncMock(return_value=review)
+        body = _json.loads(asyncio.run(handler(req)).text)["response"]
+        patch_ops = _json.loads(__import__("base64").b64decode(body["patch"])) if "patch" in body else []
+        return body, patch_ops
+
+    def _handler(enabled=True, ready=True, ns_enabled=True, lookup=hpa_cr):
+        crc, nsc = MagicMock(), MagicMock()
+        crc.ready.return_value = ready
+        nsc.ready.return_value = ready
+        nsc.is_enabled.return_value = ns_enabled
+        crc.lookup_hpa.return_value = lookup
+        m = _Metrics()
+        return _make_mutate_hpa_handler(crc, nsc, m, enabled), crc, m
+
+    h, crc, m = _handler()
+    body, ops = _call(h, _review(_hpa_v2()))
+    _check("[handler] HPA admitted and patched", (body["allowed"], ops[0]["value"]), (True, 88))
+    _check("[handler] the lookup uses namespace + object kind + name",
+           crc.lookup_hpa.call_args.args, ("acme", "HorizontalPodAutoscaler", "web"))
+    _check("[handler] counted", (m.hpa_admissions_total, m.hpa_admissions_patched), (1, 1))
+    body, ops = _call(h, _review(_scaled_obj()))
+    _check("[handler] ScaledObject goes through the same handler (kind from the object)",
+           crc.lookup_hpa.call_args.args, ("acme", "ScaledObject", "web"))
+    h, crc, m = _handler(enabled=False)
+    body, ops = _call(h, _review(_hpa_v2()))
+    _check("[disabled] webhook.hpa.enabled=false: allowed, untouched, CR cache never consulted",
+           (body["allowed"], ops, crc.lookup_hpa.called), (True, [], False))
+    h, crc, m = _handler(lookup=None)
+    body, ops = _call(h, _review(_hpa_v2()))
+    _check("[no-cr] no CR (or no spec.hpa) for this object: allowed, no patch", (body["allowed"], ops), (True, []))
+    h, crc, m = _handler(ns_enabled=False)
+    body, ops = _call(h, _review(_hpa_v2()))
+    _check("[ns] a namespace that did not opt in is left alone", (ops, crc.lookup_hpa.called), ([], False))
+    h, crc, m = _handler(ready=False)
+    body, ops = _call(h, _review(_hpa_v2()))
+    _check("[unready] caches not ready: fail open (failurePolicy Ignore semantics)",
+           (body["allowed"], ops), (True, []))
+    h, crc, m = _handler()
+    body, ops = _call(h, _review(_hpa_v2(annotations={"kube-resource-updater.skip": "true"})))
+    _check("[skip] the skip annotation on the autoscaler bypasses the webhook", ops, [])
+    body, ops = _call(h, _review(_hpa_v2(), dry_run=True))
+    _check("[dry-run] still computed (the apiserver discards it)", len(ops) > 0, True)
+    ks = _hpa_v2(name="keda-hpa-web")
+    ks["metadata"]["ownerReferences"] = [{"kind": "ScaledObject", "name": "web"}]
+    body, ops = _call(h, _review(ks))
+    _check("[keda-owned] the HPA KEDA generated is not patched (its ScaledObject is)", ops, [])
+    crc2 = MagicMock()
+    crc2.ready.return_value = True
+    crc2.lookup_hpa.side_effect = RuntimeError("boom")
+    nsc2 = MagicMock()
+    nsc2.ready.return_value = True
+    nsc2.is_enabled.return_value = True
+    m2 = _Metrics()
+    body, ops = _call(_make_mutate_hpa_handler(crc2, nsc2, m2, True), _review(_hpa_v2()))
+    _check("[error] a lookup error admits with a warning and counts the error",
+           (body["allowed"], ops, m2.admission_errors, bool(body.get("warnings"))), (True, [], 1, True))
+    _check("[metrics] exposition lists the HPA counters",
+           "resource_updater_webhook_hpa_admissions_total" in m.render()
+           and "resource_updater_webhook_hpa_admissions_patched_total" in m.render(), True)
+
+
+def section_hpa_chart() -> None:
+    """Chart wiring for HPA-aware rightsizing: config keys, RBAC, CRD schema,
+    the opt-in MutatingWebhookConfiguration entry, env, validation."""
+    _section("HPA-aware — chart (values, RBAC, CRD, webhook config, validation)")
+
+    import shutil
+    import subprocess
+    import yaml as _yaml
+    helm = shutil.which("helm")
+    if not helm:
+        print(f"  [{_SKIP}] helm CLI not installed locally — skipping chart render checks")
+        return
+    chart_dir = _chart_dir()
+    if not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] chart dir not found at {chart_dir}")
+        return
+
+    base = ("config.crWriteback.repoUrl=https://example/repo.git,config.crWriteback.path=overrides,"
+            "config.prometheusUrl=http://qa-prom:9090,gitlab.token=qa-fake-token,"
+            "webhook.enabled=true,rbac.create=true,cronjob.enabled=true")
+
+    def _render(extra: str, show: str):
+        r = subprocess.run([helm, "template", "kru", chart_dir, "--set", base + (("," + extra) if extra else ""),
+                            "--show-only", show], capture_output=True, text=True)
+        return r.returncode, r.stdout, r.stderr
+
+    def _docs(extra: str, show: str):
+        rc, out, err = _render(extra, show)
+        if rc != 0:
+            return None
+        return [d for d in _yaml.safe_load_all(out) if d]
+
+    rc, out, err = _render("", "templates/configmap.yaml")
+    if rc != 0:
+        print(f"  [{_SKIP}] helm render failed (likely missing `common` dep): {err.splitlines()[:1]}")
+        return
+    cfg = _yaml.safe_load(_yaml.safe_load(out)["data"]["config.yaml"])["config"]
+    _check("[values] hpaMode defaults to ignore", cfg.get("hpaMode"), "ignore")
+    _check("[values] bounds default to 50 / 90",
+           (str(cfg.get("hpaTargetMin")), str(cfg.get("hpaTargetMax"))), ("50", "90"))
+    _check("[values] hpaScalePointHeadroom defaults to 0.2", str(cfg.get("hpaScalePointHeadroom")), "0.2")
+    _check("[values] hpaSkipScaledResources defaults to false",
+           str(cfg.get("hpaSkipScaledResources")).lower(), "false")
+    _check("[values] the sync is told the webhook does NOT mutate HPAs by default",
+           str(cfg.get("hpaWebhookEnabled")).lower(), "false")
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        f.write(_yaml.safe_load(_render("config.hpaAdapters={keda},config.hpaMode=preserve,"
+                                        "config.hpaTargetMax=85", "templates/configmap.yaml")[1])
+                ["data"]["config.yaml"])
+    loaded = Config.from_file(f.name)
+    _check("[values] the rendered ConfigMap loads into the same Config (mode, bounds, adapters)",
+           (loaded.resource.hpa_mode, loaded.resource.hpa_target_min, loaded.resource.hpa_target_max,
+            loaded.resource.hpa_skip_scaled_resources, loaded.resource.hpa_scale_point_headroom,
+            loaded.hpa_adapters, loaded.hpa_webhook_enabled),
+           ("preserve", 50, 85, False, 0.2, ["keda"], False))
+    docs = _docs("webhook.hpa.enabled=true", "templates/configmap.yaml")
+    cfg_on = _yaml.safe_load(docs[0]["data"]["config.yaml"])["config"]
+    _check("[values] webhook.hpa.enabled reaches the sync's ConfigMap",
+           str(cfg_on.get("hpaWebhookEnabled")).lower(), "true")
+    rc_bad, _o, err_bad = _render("webhook.hpa.enabled=true,webhook.enabled=false", "templates/configmap.yaml")
+    _check("[values] webhook.hpa.enabled without the webhook is refused at render time (not silently false)",
+           (rc_bad != 0, "webhook.hpa.enabled" in err_bad), (True, True))
+
+    # RBAC
+    docs = _docs("", "templates/clusterrole.yaml")
+    _check("[rbac] defaults add no autoscaler grant (upgrade is a no-op for RBAC)",
+           [r for r in docs[0]["rules"] if "autoscaling" in r["apiGroups"] or "keda.sh" in r["apiGroups"]],
+           [])
+    docs = _docs("config.hpaMode=ignore,rbac.autoscalerRead=true", "templates/clusterrole.yaml")
+    _check("[rbac] rbac.autoscalerRead grants the read under a global ignore (per-workload opt-in)",
+           [r["apiGroups"][0] for r in docs[0]["rules"] if "autoscaling" in r["apiGroups"]], ["autoscaling"])
+    docs = _docs("config.hpaMode=adjust", "templates/clusterrole.yaml")
+    rules = [r for r in docs[0]["rules"] if "autoscaling" in r["apiGroups"] or "keda.sh" in r["apiGroups"]]
+    by_group = {r["apiGroups"][0]: r for r in rules}
+    _check("[rbac] sync reads autoscaling HPAs (get/list/watch)",
+           (by_group["autoscaling"]["resources"], sorted(by_group["autoscaling"]["verbs"])),
+           (["horizontalpodautoscalers"], ["get", "list", "watch"]))
+    _check("[rbac] nothing vendor-specific is granted by default", sorted(by_group), ["autoscaling"])
+    docs = _docs("config.hpaMode=adjust,config.hpaAdapters={keda}", "templates/clusterrole.yaml")
+    rules = {r["apiGroups"][0]: r for r in docs[0]["rules"]
+             if "autoscaling" in r["apiGroups"] or "keda.sh" in r["apiGroups"]}
+    _check("[rbac] an enabled adapter adds its own read grant (get/list/watch)",
+           (rules["keda.sh"]["resources"], sorted(rules["keda.sh"]["verbs"])),
+           (["scaledobjects"], ["get", "list", "watch"]))
+    def _pods_rule(extra):
+        d = _docs(extra, "templates/clusterrole.yaml")
+        return [r for r in d[0]["rules"] if r["apiGroups"] == [""] and r["resources"] == ["pods"]]
+    _check("[rbac] pods are read for the HPA-aware step even with OOM detection off",
+           (bool(_pods_rule("config.oomDetectionEnabled=false,config.hpaMode=adjust")),
+            bool(_pods_rule("config.oomDetectionEnabled=false,rbac.autoscalerRead=true"))), (True, True))
+    _check("[rbac] ...and not when neither needs them", _pods_rule("config.oomDetectionEnabled=false"), [])
+    docs = _docs("config.hpaAdapters={keda}", "templates/clusterrole.yaml")
+    _check("[rbac] hpaMode ignore (default): no autoscaler grants, adapters included",
+           [r for r in docs[0]["rules"] if "autoscaling" in r["apiGroups"] or "keda.sh" in r["apiGroups"]], [])
+    rc, out, err = _render("", "templates/webhook/rbac.yaml")
+    _check("[rbac] the webhook gets no autoscaling grants (the object arrives in the request)",
+           "autoscaling" in out or "keda.sh" in out, False)
+
+    # CRD
+    docs = _docs("", "templates/webhook/crd.yaml")
+    spec = docs[0]["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+    hpa = spec.get("hpa") or {}
+    _check("[crd] spec.hpa is part of the schema (optional)",
+           (bool(hpa), "hpa" in docs[0]["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]
+            ["spec"].get("required", [])), (True, False))
+    ref = (hpa.get("properties") or {}).get("ref") or {}
+    _check("[crd] ref kind is a plain string (the adapters decide which kinds exist)",
+           (ref.get("properties", {}).get("kind", {}).get("type"),
+            "enum" in ref.get("properties", {}).get("kind", {})), ("string", False))
+    _check("[crd] ref requires kind and name", sorted(ref.get("required", [])), ["kind", "name"])
+    item = ((hpa.get("properties") or {}).get("metrics") or {}).get("items") or {}
+    _check("[crd] metric entries: resource enum, positive integer utilization, optional container",
+           (item.get("properties", {}).get("resource", {}).get("enum"),
+            item.get("properties", {}).get("averageUtilization", {}).get("type"),
+            item.get("properties", {}).get("averageUtilization", {}).get("minimum"),
+            sorted(item.get("required", []))),
+           (["cpu", "memory"], "integer", 1, ["averageUtilization", "resource"]))
+    _check("[crd] metrics is a bounded atomic list",
+           (((hpa.get("properties") or {}).get("metrics") or {}).get("maxItems"),
+            ((hpa.get("properties") or {}).get("metrics") or {}).get("x-kubernetes-list-type")),
+           (16, "atomic"))
+
+    # MutatingWebhookConfiguration opt-in
+    docs = _docs("", "templates/webhook/mutatingwebhookconfiguration.yaml")
+    _check("[mwc] default: only the pod webhook is registered",
+           [w["name"] for w in docs[0]["webhooks"]], ["pods.kube-resource-updater.io"])
+    docs = _docs("webhook.hpa.enabled=true", "templates/webhook/mutatingwebhookconfiguration.yaml")
+    names = [w["name"] for w in docs[0]["webhooks"]]
+    _check("[mwc] webhook.hpa.enabled registers the autoscaler webhook",
+           names, ["pods.kube-resource-updater.io", "autoscalers.kube-resource-updater.io"])
+    wh = docs[0]["webhooks"][1]
+    _check("[mwc] failurePolicy Ignore, side-effect free, equivalent-match",
+           (wh["failurePolicy"], wh["sideEffects"], wh["matchPolicy"]), ("Ignore", "None", "Equivalent"))
+    _check("[mwc] path /mutate-hpa", wh["clientConfig"]["service"]["path"], "/mutate-hpa")
+    _check("[mwc] default rules: autoscaling/v2 HPAs only, CREATE+UPDATE only",
+           [(r["apiGroups"][0], r["apiVersions"][0], r["resources"][0], tuple(r["operations"]))
+            for r in wh["rules"]],
+           [("autoscaling", "v2", "horizontalpodautoscalers", ("CREATE", "UPDATE"))])
+    _check("[mwc] the webhook's own namespace is excluded like for pods",
+           any(e.get("key") == "kubernetes.io/metadata.name" for e in
+               wh["namespaceSelector"]["matchExpressions"]), True)
+    docs = _docs("webhook.hpa.enabled=true,config.hpaAdapters={keda}",
+                 "templates/webhook/mutatingwebhookconfiguration.yaml")
+    _check("[mwc] an enabled adapter adds its resource to the same webhook",
+           sorted((r["apiGroups"][0], r["apiVersions"][0], r["resources"][0])
+                  for r in docs[0]["webhooks"][1]["rules"]),
+           [("autoscaling", "v2", "horizontalpodautoscalers"), ("keda.sh", "v1alpha1", "scaledobjects")])
+    docs = _docs("webhook.hpa.enabled=true,webhook.failurePolicy=Fail,webhook.replicaCount=2",
+                 "templates/webhook/mutatingwebhookconfiguration.yaml")
+    _check("[mwc] the autoscaler webhook stays Ignore even when the pod webhook is set to Fail",
+           [w["failurePolicy"] for w in docs[0]["webhooks"]], ["Fail", "Ignore"])
+
+    docs = _docs("config.hpaMode=adjust,config.hpaAdapters=keda", "templates/clusterrole.yaml")
+    _check("[adapters] hpaAdapters given as a string (--set / CSV) is accepted like a list",
+           sorted(r["apiGroups"][0] for r in docs[0]["rules"]
+                  if "autoscaling" in r["apiGroups"] or "keda.sh" in r["apiGroups"]),
+           ["autoscaling", "keda.sh"])
+    docs = _docs("webhook.hpa.enabled=true,config.hpaAdapters=keda", "templates/webhook/mutatingwebhookconfiguration.yaml")
+    _check("[adapters] ...and in the webhook rules",
+           sorted(r["apiGroups"][0] for r in docs[0]["webhooks"][1]["rules"]), ["autoscaling", "keda.sh"])
+
+    # Deployment env
+    def _env(extra):
+        docs = _docs(extra, "templates/webhook/deployment.yaml")
+        cont = docs[0]["spec"]["template"]["spec"]["containers"][0]
+        return {e["name"]: e.get("value") for e in cont["env"]}
+    _check("[env] WEBHOOK_HPA_ENABLED false by default", _env("").get("WEBHOOK_HPA_ENABLED"), "false")
+    _check("[env] WEBHOOK_HPA_ENABLED true when enabled",
+           _env("webhook.hpa.enabled=true").get("WEBHOOK_HPA_ENABLED"), "true")
+
+    # validation
+    def _fails(extra, needle):
+        rc, out, err = _render(extra, "templates/configmap.yaml")
+        return rc != 0 and needle in err
+    _check("[validate] webhook.hpa.enabled needs webhook.enabled",
+           _fails("webhook.hpa.enabled=true,webhook.enabled=false", "webhook.hpa.enabled"), True)
+    _check("[validate] unknown config.hpaMode fails the render",
+           _fails("config.hpaMode=sideways", "hpaMode"), True)
+    _check("[validate] hpaTargetMin > hpaTargetMax fails the render when HPA handling is on",
+           _fails("config.hpaMode=adjust,config.hpaTargetMin=95,config.hpaTargetMax=60", "hpaTargetMin"), True)
+    rc_ok, _o, _e = _render("config.hpaTargetMin=95,config.hpaTargetMax=60", "templates/configmap.yaml")
+    _check("[validate] ...but not under hpaMode ignore (bounds unused; same as the runtime check)", rc_ok, 0)
+    _check("[validate] hpaTargetMax > 100 fails the render when on",
+           _fails("config.hpaMode=adjust,config.hpaTargetMax=150", "hpaTargetMax"), True)
+    _check("[values] hpaTargetDeadband defaults to 2", str(cfg.get("hpaTargetDeadband")), "2")
+    _check("[values] hpaAnchorRetentionHours defaults to 168", str(cfg.get("hpaAnchorRetentionHours")), "168")
+    _check("[validate] negative hpaAnchorRetentionHours fails the render when on",
+           _fails("config.hpaMode=adjust,config.hpaAnchorRetentionHours=-1", "hpaAnchorRetentionHours"), True)
+    _check("[validate] negative hpaTargetDeadband fails the render when on",
+           _fails("config.hpaMode=adjust,config.hpaTargetDeadband=-1", "hpaTargetDeadband"), True)
+    _check("[validate] negative hpaScalePointHeadroom fails the render when on",
+           _fails("config.hpaMode=adjust,config.hpaScalePointHeadroom=-1", "hpaScalePointHeadroom"), True)
+    _check("[validate] an unknown adapter id fails the render",
+           _fails("config.hpaAdapters={nope}", "hpaAdapters"), True)
+    rc, out, err = _render("config.hpaMode=preserveUnlessUnderProvisioned", "templates/configmap.yaml")
+    _check("[validate] every documented mode renders", rc, 0)
+
+
 def main() -> int:
     section_grow_shrink()
     section_floors()
@@ -13208,6 +19498,51 @@ def main() -> int:
     section_restart_query_retry()
     section_direct_delete_paths()
     section_gitops_unreadable_live_state()
+    section_apply_thresholds()
+    section_apply_threshold_oom_and_policies()
+    section_apply_threshold_validation()
+    section_goal_presets()
+    section_effective_overrides_log()
+    section_ceilings_on_kept_values()
+    section_namespace_selection()
+    section_crd_install_independent_of_webhook()
+    section_dry_run_least_privilege_rbac()
+    section_install_from_git()
+    section_chart_bool_strings()
+    section_webhook_rolls_on_config_change()
+    section_namespace_policy_edges()
+    section_release_namespace_never_managed()
+    section_webhook_validates_namespace_config()
+    section_rollout_respects_namespace_policy()
+    section_webhook_dry_run_rollout()
+    section_webhook_wiring_uses_policy()
+    section_empty_selection_warning()
+    section_release_docs_consistency()
+    section_prometheus_auth_headers()
+    section_webhook_tls_existing_secret()
+    section_limit_policy()
+    section_review_fix_1_ratio_and_workload_isolation()
+    section_review_fix_2_oom_bump_alignment()
+    section_review_fix_3_secret_hygiene()
+    section_review_fix_4_6_prometheus_wire()
+    section_review_fix_7_tls_reload_atomicity()
+    section_review_wiring_behaviour()
+    section_review_fix_8_sanity_query_and_retry()
+    section_limit_policy_with_apply_thresholds()
+    section_chart_createmr_bool_forms()
+    section_observability()
+    section_hpa_config()
+    section_hpa_discovery()
+    section_hpa_planning()
+    section_hpa_writeback()
+    section_hpa_unknown_state()
+    section_hpa_running_pods()
+    section_hpa_anchor_safety()
+    section_hpa_webhook()
+    section_hpa_chart()
+    section_integration_hpa_pipeline()
+    section_release_review_fixes()
+    section_pipeline_fuzz()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

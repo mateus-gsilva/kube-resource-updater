@@ -7,6 +7,8 @@ Commands:
   check-prometheus  Test connectivity to the configured / discovered Prometheus
   sync              Discover opted-in namespaces, compute recommendations,
                       write ResourceOverride CRs to git
+  explain           Read-only: print the decision (inputs, every guard, final
+                      value) for one workload: explain <namespace>/<workload>
   webhook           Run the mutation admission webhook (long-running; reads
                       ResourceOverride CRs and patches pod resources at admission time)
 
@@ -24,19 +26,24 @@ Environment variables:
                     /etc/kube-resource-updater/config.yaml)
 """
 import argparse
+import dataclasses
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from kubernetes import client
 
 from src import log as _log_module
+from src import runstats as _runstats
+from src import telemetry as _telemetry
 from src.config import Config
 from src.discovery import list_enabled_namespaces
 from src.k8s import load_config
+from src.namespaces import NamespacePolicy
 from src.overrides import is_workload_skipped, resolve_for_workload, resolve_skip_containers
-from src.prometheus import check_connectivity
+from src.prometheus import _safe_exc, check_connectivity, configure_request_auth, probe_data_access
 from src.workload import WorkloadRecommendation, list_workloads
 from src.writeback import log_git_credentials_state
 from src.writeback_webhook import GitPushError, write_back_webhook_all
@@ -95,6 +102,54 @@ def _resolve_prometheus_url(cfg: Config) -> str:
     return cfg.prometheus_url
 
 
+def _configure_prometheus_access(cfg: Config) -> None:
+    """Apply the configured Prometheus headers/auth to every Prometheus call.
+
+    Logs header NAMES and the auth scheme only — never a value.
+    """
+    configure_request_auth(
+        headers=cfg.prometheus_headers,
+        bearer_token=cfg.prometheus_bearer_token,
+        basic_username=cfg.prometheus_basic_username,
+        basic_password=cfg.prometheus_basic_password,
+    )
+    auth = ("bearer" if cfg.prometheus_bearer_token
+            else "basic" if cfg.prometheus_basic_username else "none")
+    if cfg.prometheus_headers or auth != "none":
+        _log.info("[prometheus] request headers: %s; auth: %s",
+                  ", ".join(sorted(cfg.prometheus_headers)) or "none", auth)
+
+
+# Pauses before each retry of the preflight: 1 attempt + 3 retries, so a blip
+# at CronJob start (Prometheus or a proxy restarting) does not fail the run.
+PREFLIGHT_BACKOFF_SECONDS = (2, 5, 10)
+
+
+def _prometheus_preflight(cfg: Config) -> int:
+    """Fail loudly when the Prometheus URL answers but holds no data for us.
+
+    A wrong or missing multi-tenant header yields HTTP 200 with an empty
+    result, which the per-container queries would silently treat as "no
+    history". Transient failures are retried with backoff; rejected
+    credentials and redirects are definitive. 0 = go, 1 = abort the sync
+    (nothing is written).
+    """
+    attempts = len(PREFLIGHT_BACKOFF_SECONDS) + 1
+    for attempt in range(attempts):
+        ok, detail, retryable = probe_data_access(cfg.prometheus_url, cfg.prometheus_sanity_query)
+        if ok:
+            return 0
+        if not retryable or attempt == attempts - 1:
+            break
+        pause = PREFLIGHT_BACKOFF_SECONDS[attempt]
+        _log.warning("[prometheus] data-access check failed (%s) — retrying in %ds (%d/%d)",
+                     detail, pause, attempt + 1, attempts - 1)
+        time.sleep(pause)
+    _log.error("[prometheus] data-access check failed for %s: %s — aborting the sync before "
+               "anything is written", cfg.prometheus_url, detail)
+    return 1
+
+
 def _log_global_config(cfg: Config) -> None:
     """Log all active global config values once at startup."""
     rc = cfg.resource
@@ -122,9 +177,14 @@ def _log_global_config(cfg: Config) -> None:
     if cfg.grow_only:     flags.append("growOnly=true")
     if cfg.shrink_only:   flags.append("shrinkOnly=true")
     if cfg.dry_run:       flags.append("dryRun=true")
+    if rc.hpa_mode != "ignore": flags.append(f"hpaMode={rc.hpa_mode}")
     if cfg.is_direct:     flags.append("writebackMode=direct")
     elif not cfg.create_mr: flags.append("createMr=false")
     if rc.round_values:   flags.append("roundValues=true")
+    if rc.effective_cpu_limit_policy != "compute":
+        flags.append(f"cpuLimitPolicy={rc.effective_cpu_limit_policy}")
+    if rc.effective_memory_limit_policy != "compute":
+        flags.append(f"memoryLimitPolicy={rc.effective_memory_limit_policy}")
     if flags:
         _log.info("[config] flags: %s", "  ".join(flags))
 
@@ -145,6 +205,8 @@ def _log_effective_overrides(rec: WorkloadRecommendation, eff: Config, base: Con
     rc, brc = eff.resource, base.resource
     parts: list[str] = []
     for name, val, dval, fmt in [
+        ("cpuGoal",          rc.cpu_goal,                 brc.cpu_goal,                str),
+        ("memGoal",          rc.mem_goal,                 brc.mem_goal,                str),
         ("cpuPercentile",    rc.cpu_percentile,           brc.cpu_percentile,          lambda v: f"{round(v*100)}%"),
         ("memPercentile",    rc.mem_percentile,           brc.mem_percentile,          lambda v: f"{round(v*100)}%"),
         ("cpuRequestWindow", rc.cpu_request_window,       brc.cpu_request_window,      str),
@@ -152,6 +214,12 @@ def _log_effective_overrides(rec: WorkloadRecommendation, eff: Config, base: Con
         ("cpuLimitWindow",   rc.cpu_limit_window,         brc.cpu_limit_window,        str),
         ("memLimitWindow",   rc.mem_limit_window,         brc.mem_limit_window,        str),
         ("marginFraction",   rc.margin_fraction,          brc.margin_fraction,         lambda v: f"{round(v*100)}%"),
+        # Effective request margins: shows a goal-derived or per-type margin
+        # that marginFraction alone would not reveal.
+        ("cpuReqMargin",     rc.effective_cpu_request_margin, brc.effective_cpu_request_margin,
+         lambda v: f"{round(v*100)}%"),
+        ("memReqMargin",     rc.effective_mem_request_margin, brc.effective_mem_request_margin,
+         lambda v: f"{round(v*100)}%"),
         ("cpuLimitMult",     rc.cpu_limit_multiplier,     brc.cpu_limit_multiplier,    lambda v: f"{v:.1f}x"),
         ("memLimitMult",     rc.memory_limit_multiplier,  brc.memory_limit_multiplier, lambda v: f"{v:.1f}x"),
         ("growOnly",         eff.grow_only,               base.grow_only,              str),
@@ -161,6 +229,18 @@ def _log_effective_overrides(rec: WorkloadRecommendation, eff: Config, base: Con
         ("emitCpuLimits",    rc.emit_cpu_limits,          brc.emit_cpu_limits,         str),
         ("maxChangePct",     rc.max_change_percent,       brc.max_change_percent,      lambda v: f"{v:g}%"),
         ("cooldownHours",    rc.cooldown_hours,           brc.cooldown_hours,          lambda v: f"{v:g}h"),
+        ("minCpuChange",     (rc.min_cpu_change_m, rc.min_cpu_change_percent),
+         (brc.min_cpu_change_m, brc.min_cpu_change_percent), lambda v: f"{v[0]}m/{v[1]:g}%"),
+        ("minMemoryChange",  (rc.min_memory_change_mi, rc.min_memory_change_percent),
+         (brc.min_memory_change_mi, brc.min_memory_change_percent), lambda v: f"{v[0]}Mi/{v[1]:g}%"),
+        ("cpuLimitPolicy",   rc.effective_cpu_limit_policy,    brc.effective_cpu_limit_policy,    str),
+        ("memoryLimitPolicy", rc.effective_memory_limit_policy, brc.effective_memory_limit_policy, str),
+        ("limitRaiseRatio",  rc.limit_raise_ratio,        brc.limit_raise_ratio,       lambda v: f"{v:g}x"),
+        ("hpaMode",          rc.hpa_mode,                 brc.hpa_mode,                str),
+        ("hpaTargetMin",     rc.hpa_target_min,           brc.hpa_target_min,          lambda v: f"{v}%"),
+        ("hpaTargetMax",     rc.hpa_target_max,           brc.hpa_target_max,          lambda v: f"{v}%"),
+        ("hpaSkipScaled",    rc.hpa_skip_scaled_resources, brc.hpa_skip_scaled_resources, str),
+        ("hpaHeadroom",      rc.hpa_scale_point_headroom, brc.hpa_scale_point_headroom, lambda v: f"{v:g}"),
     ]:
         if val != dval:
             parts.append(f"{name}={fmt(val)}")
@@ -181,13 +261,74 @@ def cmd_check_prometheus(_args: argparse.Namespace) -> int:
         _log.warning("No Prometheus URL configured (set config.prometheusUrl in chart values).")
         return 1
     _resolve_prometheus_url(cfg)
-    status = check_connectivity(cfg.prometheus_url)
+    cfg.validate_prometheus_access()
+    _configure_prometheus_access(cfg)
+    status = check_connectivity(cfg.prometheus_url, cfg.prometheus_sanity_query)
     level = _log.info if status.startswith("OK") else _log.warning
     level("[check] %s: %s", cfg.prometheus_url, status)
     return 0 if status.startswith("OK") else 1
 
 
+def _warn_if_managed_crs_remain() -> None:
+    """An empty namespace selection prunes nothing, on purpose: a mistyped list or
+    a transient API failure must not wipe every CR in one run. Say so when tool-owned
+    CRs are still in the cluster, so a deselection that was meant to clean up does
+    not look like it worked."""
+    from kubernetes.client.rest import ApiException
+    from src.writeback_webhook import MANAGED_BY_LABEL, MANAGED_BY_VALUE
+    try:
+        items = (client.CustomObjectsApi().list_cluster_custom_object(
+            "kube-resource-updater.io", "v1", "resourceoverrides",
+            label_selector=f"{MANAGED_BY_LABEL}={MANAGED_BY_VALUE}") or {}).get("items") or []
+    except ApiException as exc:
+        _log.debug("[discovery] could not list managed ResourceOverrides: %s", exc)
+        return
+    except Exception as exc:  # noqa: BLE001 — best-effort warning; never fail the sync
+        _log.debug("[discovery] could not list managed ResourceOverrides: %s",
+                   type(exc).__name__)
+        return
+    if not items:
+        return
+    namespaces = {(i.get("metadata") or {}).get("namespace") for i in items}
+    _log.warning(
+        "[discovery] no namespace is selected, but %d managed ResourceOverride(s) remain in %d "
+        "namespace(s). An empty selection prunes nothing (intentional: a mistyped list or an API "
+        "blip must not wipe every CR). If you meant to deselect everything, delete them yourself; "
+        "otherwise check config.includeNamespaces / defaultEnabled and the namespace annotations.",
+        len(items), len(namespaces))
+
+
+def cmd_explain(args: argparse.Namespace) -> int:
+    """Print the decision a sync would make for one workload. Read-only."""
+    from src.explain import run_explain
+
+    cfg = Config.load()
+    # stdout is the answer (and `--json` is machine-readable): logs go to stderr.
+    _log_module.setup(level=cfg.log_level, fmt=cfg.log_format, color=cfg.log_color, stream=sys.stderr)
+    if not cfg.prometheus_url:
+        _log.error("explain needs config.prometheusUrl (CONFIG_FILE, or the chart's ConfigMap).")
+        return 1
+    # Same Prometheus access as the sync: headers, bearer / basic credentials.
+    cfg.validate_prometheus_access()
+    _configure_prometheus_access(cfg)
+    load_config()
+    return run_explain(
+        args.target, cfg,
+        apps_api=client.AppsV1Api(), batch_api=client.BatchV1Api(),
+        core_api=client.CoreV1Api(), custom_api=client.CustomObjectsApi(),
+        as_json=getattr(args, "json", False),
+    )
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
+    """One observed sync run: run id on every log line, spans, end-of-run metric push."""
+    if getattr(args, "explain", None):
+        args.target, args.json = args.explain, False
+        return cmd_explain(args)
+    return _runstats.observed_sync(lambda: _cmd_sync(args))
+
+
+def _cmd_sync(args: argparse.Namespace) -> int:
     cfg = Config.load()
     _log_module.setup(level=cfg.log_level, fmt=cfg.log_format, color=cfg.log_color)
 
@@ -204,6 +345,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     # `required` template enforces this at install time too — this re-check
     # protects against a hand-edited ConfigMap drifting past that gate.
     cfg.validate()
+    _runstats.configure_run(writeback_mode=cfg.writeback_mode, dry_run=cfg.dry_run)
 
     if cfg.is_direct:
         _log.info("[direct] writebackMode=direct — ResourceOverrides are server-side "
@@ -227,6 +369,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     # already be set in cfg (Config.validate enforces this at startup; the
     # chart's validate.yaml mirrors the check at helm-install time).
     _resolve_prometheus_url(cfg)
+    _configure_prometheus_access(cfg)
 
     # Three explicit phases — `phase_ctx` sets the JSON `phase` field on every
     # record emitted inside the block. The text-mode banner (a colored
@@ -241,13 +384,19 @@ def cmd_sync(args: argparse.Namespace) -> int:
     # listing log lines below (the banner itself is emitted from inside
     # the block too).
     with _log_module.phase_ctx("discovery"):
-        # 1. Find namespaces opted in via annotation.
-        targets = list_enabled_namespaces()
+        # 1. Find namespaces opted in via annotation or selected by config
+        #    (includeNamespaces / defaultEnabled, minus excludeNamespaces).
+        targets = list_enabled_namespaces(policy=NamespacePolicy.from_config(cfg))
+        _runstats.note_namespaces(len(targets))
         if not targets:
             _log_module.log_phase_banner(_log, "discovery")
-            _log.info("No namespaces with annotation 'kube-resource-updater.enabled: \"true\"'.")
-            _log.info("Add it to a Namespace to opt in:")
+            _log.info("No namespaces selected: none carries the annotation "
+                      "'kube-resource-updater.enabled: \"true\"' and none is selected by "
+                      "config.includeNamespaces / config.defaultEnabled.")
+            _log.info("Opt a Namespace in with:")
             _log.info("  metadata.annotations: kube-resource-updater.enabled: \"true\"")
+            _log.info("or list it in config.includeNamespaces.")
+            _warn_if_managed_crs_remain()
             return 0
 
         # 2. List workloads in each opted-in namespace.
@@ -256,6 +405,9 @@ def cmd_sync(args: argparse.Namespace) -> int:
         discovery_failed: set[str] = set()
         workloads = list_workloads(apps_api, [t.name for t in targets], batch_api=batch_api,
                                    failed_namespaces=discovery_failed)
+        _runstats.note_discovered(workloads)
+        for _ns in sorted(discovery_failed):
+            _runstats.namespace_issue(_ns, "discovery_failed")
 
         if not workloads:
             _log_module.log_phase_banner(_log, "discovery",
@@ -273,6 +425,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         # 3. Resolve effective Config per workload, filter conflicts and skips.
         ns_by_name = {t.name: t for t in targets}
         pairs: list[tuple[WorkloadRecommendation, Config]] = []
+        resolve_errors: list[tuple[str, str]] = []
 
         for i, ns in enumerate(sorted(ns_by_name)):
             ns_workloads = [w for w in workloads if w.namespace == ns]
@@ -289,48 +442,66 @@ def cmd_sync(args: argparse.Namespace) -> int:
                               rec.namespace, rec.target_name,
                               extra={"namespace": rec.namespace, "workload": rec.target_name,
                                      "status": "skip", "reason": "annotation_skip"})
+                    _runstats.workload_skipped(rec.namespace, "annotation_skip")
                     continue
-                eff = resolve_for_workload(
-                    cfg,
-                    ns_by_name[rec.namespace].annotations,
-                    rec.annotations,
-                    namespace_name=rec.namespace,
-                    workload_name=rec.target_name,
-                )
-                # Resolve skipContainers through the same hierarchy. Stashed on
-                # `rec` so the writeback layer (which already accepts (rec, cfg)
-                # tuples) can read it without a signature change. Init
-                # containers were never on `rec.containers` to begin with, so no
-                # explicit init filter is needed here.
-                rec.skip_containers = resolve_skip_containers(
-                    cfg.skip_containers,
-                    ns_by_name[rec.namespace].annotations,
-                    rec.annotations,
-                )
-                if rec.init_container_names:
-                    _log.info(
-                        "  %s/%s skipping init containers: %s",
-                        rec.namespace, rec.target_name,
-                        ", ".join(rec.init_container_names),
+                try:
+                    eff = resolve_for_workload(
+                        cfg,
+                        ns_by_name[rec.namespace].annotations,
+                        rec.annotations,
+                        namespace_name=rec.namespace,
+                        workload_name=rec.target_name,
                     )
-                # Note: growOnly + shrinkOnly used to SKIP the
-                # workload here. That had a hidden cost: SKIP removes the
-                # workload from `entries` → the CR file rebuild drops its doc
-                # → ArgoCD prunes the CR → admission webhook stops patching
-                # the workload's pods → pods fall back to deployment-spec
-                # resources. Almost certainly NOT what the operator intended
-                # when setting both flags to true — that combination reads as
-                # "freeze this workload, don't change its values" not as
-                # "stop managing this workload entirely." The workload now
-                # flows through normally; _build_containers_payload writes a
-                # CR identical to what's already in the apiserver (because
-                # grow/shrink with old_res from apiserver returns old_res for
-                # every field), the WARNING for freeze is logged there.
-                _log.info("  %s  containers=%d", rec.target_name, len(rec.containers),
-                          extra={"namespace": rec.namespace, "workload": rec.target_name,
-                                 "container_count": len(rec.containers)})
-                _log_effective_overrides(rec, eff, cfg)
-                pairs.append((rec, eff))
+                    # Resolve skipContainers through the same hierarchy. Stashed on
+                    # `rec` so the writeback layer (which already accepts (rec, cfg)
+                    # tuples) can read it without a signature change. Init
+                    # containers were never on `rec.containers` to begin with, so no
+                    # explicit init filter is needed here.
+                    rec.skip_containers = resolve_skip_containers(
+                        cfg.skip_containers,
+                        ns_by_name[rec.namespace].annotations,
+                        rec.annotations,
+                    )
+                    if rec.init_container_names:
+                        _log.info(
+                            "  %s/%s skipping init containers: %s",
+                            rec.namespace, rec.target_name,
+                            ", ".join(rec.init_container_names),
+                        )
+                    # Note: growOnly + shrinkOnly used to SKIP the
+                    # workload here. That had a hidden cost: SKIP removes the
+                    # workload from `entries` → the CR file rebuild drops its doc
+                    # → ArgoCD prunes the CR → admission webhook stops patching
+                    # the workload's pods → pods fall back to deployment-spec
+                    # resources. Almost certainly NOT what the operator intended
+                    # when setting both flags to true — that combination reads as
+                    # "freeze this workload, don't change its values" not as
+                    # "stop managing this workload entirely." The workload now
+                    # flows through normally; _build_containers_payload writes a
+                    # CR identical to what's already in the apiserver (because
+                    # grow/shrink with old_res from apiserver returns old_res for
+                    # every field), the WARNING for freeze is logged there.
+                    _log.info("  %s  containers=%d", rec.target_name, len(rec.containers),
+                              extra={"namespace": rec.namespace, "workload": rec.target_name,
+                                     "container_count": len(rec.containers)})
+                    _log_effective_overrides(rec, eff, cfg)
+                    pairs.append((rec, eff))
+                except Exception as exc:  # noqa: BLE001 — isolate one workload from the run
+                    # Same isolation as the per-workload build in the write-back:
+                    # one workload whose overrides cannot be resolved (annotations,
+                    # goal presets, thresholds, limit policy) must not abort the
+                    # run. It stays in the set as a dry-run placeholder, so its
+                    # committed CR is carried forward and never read as "gone".
+                    _log.error(
+                        "[workload-error] %s/%s: could not resolve its overrides (%s: %s) — "
+                        "skipped this sync; its committed CR is left as it is",
+                        rec.namespace, rec.target_name, type(exc).__name__, _safe_exc(exc),
+                        extra={"namespace": rec.namespace, "workload": rec.target_name,
+                               "status": "error"},
+                    )
+                    resolve_errors.append((rec.namespace, rec.target_name))
+                    rec.resolve_failed = True
+                    pairs.append((rec, dataclasses.replace(cfg, dry_run=True)))
 
         if not pairs:
             _log.info("No eligible workloads after annotation filtering.")
@@ -351,6 +522,10 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
     with _log_module.phase_ctx("recommend"):
         _log_module.log_phase_banner(_log, "recommend")
+        # Prove the Prometheus URL + credentials can read data BEFORE any
+        # recommendation or write-back work (empty-tenant guard).
+        if _prometheus_preflight(cfg):
+            return 1
         # 4. OOM-aware. When enabled, fetch the live state
         # (annotations from existing CRs) AND scan pods for fresh OOM events.
         # Per-workload eligibility resolves through the same hierarchy as the
@@ -365,15 +540,13 @@ def cmd_sync(args: argparse.Namespace) -> int:
         # 4a. Sample-quality gates. Resolved per workload through the same
         # hierarchy as the OOM knobs. When the gate holds a workload, the
         # write-back layer re-emits the values already committed to its CR.
-        from src.overrides import is_health_gate_enabled
-        health_gate_lookup = {
-            (rec.namespace, rec.target_name): is_health_gate_enabled(
-                cfg.resource.health_gate_enabled,
-                ns_by_name[rec.namespace].annotations,
-                rec.annotations,
-            )
+        from src.writeback_webhook import resolve_workload_policy
+        policies = {
+            (rec.namespace, rec.target_name): resolve_workload_policy(
+                cfg, ns_by_name[rec.namespace].annotations, rec.annotations)
             for rec, _ in pairs
         }
+        health_gate_lookup = {k: p.health_gate_enabled for k, p in policies.items()}
 
         # The live CR state is the baseline for every policy that compares a
         # new recommendation against what pods are admitted with today:
@@ -381,41 +554,48 @@ def cmd_sync(args: argparse.Namespace) -> int:
         # Fetched unconditionally — gating it on OOM detection or the health
         # gate turned growOnly / shrinkOnly into a silent no-op whenever both
         # of those were disabled.
-        from src.writeback_webhook import fetch_oom_state
+        from src.writeback_webhook import ResourceOverrideCrdMissing, fetch_oom_state
         co_api = client.CustomObjectsApi()
         live_state_failed: set[str] = set()
-        oom_state_lookup = fetch_oom_state(co_api, opt_in_namespaces,
-                                           failed_namespaces=live_state_failed)
+        try:
+            oom_state_lookup = fetch_oom_state(co_api, opt_in_namespaces,
+                                               failed_namespaces=live_state_failed)
+        except ResourceOverrideCrdMissing as exc:
+            # One clear error and a failed Job, not a warning per namespace.
+            _log.error("[crd] %s", exc)
+            return 1
+        for _ns in sorted(live_state_failed):
+            _runstats.namespace_issue(_ns, "live_state_unreadable")
+
+        # One pod listing, shared by OOM detection and the HPA-aware step
+        # (which reads a running pod's requests, injected containers included).
+        from src.writeback_webhook import list_pods
+        hpa_wanted = any(eff.resource.hpa_mode != "ignore" for _, eff in pairs)
+        core_v1 = client.CoreV1Api()
+        pods_by_ns: dict | None = None
+        if cfg.resource.oom_detection_enabled or hpa_wanted:
+            with _telemetry.span("kru.k8s.list_pods", kru__namespaces=len(opt_in_namespaces)) as _sp:
+                pods_by_ns, _pods_failed = list_pods(core_v1, opt_in_namespaces)
+                _sp.set(kru__failed_namespaces=len(_pods_failed))
+            for _ns in sorted(_pods_failed):
+                _runstats.namespace_issue(_ns, "pods_unreadable")
 
         if cfg.resource.oom_detection_enabled:
             from src.writeback_webhook import detect_oom_events
-            from src.overrides import (
-                is_oom_detection_enabled,
-                is_oom_floor_enabled,
-                is_oom_floor_reset_requested,
-            )
-
             # Build the per-workload eligibility map upfront. Only workloads
             # whose effective resolver says YES participate in bumping;
             # those marked NO still respect existing floors (already
             # applied in `_build_containers_payload` regardless).
-            helm_floor_default = cfg.resource.oom_floor_enabled
-            for rec, _ in pairs:
-                ns_anns = ns_by_name[rec.namespace].annotations
-                eligible = is_oom_detection_enabled(True, ns_anns, rec.annotations)
-                oom_eligibility_lookup[(rec.namespace, rec.target_name)] = eligible
-                oom_floor_enabled_lookup[(rec.namespace, rec.target_name)] = (
-                    is_oom_floor_enabled(helm_floor_default, ns_anns, rec.annotations)
-                )
-                oom_floor_reset_lookup[(rec.namespace, rec.target_name)] = (
-                    is_oom_floor_reset_requested(ns_anns, rec.annotations)
-                )
+            for key, policy in policies.items():
+                oom_eligibility_lookup[key] = policy.oom_eligible
+                oom_floor_enabled_lookup[key] = policy.oom_floor_enabled
+                oom_floor_reset_lookup[key] = policy.oom_floor_reset
 
             # Detection: scan pods. Limit to workloads we actually process
             # (filters out non-Deployment/StatefulSet/DaemonSet pods).
-            core_v1 = client.CoreV1Api()
             workload_keys = {(rec.namespace, rec.target_name) for rec, _ in pairs}
-            oom_events_lookup = detect_oom_events(core_v1, opt_in_namespaces, workload_keys)
+            oom_events_lookup = detect_oom_events(core_v1, opt_in_namespaces, workload_keys,
+                                                  pods_by_ns=pods_by_ns)
             if oom_events_lookup:
                 _log.info(
                     "[oom] detected %d fresh OOM event(s) across %d workload(s); "
@@ -460,6 +640,27 @@ def cmd_sync(args: argparse.Namespace) -> int:
             _log.warning("[direct] workload discovery incomplete in %s — no orphan deletion "
                          "there this sync", ", ".join(sorted(discovery_failed)))
 
+        # Autoscalers (HPAs, plus any optional scaler adapters) that scale the workloads: the
+        # requests this sync recommends move their scale point. Only
+        # namespaces holding a workload that is not on `hpaMode: ignore` are read.
+        from src.hpa import discover_for_workloads
+        hpa_failed: set[str] = set()
+        with _telemetry.span("kru.hpa.discover_autoscalers",
+                             kru__namespaces=len({r.namespace for r, _c in pairs})) as _sp:
+            hpa_lookup = discover_for_workloads(co_api, pairs, hpa_failed)
+            _sp.set(kru__autoscaled_workloads=len(hpa_lookup or {}),
+                    kru__failed_namespaces=len(hpa_failed))
+        for _ns in sorted(hpa_failed):
+            _runstats.namespace_issue(_ns, "autoscalers_unreadable")
+        if hpa_lookup:
+            _log.info("[hpa] %d workload(s) are scaled by an autoscaler",
+                      len(hpa_lookup))
+        pod_requests_lookup = None
+        if hpa_wanted and pods_by_ns is not None:
+            from src.writeback_webhook import build_pod_requests_lookup
+            pod_requests_lookup = build_pod_requests_lookup(
+                pods_by_ns, {(rec.namespace, rec.target_name) for rec, _ in pairs})
+
         provider = None if cfg.is_direct else build_provider(
             repo_url=cfg.cr_writeback.repo_url,
             token=cfg.git_token,
@@ -470,6 +671,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
             installation_id=cfg.git_installation_id,
             app_private_key=cfg.git_app_private_key,
         )
+        from src.writeback_webhook import reset_workload_build_errors
+        reset_workload_build_errors()
         try:
             results = write_back_webhook_all(
                 workloads_with_configs=pairs,
@@ -491,6 +694,9 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 core_v1_api=client.CoreV1Api() if cfg.is_direct else None,
                 prune_scope=prune_scope,
                 adopt_foreign_crs=cfg.direct_adopt_foreign_crs,
+                hpa_lookup=hpa_lookup,
+                hpa_failed_namespaces=hpa_failed,
+                pod_requests_lookup=pod_requests_lookup,
             )
         except GitPushError as exc:
             _log.error("[push] %s", exc)
@@ -503,8 +709,14 @@ def cmd_sync(args: argparse.Namespace) -> int:
                        "nothing was pushed", exc.returncode)
             return 1
 
+    from src.writeback_webhook import workload_build_errors
+    n_errors = len({*workload_build_errors(), *resolve_errors})
+    if n_errors:
+        _log.error("[sync] %d workload(s) failed to compute and were skipped this sync "
+                   "(see the [workload-error] lines); exiting non-zero", n_errors)
+    exit_code = 1 if n_errors else 0
     if not results:
-        return 0
+        return exit_code
 
     with _log_module.phase_ctx("result"):
         # Subtitle reflects how many MR/push tuples the writeback returned.
@@ -531,7 +743,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 _log.info("")
             _log.info("%s: %s", label, url, extra={"result_type": label.lower(), "result_url": url})
             _log.info("-> namespaces: %s", ", ".join(namespaces))
-    return 0
+    return exit_code
 
 
 def cmd_webhook(args: argparse.Namespace) -> int:
@@ -547,15 +759,27 @@ def cmd_webhook(args: argparse.Namespace) -> int:
     cert on first start, writes them to the cert-dir for aiohttp, patches the
     MutatingWebhookConfiguration's caBundle, and rotates ahead of expiry.
     Invoked here before the aiohttp server binds — `run_once_blocking()` only
-    returns once the cert materials exist on disk.
+    returns once the cert materials exist on disk. With `WEBHOOK_TLS_MODE=
+    existingSecret` (chart `webhook.tls.mode`) the cert is operator-provided and
+    mounted instead; the reconciler then only validates and hot-reloads it.
     """
     cfg = Config.load()
     _log_module.setup(level=cfg.log_level, fmt=cfg.log_format, color=cfg.log_color)
+    # Webhook-only installs have no git / Prometheus settings, so not the full
+    # `validate()`: just the namespace lists the webhook acts on.
+    cfg.validate_namespace_selection()
     load_config()
 
+    from src import metrics as _metrics
+    from src import telemetry as _telemetry
     from src.k8s import custom_objects_api
     from src.webhook_cert import CertReconciler
     from src.webhook_server import run as run_webhook
+
+    # Labelled /metrics registry + optional OTLP traces/metrics (no-ops unless an
+    # OTEL_* endpoint is set). Must precede the first request.
+    _metrics.configure("webhook")
+    _telemetry.init("webhook")
 
     # The webhook RBAC + chart wire all of these up; defaults match the chart
     # naming so a hand-run `python main.py webhook` outside the chart still
@@ -577,16 +801,29 @@ def cmd_webhook(args: argparse.Namespace) -> int:
     # clusters with custom `clusterDomain` set the chart value and the
     # template wires it through this env var.
     cluster_domain = os.environ.get("WEBHOOK_CLUSTER_DOMAIN", "cluster.local")
+    # `self` (default): the in-process reconciler owns the serving-cert Secret
+    # and the caBundle. `existingSecret`: the operator mounts a kubernetes.io/tls
+    # Secret and supplies the caBundle through the chart — the reconciler then
+    # makes no API call and only watches the mounted files (hot reload).
+    tls_mode = os.environ.get("WEBHOOK_TLS_MODE", "self").strip() or "self"
+    from src.webhook_cert import parse_reload_interval
+    reload_interval = parse_reload_interval(os.environ.get("WEBHOOK_TLS_RELOAD_INTERVAL_SECONDS", "30"))
 
-    reconciler = CertReconciler(
-        secret_name=secret_name,
-        namespace=namespace,
-        service_name=service_name,
-        webhook_configuration_name=mwc_name,
-        validating_webhook_configuration_name=vwc_name,
-        cluster_domain=cluster_domain,
-        cert_dir=args.cert_dir,
-    )
+    try:
+        reconciler = CertReconciler(
+            mode=tls_mode,
+            reload_interval_seconds=reload_interval,
+            secret_name=secret_name,
+            namespace=namespace,
+            service_name=service_name,
+            webhook_configuration_name=mwc_name,
+            validating_webhook_configuration_name=vwc_name,
+            cluster_domain=cluster_domain,
+            cert_dir=args.cert_dir,
+        )
+    except ValueError as exc:
+        _log.error("[webhook-cert] %s (env WEBHOOK_TLS_MODE)", exc)
+        return 2
     reconciler.run_once_blocking()
     reconciler.start()
 
@@ -617,6 +854,7 @@ def cmd_webhook(args: argparse.Namespace) -> int:
         auto_rollout_timeout = int(os.environ.get("WEBHOOK_AUTO_ROLLOUT_TIMEOUT_SECONDS", "600"))
     except ValueError:
         auto_rollout_timeout = 600
+    hpa_enabled = os.environ.get("WEBHOOK_HPA_ENABLED", "false").lower() in ("1", "true", "yes")
     run_webhook(
         port=args.port,
         cert_dir=args.cert_dir,
@@ -629,7 +867,18 @@ def cmd_webhook(args: argparse.Namespace) -> int:
         auto_rollout_max_concurrent=auto_rollout_max_concurrent,
         auto_rollout_min_interval_seconds=auto_rollout_min_interval,
         auto_rollout_timeout_seconds=auto_rollout_timeout,
+        # Same policy the sync uses. The webhook knows its own namespace even
+        # when the ConfigMap predates `releaseNamespace`.
+        dry_run=cfg.dry_run,
+        namespace_policy=dataclasses.replace(
+            NamespacePolicy.from_config(cfg),
+            release_namespace=cfg.release_namespace or namespace,
+        ),
+        cert_reloader=reconciler if tls_mode == "existingSecret" else None,
+        cert_expiry_fn=reconciler.expiry_seconds,
+        hpa_enabled=hpa_enabled,
     )
+    _telemetry.shutdown()
     return 0
 
 
@@ -646,6 +895,18 @@ def main() -> int:
         "--mr", action="store_true", default=None,
         help="Open a merge/pull request instead of pushing directly to the target branch",
     )
+    sync_parser.add_argument(
+        "--explain", metavar="NAMESPACE/WORKLOAD", default=None,
+        help="Read-only: print the decision for one workload instead of syncing (same as `explain`)",
+    )
+    explain_parser = sub.add_parser(
+        "explain",
+        help="Read-only: show why one workload gets the resources it gets (inputs, every guard, final value)",
+    )
+    explain_parser.add_argument("target", metavar="NAMESPACE/WORKLOAD",
+                                help="e.g. acme/api, or acme/statefulset/api when the name is shared by two kinds")
+    explain_parser.add_argument("--json", action="store_true",
+                                help="Print the decision records (one JSON object per line) instead of text")
     webhook_parser = sub.add_parser(
         "webhook",
         help="Run the mutation admission webhook (long-running). Reads ResourceOverride CRs from the cluster.",
@@ -669,6 +930,7 @@ def main() -> int:
     dispatch = {
         "check-prometheus": cmd_check_prometheus,
         "sync":             cmd_sync,
+        "explain":          cmd_explain,
         "webhook":          cmd_webhook,
     }
     if args.command not in dispatch:

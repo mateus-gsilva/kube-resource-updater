@@ -30,10 +30,11 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import math
 from typing import Any
 from collections.abc import Mapping
 
-from src.config import Config
+from src.config import GOAL_PRESETS, GOALS, Config
 
 _log = logging.getLogger(__name__)
 
@@ -132,7 +133,10 @@ def _parse_bool(s: str) -> bool:
 
 
 def _parse_float(s: str) -> float:
-    return float(s)
+    v = float(s)
+    if not math.isfinite(v):
+        raise ValueError(f"must be a finite number, got {s!r}")
+    return v
 
 
 def _parse_int(s: str) -> int:
@@ -141,6 +145,171 @@ def _parse_int(s: str) -> int:
 
 def _parse_str(s: str) -> str:
     return s
+
+
+def _parse_nonneg_int(s: str) -> int:
+    v = int(s)
+    if v < 0:
+        raise ValueError(f"must be >= 0 (0 disables), got {v}")
+    return v
+
+
+def _parse_nonneg_float(s: str) -> float:
+    v = _parse_float(s)
+    if v < 0:
+        raise ValueError(f"must be >= 0 (0 disables), got {v}")
+    return v
+
+
+def _parse_percent_threshold(s: str) -> float:
+    v = _parse_nonneg_float(s)
+    if v > 100:
+        raise ValueError(f"must be within 0-100 (the change percent never exceeds 100), got {v:g}")
+    return v
+
+
+def _parse_goal(s: str) -> str:
+    """A goal name, or "" for "" / "none" (clears an inherited goal)."""
+    v = (s or "").strip().lower()
+    if v in ("", "none"):
+        return ""
+    if v not in GOALS:
+        raise ValueError(f"expected one of {', '.join(GOALS)} (or \"\" / none), got {s!r}")
+    return v
+
+
+# Goal key → (preset table, percentile key, request-margin key, attribute prefix).
+_GOAL_KEYS: dict[str, tuple[str, str, str, str]] = {
+    "cpuGoal": ("cpu", "cpuPercentile", "cpuRequestMargin", "cpu"),
+    "memGoal": ("mem", "memPercentile", "memRequestMargin", "mem"),
+}
+
+_DEFAULT_PERCENTILE = 0.90
+
+
+def _resolve_goal_knobs(base_rc, layers: list[Mapping[str, Any]]) -> dict[str, Any]:
+    """Resolve goal, percentile and request margin per resource across layers.
+
+    `layers` runs most specific first (workload, namespace, helm). Per knob,
+    the first layer that decides wins; within one layer an explicit value
+    beats the goal, and the goal beats that layer's `marginFraction`:
+
+      - percentile: explicit `<res>Percentile`, else a goal's preset;
+      - request margin: explicit `<res>RequestMargin`, else a goal's preset
+        unless a MORE specific layer set `marginFraction` (that fallback then
+        applies — a more specific layer wins over a less specific goal);
+      - a goal of "" (or "none") clears goals of less specific layers; their
+        explicit values still apply.
+
+    Returns ResourceConfig attribute overrides, only for resources where some
+    layer involves a goal (otherwise the plain merge already decided).
+    """
+    helm = layers[-1]
+    out: dict[str, Any] = {}
+    for goal_key, (table, pct_key, margin_key, attr) in _GOAL_KEYS.items():
+        if not any(goal_key in layer for layer in layers):
+            continue
+        helm_goal = bool(helm.get(goal_key))
+
+        goal = ""
+        for layer in layers:
+            if goal_key in layer:
+                goal = layer[goal_key]
+                break
+
+        pct = None
+        cleared = False
+        for layer in layers:
+            if pct_key in layer:
+                pct = layer[pct_key]
+                break
+            if goal_key in layer:
+                if not layer[goal_key]:
+                    cleared = True
+                elif not cleared:
+                    pct = GOAL_PRESETS[table][layer[goal_key]][0]
+                    break
+        if pct is None:
+            pct = _DEFAULT_PERCENTILE if helm_goal else getattr(base_rc, f"{attr}_percentile")
+
+        margin, found, cleared, mf_seen = None, False, False, False
+        for layer in layers:
+            if margin_key in layer:
+                margin, found = layer[margin_key], True
+                break
+            if goal_key in layer:
+                if not layer[goal_key]:
+                    cleared = True
+                elif not cleared and not mf_seen:
+                    margin, found = GOAL_PRESETS[table][layer[goal_key]][1], True
+                    break
+            if "marginFraction" in layer:
+                mf_seen = True
+        if not found:
+            margin = None if helm_goal else getattr(base_rc, f"{attr}_request_margin")
+
+        out[f"{attr}_goal"] = goal
+        out[f"{attr}_percentile"] = pct
+        out[f"{attr}_request_margin"] = margin
+    return out
+
+
+def _parse_raise_ratio(s: str) -> float:
+    """`limitRaiseRatio`: finite and within [1, 10]; anything else is dropped
+    by the caller (warning), so a typo cannot produce absurd limits or crash
+    the sync."""
+    import math
+    val = float(s)
+    if not math.isfinite(val) or not (1.0 <= val <= 10.0):
+        raise ValueError(f"expected a number between 1.0 and 10.0, got {s!r}")
+    return val
+
+
+def _parse_limit_policy(s: str) -> str:
+    """Canonical limit-policy name; raises on anything unknown (caller drops
+    the annotation with a warning, so the inherited policy stays in force)."""
+    from src.config import LIMIT_POLICIES, _limit_policy
+    val = _limit_policy(s, default="")
+    if val not in LIMIT_POLICIES:
+        raise ValueError(f"expected one of {', '.join(LIMIT_POLICIES)}, got {s!r}")
+    return val
+
+
+# ── HPA-aware keys (see src/hpa.py) ──────────────────────────────────────
+def _parse_hpa_mode(s: str) -> str:
+    from src.hpa import HPA_MODES, normalize_mode
+    mode = normalize_mode(s)
+    if mode is None:
+        raise ValueError(f"expected one of {', '.join(HPA_MODES)}, got {s!r}")
+    return mode
+
+
+def _parse_hpa_target(s: str) -> int:
+    n = int(s)
+    if not 1 <= n <= 100:
+        raise ValueError(f"expected a percentage between 1 and 100, got {s!r}")
+    return n
+
+
+def _parse_hpa_percent(s: str) -> float:
+    v = float(s)
+    if not 0 <= v <= 100:
+        raise ValueError(f"expected a percentage between 0 and 100, got {s!r}")
+    return v
+
+
+def _parse_hpa_deadband(s: str) -> int:
+    n = int(s)
+    if n < 0:
+        raise ValueError(f"expected a non-negative number of points, got {s!r}")
+    return n
+
+
+def _parse_hpa_headroom(s: str) -> float:
+    v = float(s)
+    if v < 0:
+        raise ValueError(f"expected a non-negative fraction, got {s!r}")
+    return v
 
 
 # (target, field, parser) per camelCase key. "target" is the dataclass that
@@ -201,6 +370,34 @@ _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
     "maxChangePercent":      ("resource", "max_change_percent",      _parse_float),
     # Hours between non-OOM changes of one workload's CR (0 = off).
     "cooldownHours":         ("resource", "cooldown_hours",          _parse_float),
+    # Recommendation goal presets (savings | balanced | reliability). The
+    # resolver expands each into the percentile / request margin it implies
+    # (see `_expand_goals`); the field itself is kept for logging.
+    "cpuGoal":               ("resource", "cpu_goal",                _parse_goal),
+    "memGoal":               ("resource", "mem_goal",                _parse_goal),
+    # Apply thresholds (deadband). Negative values are rejected per key.
+    "minCpuChangeM":         ("resource", "min_cpu_change_m",        _parse_nonneg_int),
+    "minCpuChangePercent":   ("resource", "min_cpu_change_percent",  _parse_percent_threshold),
+    "minMemoryChangeMi":     ("resource", "min_memory_change_mi",    _parse_nonneg_int),
+    "minMemoryChangePercent": ("resource", "min_memory_change_percent", _parse_percent_threshold),
+    # Limit policy (compute | raiseLimitsIfNeeded | keepLimits). `limitPolicy`
+    # sets both resources; the per-resource keys win within one merged
+    # annotation set. See `apply` for how `limitPolicy` resets helm-level
+    # per-resource values.
+    "limitPolicy":           ("resource", "limit_policy",            _parse_limit_policy),
+    "cpuLimitPolicy":        ("resource", "cpu_limit_policy",        _parse_limit_policy),
+    "memoryLimitPolicy":     ("resource", "memory_limit_policy",     _parse_limit_policy),
+    "limitRaiseRatio":       ("resource", "limit_raise_ratio",       _parse_raise_ratio),
+    # HPA-aware rightsizing — one grouped block, resolved like every other
+    # value-bearing key (helm < namespace < workload).
+    "hpaMode":               ("resource", "hpa_mode",                _parse_hpa_mode),
+    "hpaTargetMin":          ("resource", "hpa_target_min",          _parse_hpa_target),
+    "hpaTargetMax":          ("resource", "hpa_target_max",          _parse_hpa_target),
+    "hpaSkipScaledResources": ("resource", "hpa_skip_scaled_resources", _parse_bool),
+    "hpaScalePointHeadroom": ("resource", "hpa_scale_point_headroom", _parse_hpa_headroom),
+    "hpaTargetDeadband":     ("resource", "hpa_target_deadband",     _parse_hpa_deadband),
+    "hpaAnchorRetentionHours": ("resource", "hpa_anchor_retention_hours", _parse_hpa_headroom),
+    "hpaRequestDeadbandPercent": ("resource", "hpa_request_deadband_percent", _parse_hpa_percent),
 }
 
 # Public set of key names callers can introspect (e.g. for a `--list-keys`
@@ -369,6 +566,13 @@ def merge(*layers: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for layer in layers:
         if layer:
+            # A generic `limitPolicy` in a more specific layer replaces the
+            # per-resource policies of the layers below it (the more specific
+            # layer wins), unless this same layer sets them itself.
+            if "limitPolicy" in layer:
+                for key in ("cpuLimitPolicy", "memoryLimitPolicy"):
+                    if key not in layer:
+                        out.pop(key, None)
             out.update(layer)
     return out
 
@@ -410,6 +614,13 @@ def apply(base: Config, overrides: Mapping[str, Any]) -> Config:
             config_overrides[attr] = value
         elif target == "resource":
             resource_overrides[attr] = value
+
+    # A generic `limitPolicy` replaces whatever the lower layers set per
+    # resource (helm cpuLimitPolicy / memoryLimitPolicy); per-resource keys in
+    # the same merged annotation set still win over it.
+    if "limitPolicy" in overrides:
+        resource_overrides.setdefault("cpu_limit_policy", None)
+        resource_overrides.setdefault("memory_limit_policy", None)
 
     new_resource = (
         dataclasses.replace(base.resource, **resource_overrides)
@@ -628,4 +839,9 @@ def resolve_for_workload(
         scope="workload",
         source=f"{namespace_name}/{workload_name}" if workload_name else "workload",
     )
-    return apply(base, merge(ns_overrides, wl_overrides))
+    eff = apply(base, merge(ns_overrides, wl_overrides))
+    knobs = _resolve_goal_knobs(
+        base.resource, [wl_overrides, ns_overrides, base.resource.goal_layer])
+    if not knobs:
+        return eff
+    return dataclasses.replace(eff, resource=dataclasses.replace(eff.resource, **knobs))

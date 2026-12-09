@@ -101,6 +101,12 @@ spec:
     - name: metrics
       requests: { cpu: "10m",  memory: "32Mi"  }
       limits:   { cpu: "50m",  memory: "64Mi"  }
+  # Optional. Written when an autoscaler scales this workload on a Utilization
+  # target; applied to the autoscaler by the webhook when webhook.hpa.enabled.
+  hpa:
+    ref: { kind: HorizontalPodAutoscaler, name: redis-master }
+    metrics:
+      - { resource: cpu, averageUtilization: 78 }
 status:
   appliedToPodCount: 3
   lastAppliedAt: "2026-04-28T14:22:11Z"
@@ -112,6 +118,7 @@ status:
 - `spec.containers[].name` — must equal `pod.spec.containers[].name` (or `initContainers[].name`).
   Containers not listed are not patched.
 - `spec.containers[].requests` / `limits` — `ResourceList` (same shape as core/v1).
+- `spec.hpa` (optional) — the autoscaler the tool sized the workload around (`ref.kind` is `HorizontalPodAutoscaler` or the kind a scaler adapter handles; `ref.name`) and the `averageUtilization` (percent) it decided per `cpu` / `memory` metric (`container` for container-scoped ones). With `webhook.hpa.enabled`, the object named by `ref` gets those targets at admission (`/mutate-hpa`; same namespace, matched by kind + name, `failurePolicy: Ignore`). Absent = the webhook never touches an autoscaler for this CR. See [HPA-aware rightsizing](reference.md#hpa-aware-rightsizing), including the Argo CD / Flux / `kubectl` drift handling.
 
 ### Validation rules (admission via OpenAPI v3 schema + validating webhook)
 
@@ -188,8 +195,10 @@ Key choices:
   OPA Gatekeeper for cluster-wide admission infrastructure.
 - **`objectSelector` opt-out** — pods labelled `kube-resource-updater.skip: "true"` bypass
   the webhook entirely (per-pod debug escape hatch, complements the namespace-level opt-in).
-- **TLS via cert-manager** — `Certificate` resource generates a serving cert; `caBundle` is
-  injected via cert-manager's `inject-ca-from` annotation.
+- **TLS** — by default an in-process reconciler generates and rotates a self-signed serving cert
+  and patches the `caBundle`; with `webhook.tls.mode: existingSecret` the cert comes from an
+  operator-provided `kubernetes.io/tls` Secret (e.g. cert-manager) and the chart renders the
+  `caBundle`. See [Webhook TLS](reference.md#webhook-tls).
 
 ### Opt-in flow per Application
 

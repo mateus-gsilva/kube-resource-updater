@@ -21,12 +21,15 @@ from __future__ import annotations
 
 import random
 import threading
+import time
 from dataclasses import dataclass, field
 from collections.abc import Callable, Iterable
 
 from kubernetes import client, watch
 
 from src import log as _log_module
+from src.namespaces import NamespacePolicy
+from src import metrics as _metrics
 from src.overrides import is_namespace_enabled
 
 _log = _log_module.get(__name__)
@@ -77,12 +80,29 @@ class ContainerOverride:
 
 
 @dataclass(frozen=True)
+class HpaMetricOverride:
+    """One target utilization the CR wants an autoscaler metric to carry."""
+    resource: str                  # "cpu" | "memory"
+    average_utilization: int       # percent
+    container: str | None = None   # set for container-scoped metrics
+
+
+@dataclass(frozen=True)
+class HpaOverride:
+    """The CR's `spec.hpa`: which autoscaler, and the targets to apply to it."""
+    kind: str                      # HorizontalPodAutoscaler or a scaler adapter's kind
+    name: str
+    metrics: tuple[HpaMetricOverride, ...]
+
+
+@dataclass(frozen=True)
 class ResourceOverride:
     """Snapshot of a single ResourceOverride CR. Immutable; cache replaces on update."""
     namespace: str
     name: str
     selector_match_labels: dict[str, str]
     containers: tuple[ContainerOverride, ...]
+    hpa: HpaOverride | None = None
 
     def matches(self, pod_labels: dict[str, str]) -> bool:
         """True iff the pod's labels satisfy every key/value in the selector.
@@ -142,6 +162,19 @@ class ResourceOverrideCache:
         # Receives the full CR list after every (re)list, after any synthetic
         # events — consumers record it as last-known state (no side effects).
         self._seed_callback = seed_callback
+        # Wall-clock time of the last completed full list (bootstrap or
+        # reconnect); feeds the cache_age_seconds metric.
+        self._last_list_at: float | None = None
+        self._last_event_at: float | None = None
+
+    def stats(self) -> tuple[int, float | None]:
+        """`(objects cached, unix time of the last full list or None)` — for metrics."""
+        with self._lock:
+            return sum(len(idx.overrides) for idx in self._index.values()), self._last_list_at
+
+    def last_event_at(self) -> float | None:
+        """Unix time of the last watch event or full list (whichever is later) — for metrics."""
+        return self._last_event_at
 
     # ------------------------------------------------------------------ #
     # Lifecycle                                                            #
@@ -176,6 +209,19 @@ class ResourceOverrideCache:
             if ns_idx is None:
                 return []
             return [ro for ro in ns_idx.overrides.values() if ro.matches(pod_labels)]
+
+    def lookup_hpa(self, namespace: str, kind: str, name: str) -> HpaOverride | None:
+        """The `spec.hpa` of the CR in `namespace` that refers to the
+        autoscaler `kind`/`name`, or None. Matching is by namespace + ref —
+        an autoscaler carries no pod labels to select on."""
+        with self._lock:
+            ns_idx = self._index.get(namespace)
+            if ns_idx is None:
+                return None
+            for ro in ns_idx.overrides.values():
+                if ro.hpa is not None and ro.hpa.kind == kind and ro.hpa.name == name:
+                    return ro.hpa
+        return None
 
     # ------------------------------------------------------------------ #
     # Watch loop                                                           #
@@ -227,6 +273,8 @@ class ResourceOverrideCache:
                 # Re-list from scratch on any unexpected error. The watch API itself
                 # signals 410 Gone via a normal stream end; we re-list with the new RV.
                 _log.warning("resource-override watch interrupted; re-listing", exc_info=True)
+                _metrics.inc("resource_updater_webhook_watch_reconnects_total",
+                             cache="resourceoverrides")
                 try:
                     self._initial_list()
                     consecutive_fail = 0
@@ -278,6 +326,7 @@ class ResourceOverrideCache:
                 for name, ro in idx.overrides.items()
             }
             self._index = new_index
+            self._last_list_at = self._last_event_at = time.time()
         self._ready.set()
 
         cr_count = sum(len(idx.overrides) for idx in new_index.values())
@@ -326,6 +375,7 @@ class ResourceOverrideCache:
             w.stop()
 
     def _apply_event(self, event: dict) -> None:
+        self._last_event_at = time.time()
         kind = event.get("type")
         obj = event.get("object") or {}
         ro = _parse(obj)
@@ -421,7 +471,39 @@ def _parse(raw: dict) -> ResourceOverride | None:
         name=name,
         selector_match_labels=dict(selector),
         containers=containers,
+        hpa=_parse_hpa(namespace, name, spec.get("hpa")),
     )
+
+
+def _parse_hpa(namespace: str, name: str, raw) -> HpaOverride | None:
+    """Parse `spec.hpa` defensively: a malformed section is dropped (with a
+    warning), never allowed to take the CR's container patching down."""
+    if not raw:
+        return None
+    where = f"resource-override {namespace}/{name} spec.hpa"
+    if not isinstance(raw, dict):
+        _log.warning("%s is not an object — ignoring", where)
+        return None
+    from src.hpa_adapters import ref_kinds
+    ref = raw.get("ref") or {}
+    kind, ref_name = ref.get("kind"), ref.get("name")
+    if kind not in ref_kinds() or not ref_name:
+        _log.warning("%s.ref needs kind (one of %s) and name — ignoring spec.hpa",
+                     where, ", ".join(ref_kinds()))
+        return None
+    metrics: list[HpaMetricOverride] = []
+    for entry in raw.get("metrics") or []:
+        entry = entry if isinstance(entry, dict) else {}
+        value = entry.get("averageUtilization")
+        if (entry.get("resource") not in ("cpu", "memory") or isinstance(value, bool)
+                or not isinstance(value, int) or value < 1):
+            _log.warning("%s.metrics entry %r is not {resource: cpu|memory, "
+                         "averageUtilization: <positive int>} — dropped", where, entry)
+            continue
+        metrics.append(HpaMetricOverride(entry["resource"], value, entry.get("container") or None))
+    if not metrics:
+        return None
+    return HpaOverride(kind=kind, name=str(ref_name), metrics=tuple(metrics))
 
 
 def _parse_container(c: dict) -> ContainerOverride:
@@ -463,7 +545,9 @@ class NamespaceCache:
       start()                   — begin the background watch goroutine; non-blocking.
       stop()                    — signal the watch goroutine to exit; idempotent.
       ready()                   — True once the initial list has populated the cache.
-      is_enabled(namespace)     — True iff the namespace carries the opt-in annotation.
+      is_enabled(namespace)     — True iff the namespace policy selects it (opt-in
+                                  annotation, `includeNamespaces`, `defaultEnabled`,
+                                  minus `excludeNamespaces`).
       annotations(namespace)    — Annotations dict for the namespace (empty when absent).
 
     The cache stores annotations for **all** namespaces, not just opted-in ones.
@@ -472,14 +556,28 @@ class NamespaceCache:
     annotation flip removing a namespace from the cache while a pod is mid-admit).
     """
 
-    def __init__(self, api: client.CoreV1Api):
+    def __init__(self, api: client.CoreV1Api, policy: NamespacePolicy | None = None):
         self._api = api
+        # Same policy object the sync's discovery uses, so the webhook and the
+        # sync always agree on scope. No policy = annotation-only.
+        self._policy = policy or NamespacePolicy()
         self._namespaces: dict[str, dict[str, str]] = {}
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._ready = threading.Event()
         self._thread: threading.Thread | None = None
         self._resource_version: str | None = None
+        self._last_list_at: float | None = None
+        self._last_event_at: float | None = None
+
+    def stats(self) -> tuple[int, float | None]:
+        """`(namespaces cached, unix time of the last full list or None)` — for metrics."""
+        with self._lock:
+            return len(self._namespaces), self._last_list_at
+
+    def last_event_at(self) -> float | None:
+        """Unix time of the last watch event or full list (whichever is later) — for metrics."""
+        return self._last_event_at
 
     # ------------------------------------------------------------------ #
     # Lifecycle                                                            #
@@ -504,9 +602,14 @@ class NamespaceCache:
     # ------------------------------------------------------------------ #
 
     def is_enabled(self, namespace: str) -> bool:
-        """True iff the namespace's annotations include the truthy opt-in marker."""
+        """True iff the namespace policy selects this namespace.
+
+        A namespace missing from the cache (created moments ago, watch event
+        not delivered yet) is judged with no annotations: lists and
+        `defaultEnabled` already apply, an annotation does once it arrives.
+        """
         with self._lock:
-            return is_namespace_enabled(self._namespaces.get(namespace))
+            return self._policy.is_enabled(namespace, self._namespaces.get(namespace))
 
     def annotations(self, namespace: str) -> dict[str, str]:
         """Return a copy of the namespace's annotations, or `{}` when unknown.
@@ -562,6 +665,7 @@ class NamespaceCache:
                 consecutive_fail = 0
             except Exception:
                 _log.warning("namespace watch interrupted; re-listing", exc_info=True)
+                _metrics.inc("resource_updater_webhook_watch_reconnects_total", cache="namespaces")
                 try:
                     self._initial_list()
                     consecutive_fail = 0
@@ -591,10 +695,12 @@ class NamespaceCache:
             new_index[meta.name] = dict(meta.annotations or {})
         with self._lock:
             self._namespaces = new_index
+            self._last_list_at = self._last_event_at = time.time()
         self._ready.set()
-        enabled = sum(1 for ann in new_index.values() if is_namespace_enabled(ann))
-        _log.info("namespace cache populated: %d total, %d opted in",
-                  len(new_index), enabled)
+        annotated = sum(1 for ann in new_index.values() if is_namespace_enabled(ann))
+        selected = sum(1 for name, ann in new_index.items() if self._policy.is_enabled(name, ann))
+        _log.info("namespace cache populated: %d total, %d annotated opt-in, %d selected",
+                  len(new_index), annotated, selected)
 
     def _watch_loop(self) -> None:
         w = watch.Watch()
@@ -612,6 +718,7 @@ class NamespaceCache:
             w.stop()
 
     def _apply_event(self, event: dict) -> None:
+        self._last_event_at = time.time()
         kind = event.get("type")
         obj = event.get("object")
         if obj is None:

@@ -33,8 +33,16 @@ from typing import TYPE_CHECKING
 from ruamel.yaml import YAML, YAMLError
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
+from src import decisions as _decisions
+from src import hpa as _hpa
 from src import log as _log_module
+from src import runstats as _runstats
 from src.health import NOT_HELD, assess_container
+from src.limit_policy import (
+    COMPUTE as _LP_COMPUTE,
+    apply_limit_policy,
+    ensure_limit_covers_request,
+)
 from src.writeback import (
     ResourceBounds,
     _apply_grow_shrink,
@@ -174,6 +182,19 @@ _MR_DESCRIPTION_TRUNCATION_FOOTER_FMT = (
 _MR_DESCRIPTION_TRUNCATION_FOOTER = _MR_DESCRIPTION_TRUNCATION_FOOTER_FMT.format(n=0)
 
 
+# Workloads whose payload could not be built this sync (any exception). One
+# bad workload is logged, skipped and counted; it never aborts the run.
+_WORKLOAD_BUILD_ERRORS: list[tuple[str, str]] = []
+
+
+def workload_build_errors() -> list[tuple[str, str]]:
+    return list(_WORKLOAD_BUILD_ERRORS)
+
+
+def reset_workload_build_errors() -> None:
+    _WORKLOAD_BUILD_ERRORS.clear()
+
+
 @dataclass
 class WebhookEntry:
     """One workload's pending CR write — bundle of metadata + computed resources."""
@@ -200,6 +221,14 @@ class WebhookEntry:
     # `kube-resource-updater.dryRun: "true"` resolved into Config.dry_run but
     # was never consumed per-workload, so the CR was still written silently.
     dry_run: bool = False
+    # HPA-aware (see src/hpa.py): the CR's `spec.hpa` block, the per-metric
+    # plans behind it (logs / MR description only, never rendered into the CR)
+    # and whether the webhook applies an autoscaler change at admission.
+    hpa: dict | None = None
+    hpa_report: list = field(default_factory=list)
+    hpa_webhook: bool = False
+    # Annotations the HPA step owns on the CR (the scale-point anchor).
+    hpa_annotations: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -259,6 +288,9 @@ def write_back_webhook_all(
     core_v1_api=None,
     prune_scope: PruneScope | None = None,
     adopt_foreign_crs: bool = False,
+    hpa_lookup: dict | None = None,
+    hpa_failed_namespaces: set[str] | None = None,
+    pod_requests_lookup: dict | None = None,
 ) -> list[tuple[str, list[str]]] | None:
     """Generate ResourceOverride CR files and commit them to the configured central repo.
 
@@ -296,6 +328,7 @@ def write_back_webhook_all(
     # can tell "no value" from "query failed".
     from src.prometheus import query_error_namespaces, reset_query_errors
     reset_query_errors()
+    reset_workload_build_errors()
     entries, held_report = _build_entries(
         workloads_with_configs,
         oom_state_lookup=oom_state_lookup,
@@ -304,7 +337,12 @@ def write_back_webhook_all(
         oom_floor_enabled_lookup=oom_floor_enabled_lookup,
         oom_floor_reset_lookup=oom_floor_reset_lookup,
         health_gate_lookup=health_gate_lookup,
+        hpa_lookup=hpa_lookup,
+        hpa_failed_namespaces=hpa_failed_namespaces,
+        pod_requests_lookup=pod_requests_lookup,
+        hpa_unreadable_namespaces=set(prune_scope.unreadable_namespaces) if prune_scope else set(),
     )
+    _log_hpa_manual_summary(entries, direct=writeback_mode == "direct")
     if held_report:
         _log.warning(
             "[health] %d container(s) across %d workload(s) held back this sync — "
@@ -329,15 +367,16 @@ def write_back_webhook_all(
         scope = PruneScope(keep=set(scope.keep),
                            blocked_namespaces=set(scope.blocked_namespaces) | failed_queries,
                            unreadable_namespaces=set(scope.unreadable_namespaces))
-        return _apply_direct(
-            entries,
-            state_lookup=oom_state_lookup or {},
-            global_dry_run=dry_run,
-            custom_objects_api=custom_objects_api,
-            core_v1_api=core_v1_api,
-            prune_scope=scope,
-            adopt_foreign=adopt_foreign_crs,
-        )
+        with _runstats.writeback("direct") as wb:
+            return wb.result(_apply_direct(
+                entries,
+                state_lookup=oom_state_lookup or {},
+                global_dry_run=dry_run,
+                custom_objects_api=custom_objects_api,
+                core_v1_api=core_v1_api,
+                prune_scope=scope,
+                adopt_foreign=adopt_foreign_crs,
+            ))
 
     # A namespace whose live CRs could not be read has no baseline (cooldown,
     # growOnly / shrinkOnly, change cap): its committed file is left exactly
@@ -373,26 +412,122 @@ def write_back_webhook_all(
     repo_url = cr_writeback.repo_url
     branch = cr_writeback.branch or "main"
 
-    results = _commit_repo(
-        repo_url=repo_url,
-        branch=branch,
-        path=cr_writeback.path,
-        entries=write_entries,
-        provider=provider,
-        git_author_name=git_author_name,
-        git_author_email=git_author_email,
-        mr_config=mr_config,
-        auto_rollout_by_namespace=auto_rollout_by_namespace,
-        held_report=held_report,
-        preserve_entries=dry_entries,
-        untouched_namespaces=unreadable,
-    )
+    with _runstats.writeback("gitops") as wb:
+        results = wb.result(_commit_repo(
+            repo_url=repo_url,
+            branch=branch,
+            path=cr_writeback.path,
+            entries=write_entries,
+            provider=provider,
+            git_author_name=git_author_name,
+            git_author_email=git_author_email,
+            mr_config=mr_config,
+            auto_rollout_by_namespace=auto_rollout_by_namespace,
+            held_report=held_report,
+            preserve_entries=dry_entries,
+            untouched_namespaces=unreadable,
+        ))
     return results or None
 
 
 # --------------------------------------------------------------------------- #
 # Build phase (no I/O)                                                         #
 # --------------------------------------------------------------------------- #
+
+def cr_name_collisions(recs) -> set[tuple[str, str]]:
+    """`(namespace, target_name)` pairs shared by workloads of different kinds.
+
+    Kubernetes lets a Deployment and a StatefulSet share a name; both write the
+    same ResourceOverride kind, so each gets a kind-prefixed CR name. Shared by
+    the sync and `explain` so they can never disagree on which CR is whose.
+    """
+    seen: dict[tuple[str, str], list[str]] = {}
+    for rec in recs:
+        seen.setdefault((rec.namespace, rec.target_name), []).append(rec.target_kind)
+    out: set[tuple[str, str]] = set()
+    for key, kinds in seen.items():
+        if len(kinds) > 1:
+            out.add(key)
+            ns, name = key
+            _log.warning(
+                "[cr-name-collision] %s: two workloads share name %r (%s) — "
+                "CR names will be disambiguated with kind prefix "
+                "(e.g. 'deployment-%s', 'statefulset-%s'). Operators with "
+                "selectors hardcoded against the bare CR name will need to "
+                "update. To avoid the prefix, rename one workload.",
+                ns, name, " + ".join(sorted(kinds)), name, name,
+            )
+    return out
+
+
+def cr_name_for(rec, collisions: set[tuple[str, str]]) -> str:
+    """The ResourceOverride name the sync writes for `rec` (bare, or `<kind>-<name>` on a collision)."""
+    if (rec.namespace, rec.target_name) in collisions:
+        return f"{rec.target_kind.lower()}-{rec.target_name}"
+    return rec.target_name
+
+
+CR_NAME_MAX = 63   # RFC 1123 label limit; longer names are skipped (`cr_name_too_long`)
+
+
+@dataclass(frozen=True)
+class WorkloadPolicy:
+    """The per-workload flags `cmd_sync` hands to `_build_entries`."""
+    oom_eligible: bool
+    oom_floor_enabled: bool
+    oom_floor_reset: bool
+    health_gate_enabled: bool
+
+
+def resolve_workload_policy(cfg, ns_annotations, wl_annotations) -> WorkloadPolicy:
+    """Resolve the OOM / health-gate flags through helm < namespace < workload.
+
+    The single definition used by `cmd_sync` and `explain`. With cluster-wide
+    OOM detection off the sync builds no OOM lookups at all, and `_build_entries`
+    then falls back to its own defaults (eligible, floors sticky, no reset);
+    those defaults are reproduced here so `explain` sees the same thing.
+    """
+    from src.overrides import (
+        is_health_gate_enabled, is_oom_detection_enabled, is_oom_floor_enabled,
+        is_oom_floor_reset_requested,
+    )
+    health = is_health_gate_enabled(cfg.resource.health_gate_enabled, ns_annotations, wl_annotations)
+    if not cfg.resource.oom_detection_enabled:
+        return WorkloadPolicy(True, True, False, health)
+    return WorkloadPolicy(
+        oom_eligible=is_oom_detection_enabled(True, ns_annotations, wl_annotations),
+        oom_floor_enabled=is_oom_floor_enabled(cfg.resource.oom_floor_enabled, ns_annotations, wl_annotations),
+        oom_floor_reset=is_oom_floor_reset_requested(ns_annotations, wl_annotations),
+        health_gate_enabled=health,
+    )
+
+
+class _OverridesUnresolved(Exception):
+    """A workload whose overrides `cmd_sync` could not resolve (see `resolve_failed`)."""
+
+
+def _safe_exc_text(exc: BaseException) -> str:
+    """Exception text with the Prometheus credentials and header values scrubbed."""
+    from src.prometheus import _safe_exc
+    try:
+        return _safe_exc(exc)
+    except Exception:  # noqa: BLE001
+        return "(message withheld)"
+
+
+def _observe_workload_failure(exc: BaseException) -> None:
+    """Tell the decision records and the run's metrics a workload failed.
+
+    Best effort by contract: this runs inside the per-workload isolation, so it
+    must not raise (a telemetry fault must never turn one workload's failure
+    into the whole run's).
+    """
+    try:
+        _decisions.abort(type(exc).__name__)
+        _runstats.workload_failed(exc)
+    except Exception as inner:  # noqa: BLE001
+        _log.debug("[workload-error] telemetry for the failure dropped: %s", inner)
+
 
 def _build_entries(
     workloads_with_configs: list[tuple[WorkloadRecommendation, Config]],
@@ -403,6 +538,10 @@ def _build_entries(
     oom_floor_enabled_lookup: dict[tuple[str, str], bool] | None = None,
     oom_floor_reset_lookup: dict[tuple[str, str], bool] | None = None,
     health_gate_lookup: dict[tuple[str, str], bool] | None = None,
+    hpa_lookup: dict | None = None,
+    hpa_failed_namespaces: set[str] | None = None,
+    pod_requests_lookup: dict | None = None,
+    hpa_unreadable_namespaces: set[str] | None = None,
 ) -> tuple[list[WebhookEntry], list[HeldContainer]]:
     """Compute every CR's container payload from per-workload Config.
 
@@ -428,6 +567,9 @@ def _build_entries(
     floor_enabled_lookup = oom_floor_enabled_lookup or {}
     floor_reset_lookup = oom_floor_reset_lookup or {}
     gate_lookup = health_gate_lookup or {}
+    autoscalers = hpa_lookup or {}
+    hpa_failed = hpa_failed_namespaces or set()
+    hpa_unreadable = hpa_unreadable_namespaces or set()
 
     # Pre-scan for (namespace, target_name) collisions across kinds.
     # Kubernetes lets a Deployment and a StatefulSet share a name in the
@@ -439,31 +581,12 @@ def _build_entries(
     # so the non-collision case (99%+ of installs) keeps the bare
     # workload-name as `cr_name` and only the affected pair gets
     # disambiguated with a kind prefix.
-    collision_keys: set[tuple[str, str]] = set()
-    _seen_by_workload: dict[tuple[str, str], list[str]] = {}
-    for rec, _ in workloads_with_configs:
-        key = (rec.namespace, rec.target_name)
-        _seen_by_workload.setdefault(key, []).append(rec.target_kind)
-    for key, kinds in _seen_by_workload.items():
-        if len(kinds) > 1:
-            collision_keys.add(key)
-            ns, name = key
-            _log.warning(
-                "[cr-name-collision] %s: two workloads share name %r (%s) — "
-                "CR names will be disambiguated with kind prefix "
-                "(e.g. 'deployment-%s', 'statefulset-%s'). Operators with "
-                "selectors hardcoded against the bare CR name will need to "
-                "update. To avoid the prefix, rename one workload.",
-                ns, name, " + ".join(sorted(kinds)), name, name,
-            )
+    collision_keys = cr_name_collisions([rec for rec, _ in workloads_with_configs])
 
     for rec, cfg in workloads_with_configs:
+        _runstats.begin_workload(rec)
         wl_key = (rec.namespace, rec.target_name)
-        cr_name = (
-            f"{rec.target_kind.lower()}-{rec.target_name}"
-            if wl_key in collision_keys
-            else rec.target_name
-        )
+        cr_name = cr_name_for(rec, collision_keys)
         # k8s name limit is 63 chars per RFC 1123.
         # Without a guard, `kubectl apply -f <cr.yaml>` rejects the CR
         # with "invalid metadata.name: must be no more than 63
@@ -472,7 +595,7 @@ def _build_entries(
         # 53+ char names. Skip with a clear warning so the operator
         # sees the issue (instead of ArgoCD reporting a per-sync CR
         # apply failure with the same message every reconcile loop).
-        if len(cr_name) > 63:
+        if len(cr_name) > CR_NAME_MAX:
             _log.warning(
                 "[cr-name-too-long] %s/%s: derived CR name %r is %d chars, "
                 "exceeds k8s 63-char limit. Workload skipped — rename the %s "
@@ -481,6 +604,7 @@ def _build_entries(
                 rec.namespace, rec.target_name, cr_name, len(cr_name),
                 rec.target_kind.lower(), rec.target_name,
             )
+            _runstats.skip_workload("cr_name_too_long")
             continue
         # The oom_state_lookup is keyed by (ns, cr_name) — since fetch_oom_state
         # reads CR names from apiserver, we need to look up using THE SAME
@@ -500,21 +624,70 @@ def _build_entries(
         floor_enabled = floor_enabled_lookup.get(wl_key, True)
         floor_reset = floor_reset_lookup.get(wl_key, False)
 
-        containers_payload, oom_annotations, held = _build_containers_payload(
-            rec, cfg,
-            oom_state=oom_state,
-            oom_events=wl_events,
-            oom_eligible=eligible,
-            oom_floor_enabled=floor_enabled,
-            oom_floor_reset=floor_reset,
-            health_gate_enabled=gate_lookup.get(wl_key, True),
-        )
+        hpa_out: dict = {}
+        try:
+            if getattr(rec, "resolve_failed", False):
+                # `cmd_sync` could not resolve this workload's overrides (already
+                # logged there): do not compute it from the wrong configuration.
+                raise _OverridesUnresolved("overrides could not be resolved")
+            containers_payload, oom_annotations, held = _build_containers_payload(
+                rec, cfg,
+                oom_state=oom_state,
+                oom_events=wl_events,
+                oom_eligible=eligible,
+                oom_floor_enabled=floor_enabled,
+                oom_floor_reset=floor_reset,
+                health_gate_enabled=gate_lookup.get(wl_key, True),
+                hpa_step=_hpa_step_for(rec, cfg, oom_state, autoscalers, hpa_failed, hpa_unreadable,
+                                       pod_requests_lookup),
+                hpa_out=hpa_out,
+            )
+        except Exception as exc:  # noqa: BLE001 — isolate one workload from the run
+            # Telemetry about the failure must never break the isolation itself.
+            _observe_workload_failure(exc)
+            if not isinstance(exc, _OverridesUnresolved):
+                _log.error(
+                    "[workload-error] %s/%s: could not compute its ResourceOverride (%s: %s) — "
+                    "skipped this sync; its committed CR is left as it is",
+                    rec.namespace, rec.target_name, type(exc).__name__, _safe_exc_text(exc),
+                    extra={"namespace": rec.namespace, "workload": rec.target_name, "status": "error"},
+                )
+            _WORKLOAD_BUILD_ERRORS.append(wl_key)
+            # A dry-run placeholder: carried forward as-is by the write-back
+            # (gitops keeps the committed doc, direct mode applies nothing),
+            # so a failure never reads as "workload gone".
+            try:
+                selector = _derive_selector(rec)
+            except Exception:  # noqa: BLE001
+                selector = {}
+            out.append(WebhookEntry(
+                namespace=rec.namespace, cr_name=cr_name, selector_labels=selector,
+                containers=[], create_mr=cfg.create_mr, dry_run=True,
+            ))
+            continue
         held_report.extend(
             HeldContainer(rec.namespace, rec.target_name, container, reason)
             for container, reason in sorted(held.items())
         )
         if not containers_payload:
+            # Nothing computed for this workload this sync (no Prometheus data, a bounds
+            # conflict, every container skipped). Its committed CR must survive: dropping
+            # the entry would remove the doc from the namespace file and GitOps would prune
+            # the CR (direct mode keeps it through `PruneScope.keep`). A dry-run
+            # placeholder carries the committed doc forward and applies nothing.
+            try:
+                selector = _derive_selector(rec)
+            except Exception:  # noqa: BLE001
+                selector = {}
+            out.append(WebhookEntry(
+                namespace=rec.namespace, cr_name=cr_name, selector_labels=selector,
+                containers=[], create_mr=cfg.create_mr, dry_run=True,
+            ))
             continue
+        hpa_section = hpa_out.get("section")
+        hpa_report = hpa_out.get("report") or []
+        hpa_annotations = hpa_out.get("annotations") or {}
+        _runstats.hpa_outcome(rec.namespace, hpa_out.get("outcome", "none"))
         out.append(WebhookEntry(
             namespace=rec.namespace,
             cr_name=cr_name,
@@ -530,8 +703,526 @@ def _build_entries(
             # Per-workload dry-run. `cfg.dry_run` is the EFFECTIVE value
             # (resolver merged helm < ns < workload).
             dry_run=cfg.dry_run,
+            hpa=hpa_section,
+            hpa_report=hpa_report,
+            hpa_webhook=cfg.hpa_webhook_enabled,
+            hpa_annotations=hpa_annotations,
         ))
+    _runstats.end_scopes()
     return out, held_report
+
+
+def _hpa_step_for(rec, cfg, oom_state, autoscalers, failed_namespaces, unreadable_namespaces,
+                  pod_requests_lookup):
+    """The HPA step of one workload as the callable `_build_containers_payload` runs."""
+    def step(payload, *, oom_memory_up, oom_containers, oom_limits=None, derive_only=False):
+        return _apply_hpa(
+            rec, cfg, payload,
+            oom_state=oom_state, oom_memory_up=oom_memory_up, oom_containers=oom_containers,
+            oom_limits=oom_limits, derive_only=derive_only,
+            unreadable_namespaces=unreadable_namespaces,
+            autoscalers=autoscalers, failed_namespaces=failed_namespaces,
+            pod_requests=(pod_requests_lookup or {}).get((rec.namespace, rec.target_name))
+            if pod_requests_lookup is not None else None,
+            pods_known=pod_requests_lookup is not None,
+        )
+    return step
+
+
+def _hpa_container_states(rec, payload: list[dict], prev_res: dict, pod_requests: dict | None = None) -> list:
+    """Per-container inputs for the HPA planner, in canonical units: what pods
+    run with today, what the pipeline just recommended, the usage the
+    recommendation was built from, and the value to hold a request at.
+
+    With `pod_requests` (the requests of a running pod, `{container: {cpu,
+    memory}}`) the baseline is what that pod actually runs with, and a
+    container the workload spec does not list — one injected at admission —
+    is included, because the autoscaler's utilization is computed over every
+    container of the pod. Without it the baseline is the live CR, else the
+    pod template.
+    """
+    by_name = {p["name"]: p for p in payload}
+
+    def _canon(cpu, mem):
+        return {"cpu": (_parse_cpu_m(cpu) or None) if cpu else None,
+                "memory": (_parse_memory_bytes(mem) or None) if mem else None}
+
+    states = []
+    seen = set()
+    skipped = set(getattr(rec, "skip_containers", None) or ())
+    for c in rec.containers:
+        seen.add(c.container_name)
+        live = (prev_res.get(c.container_name) or {}).get("requests") or {}
+        tmpl = (c.template_resources or {}).get("requests") or {}
+        now = (by_name.get(c.container_name) or {}).get("requests") or {}
+        held = _canon(live.get("cpu") or tmpl.get("cpu"), live.get("memory") or tmpl.get("memory"))
+        running = (pod_requests or {}).get(c.container_name)
+        if running is not None:
+            # No CR / template value to hold at: hold at what the pod has.
+            held = {r: held[r] if held[r] is not None else running.get(r) for r in ("cpu", "memory")}
+        baseline = ({r: (running.get(r) or held[r]) for r in ("cpu", "memory")}
+                    if running is not None else dict(held))
+        states.append(_hpa.ContainerState(
+            name=c.container_name, baseline=baseline, held=held,
+            new={"cpu": _parse_cpu_m(now["cpu"]) if "cpu" in now else None,
+                 "memory": _parse_memory_bytes(now["memory"]) if "memory" in now else None},
+            usage={"cpu": c.observed_cpu_m, "memory": c.observed_memory_bytes},
+            sized=c.container_name not in skipped,
+        ))
+    for name, req in (pod_requests or {}).items():
+        if name not in seen:
+            states.append(_hpa.ContainerState(name=name, baseline=dict(req), held=dict(req), sized=False))
+    return states
+
+
+def _hpa_settle_container(entry: dict, bounds: ResourceBounds, *, rc, template: dict | None,
+                          live: dict | None, oom_limit: int = 0) -> dict | None:
+    """Re-apply the hard invariants to one container after the HPA step moved
+    a request, through the SAME tail every other value goes through
+    (`_finalize_resources`): ceilings, floors, the limit policy, limit >= request,
+    `emitCpuLimits`. A request the HPA step raised therefore never leaves a limit
+    below it (the limit follows under `compute` and `raiseLimitsIfNeeded`,
+    bounded by the ceilings; under `keepLimits` the request is clamped to the kept
+    limit), and a ceiling lowers the request instead of being exceeded. Returns the
+    CR entry in emitted form, or None when nothing is left."""
+    cpu_lp, mem_lp = rc.effective_cpu_limit_policy, rc.effective_memory_limit_policy
+    res = {"requests": dict(entry.get("requests") or {}),
+           "limits": dict(entry.get("limits") or {})}
+    # Under `compute` the limit FOLLOWS a request the HPA step raised (a request
+    # above its limit is rejected at admission). The ceilings in the shared tail
+    # then still win: a limit ceiling below the request lowers the request. The
+    # other policies decide the limit themselves (`raiseLimitsIfNeeded` raises it,
+    # `keepLimits` clamps the request to the kept limit).
+    for key, parse, policy in (("cpu", _parse_cpu_m, cpu_lp), ("memory", _parse_memory_bytes, mem_lp)):
+        req, lim = res["requests"].get(key), res["limits"].get(key)
+        if policy == _LP_COMPUTE and req and lim and parse(lim) < parse(req):
+            res["limits"][key] = req
+    managed = cpu_lp != _LP_COMPUTE or mem_lp != _LP_COMPUTE
+    if managed:
+        # Seed the limits from the pod template first (step 1b), as the main pipeline does:
+        # the entry carries no limit a policy only passes through, and without one the
+        # ceilings would not see the limit a raised request has to fit under.
+        mem_now = (res.get("limits") or {}).get("memory")
+        seed_oom = oom_limit if (mem_now and _parse_memory_bytes(mem_now) >= oom_limit) else 0
+        res, _pt, _n = apply_limit_policy(
+            res, cpu_policy=cpu_lp, memory_policy=mem_lp, raise_ratio=rc.limit_raise_ratio,
+            live=live, template=template or {}, bounds=bounds, emit_cpu_limits=rc.emit_cpu_limits,
+            oom_limit_bytes=seed_oom)
+    res, _pre, passthrough, _notes = _finalize_resources(
+        res, bounds=bounds, rc=rc, cpu_lp=cpu_lp, mem_lp=mem_lp,
+        lp_live=live, lp_template=template or {}, oom_limit_bytes=oom_limit)
+    return _payload_entry(entry["name"], res, rc.emit_cpu_limits,
+                          lp_passthrough=passthrough if managed else None)
+
+
+def _hpa_apply_moves(payload: list[dict], moves: dict, settle,
+                     oom_containers=(), bound=None) -> list[dict]:
+    """Apply `{container: {resource: value | None}}` request moves to the
+    payload (None drops the request) and re-settle the hard invariants with
+    `settle(entry)`. `bound(container, resource, value)` bounds a moved request by
+    growOnly / shrinkOnly / maxChangePercent against the live CR, like every other
+    move; an OOM container's memory is exempt (OOM safety wins).
+
+    OOM safety always wins: for a container with a fresh OOM or a sticky
+    floor the memory request is never moved below what the pipeline settled
+    on (holds and `hpaSkipScaledResources` included); the limit is not
+    touched by a move, so the OOM-bumped limit stays."""
+    new_payload: list[dict] = []
+    pre: dict[str, dict] = {}         # the entry with the moved requests, before the hard invariants
+    intended: dict[str, dict] = {}    # {container: {resource: request the step wants}}
+    for entry in payload:
+        moved = moves.get(entry["name"])
+        if moved:
+            entry = {**entry, "requests": dict(entry.get("requests") or {})}
+            for resource, value in moved.items():
+                if resource == "memory" and entry["name"] in oom_containers:
+                    cur = entry["requests"].get("memory")
+                    if cur and (value is None or _parse_memory_bytes(cur) > value):
+                        continue
+                planned = value       # the share the plan gives this container, before any bound
+                if value is not None and bound is not None and not (
+                        resource == "memory" and entry["name"] in oom_containers):
+                    value = bound(entry["name"], resource, value)
+                if value is None:
+                    entry["requests"].pop(resource, None)
+                else:
+                    entry["requests"][resource] = f"{value}m" if resource == "cpu" else _fmt_memory(str(value))
+                    intended.setdefault(entry["name"], {})[resource] = planned
+            pre[entry["name"]] = entry
+            entry = settle(entry)
+            if entry is None:
+                continue
+        new_payload.append(entry)
+
+    # The step plans the POD-level request and spreads it over the containers. When the hard
+    # invariants (a kept limit, a ceiling) cap one container below its share, the shortfall is
+    # handed to the containers that are not capped, so the pod keeps the request the plan
+    # needs; otherwise the pod's request shrinks a little every sync (the next plan starts from
+    # the smaller one) and the sizing never settles.
+    pos = {e["name"]: i for i, e in enumerate(new_payload)}
+    capped: set[tuple[str, str]] = set()   # a container that hit an invariant never receives again
+    for _round in range(len(intended) + 1):
+        moved_any = False
+        for resource, parse in (("cpu", _parse_cpu_m), ("memory", _parse_memory_bytes)):
+            short, receivers = 0, []
+            for name, want in intended.items():
+                if resource not in want or name not in pos:
+                    continue
+                have = parse((new_payload[pos[name]].get("requests") or {}).get(resource) or "0") or 0
+                # (a bound or an invariant that keeps a container below its share; a rounding step
+                # (a request is written in Mi / m) or a deadband-sized difference is not a cap)
+                if have + max(_MIB if resource == "memory" else 1, want[resource] * 0.02) <= want[resource]:
+                    short += want[resource] - have
+                    want[resource] = have
+                    capped.add((name, resource))
+                elif (name, resource) not in capped:
+                    receivers.append(name)
+            if short <= 0 or not receivers:
+                continue
+            total = sum(intended[n][resource] for n in receivers) or len(receivers)
+            for name in receivers:
+                share = intended[name][resource] or 1
+                add = short * share // total if total != len(receivers) else short // len(receivers)
+                if add <= 0:
+                    continue
+                value = intended[name][resource] + add
+                if bound is not None:
+                    value = bound(name, resource, value)
+                ent = {**pre[name], "requests": dict(pre[name].get("requests") or {})}
+                ent["requests"][resource] = f"{value}m" if resource == "cpu" else _fmt_memory(str(value))
+                pre[name] = ent
+                settled = settle(ent)
+                if settled is None:
+                    continue
+                intended[name][resource] = value
+                new_payload[pos[name]] = settled
+                moved_any = True
+        if not moved_any:
+            break
+    return new_payload
+
+
+def _hpa_query_usage(cfg, rec, container: str, resource: str) -> int | None:
+    """Observed usage of one container at the request percentile / window
+    (margin not applied), for a container the recommendation did not cover
+    (a skipped or injected one). None when it cannot be read."""
+    if not cfg.prometheus_url:
+        return None
+    from src.prometheus import query_cpu_request_m, query_mem_request_bytes
+    rc = cfg.resource
+    try:
+        if resource == "cpu":
+            v = query_cpu_request_m(cfg.prometheus_url, rec.namespace, container, rec.target_name,
+                                    rc.cpu_percentile, rc.cpu_request_window)
+        else:
+            v = query_mem_request_bytes(cfg.prometheus_url, rec.namespace, container, rec.target_name,
+                                        rc.mem_percentile, rc.mem_request_window)
+    except Exception:
+        return None
+    return round(v) if v is not None else None
+
+
+def _log_hpa_manual_summary(entries: list, direct: bool = False) -> None:
+    """ONE warning per run listing the autoscaler targets that must change but
+    that the webhook does not apply (`webhook.hpa.enabled` off). In gitops
+    mode the MR description lists them too; in direct mode there is no MR —
+    the CR's `spec.hpa` and its `ResourcesUpdated` Events carry the change."""
+    rows = [f"{e.namespace}/{e.cr_name} {mp.autoscaler_kind}/{mp.autoscaler_name} {mp.resource} "
+            f"{mp.live_target}% -> {mp.new_target}%"
+            for e in entries if not e.hpa_webhook
+            for mp in e.hpa_report if mp.needs_autoscaler_change]
+    if not rows:
+        return
+    shown = "; ".join(rows[:20]) + (f"; +{len(rows) - 20} more" if len(rows) > 20 else "")
+    _log.warning(
+        "[hpa] %d autoscaler target(s) must change to keep the scale point but webhook.hpa.enabled "
+        "is false, so they are NOT applied — set them by hand (%s): %s",
+        len(rows),
+        ("see the ResourceOverride's spec.hpa and its ResourcesUpdated Events" if direct
+         else "the MR description lists them"),
+        shown, extra={"status": "hpa-not-applied", "count": len(rows)})
+
+
+# Autoscalers already reported as static (minReplicas == maxReplicas) this run.
+_HPA_STATIC_LOGGED: set[tuple] = set()
+
+
+def _hpa_workload_outcome(plan_metrics) -> str:
+    """One outcome for a workload from its per-metric plans (the most intrusive wins)."""
+    seen = set()
+    for mp in plan_metrics:
+        if mp.request_action == "raised-for-headroom":
+            seen.add("raised_for_headroom")
+        elif mp.request_action == "clamped":
+            seen.add("clamped")
+        elif mp.request_action == "held":
+            seen.add("held_unknown")
+        branch = (mp.branch or "").replace("-", "_")
+        seen.add(branch if branch in _hpa.HPA_OUTCOMES else "skipped")
+    for name in ("held_unknown", "raised_for_headroom", "clamped", "bounded", "saturated_increase",
+                 "adjusted", "unusable", "skipped", "unchanged"):
+        if name in seen:
+            return name
+    return "none"
+
+
+class _HpaJournal:
+    """Log lines of one HPA step, held back until the caller knows whether the
+    run is the one that counts (`flush`) or only a probe (dropped)."""
+
+    def __init__(self) -> None:
+        self._lines: list[tuple] = []
+        # Fixed vocabulary (see HPA_OUTCOMES): what the step did for the workload.
+        self.outcome: str = "none"
+        self.reason: str = ""
+        self.autoscaler: str = ""
+        self.anchor_in: dict = {}
+        self.anchor_out: str = ""
+        self.plan: list = []
+
+    def _add(self, level: str, msg: str, args: tuple, kw: dict, once_key=None) -> None:
+        self._lines.append((level, msg, args, kw, once_key))
+
+    def info(self, msg: str, *args, **kw) -> None:
+        self._add("info", msg, args, kw)
+
+    def warning(self, msg: str, *args, **kw) -> None:
+        self._add("warning", msg, args, kw)
+
+    def once(self, key, level: str, msg: str, *args, **kw) -> None:
+        self._add(level, msg, args, kw, once_key=key)
+
+    def flush(self) -> None:
+        for level, msg, args, kw, once_key in self._lines:
+            if once_key is not None:
+                if once_key in _HPA_STATIC_LOGGED:
+                    continue
+                _HPA_STATIC_LOGGED.add(once_key)
+            getattr(_log, level)(msg, *args, **kw)
+        self._lines = []
+
+
+def _apply_hpa(
+    rec, cfg: Config, payload: list[dict], *,
+    oom_state: dict | None, oom_memory_up: bool, autoscalers: dict, failed_namespaces: set[str],
+    pod_requests: dict | None = None, pods_known: bool = False,
+    oom_containers=(), oom_limits: dict | None = None, unreadable_namespaces=(),
+    derive_only: bool = False,
+) -> tuple[list[dict], dict | None, list, dict, "_HpaJournal"]:
+    """HPA-aware step: `(payload, spec.hpa block | None, per-metric plans, CR annotations,
+    journal)`; the journal holds the log lines, which the caller flushes only for the
+    run whose result is kept (a speculative run for the apply thresholds stays silent).
+
+    Runs after every other pipeline step. It may move a request (the
+    `preserve` modes, the idle-HPA headroom rule, `hpaSkipScaledResources`),
+    then the hard invariants run again and the targets are derived from the
+    requests that actually end up in the CR.
+
+    When the autoscaler state is **unknown or ambiguous** — discovery failed or
+    was not permitted (403 is unknown, not absent), two autoscalers claim the
+    workload, an autoscaler is generated by a scaler with no working adapter,
+    the effective bounds contradict each other — the target cannot be kept in
+    step, so the resources the autoscaler scales on are **held** at the live CR
+    values (the pod template's when there is no CR) and the CR's `spec.hpa`
+    and anchor are carried forward unchanged. One WARNING per workload names
+    the reason. Dropping the section would revert the autoscaler at its next
+    admission; rightsizing without it would silently move the scale point.
+
+    The scale-point anchor outlives the autoscaler for `hpaAnchorRetentionHours`
+    (absent, no cpu/memory metric, `hpaMode: ignore`, a static HPA): the same
+    autoscaler reappearing inside the window reuses it instead of resetting
+    the scale point. OOM-driven memory increases are applied in every hold.
+
+    `derive_only` (the apply-threshold hold): the requests are already the live ones
+    and must not move. The step still derives the autoscaler targets and the anchor
+    from them, but never changes a request.
+    """
+    rc = cfg.resource
+    who = f"{rec.namespace}/{rec.target_name}"
+    jl = _HpaJournal()
+    live_hpa = (oom_state or {}).get("hpa") or None
+    live_anns = (oom_state or {}).get("annotations") or {}
+    carried = ({_hpa.HPA_ANCHOR_ANNOTATION: live_anns[_hpa.HPA_ANCHOR_ANNOTATION]}
+               if _hpa.HPA_ANCHOR_ANNOTATION in live_anns else {})
+    now_epoch = int(_utcnow().timestamp())
+
+    def _carry_anchor() -> dict:
+        """The anchor annotation, kept for the retention window."""
+        parsed = _hpa.parse_anchor(live_anns)
+        if not parsed or rc.hpa_anchor_retention_hours <= 0:
+            return {}
+        seen = parsed.get("seen")
+        if seen is None or now_epoch - seen > rc.hpa_anchor_retention_hours * 3600:
+            return {}
+        return carried
+
+    if rc.hpa_mode == _hpa.IGNORE:
+        jl.outcome = "ignore"
+        return payload, None, [], _carry_anchor(), jl
+    prev_res = (oom_state or {}).get("containers") or {}
+    bounds = ResourceBounds.from_config(
+        cpu_cap_mult=rc.cpu_limit_multiplier, mem_cap_mult=rc.memory_limit_multiplier,
+        min_cpu_limit_m=cfg.min_cpu_limit_m, min_memory_limit_mi=cfg.min_memory_limit_mi, rc=rc)
+    found = list(autoscalers.get((rec.namespace, rec.target_kind, rec.target_name)) or [])
+    containers = {c.container_name: c for c in rec.containers}
+
+    grow_only, shrink_only = cfg.grow_only, cfg.shrink_only
+    cap_pct = rc.max_change_percent
+
+    def _bound(name: str, resource: str, value: int) -> int:
+        """A request the HPA step moved is bounded like any other move: shrinkOnly allows
+        no raise, growOnly no cut, maxChangePercent caps the step (baseline: the live CR,
+        else the pod template). When that keeps the scale point from being held, the
+        target is derived from the bounded request (and clamped to its bounds)."""
+        parse = _parse_cpu_m if resource == "cpu" else _parse_memory_bytes
+        live_v = ((prev_res.get(name) or {}).get("requests") or {}).get(resource)
+        live_n = parse(live_v) if live_v else None
+        out = value
+        if live_n is not None:
+            if grow_only and shrink_only:
+                out = live_n
+            elif shrink_only and out > live_n:
+                out = live_n
+            elif grow_only and out < live_n:
+                out = live_n
+        base_n = live_n
+        if base_n is None and cap_pct > 0:
+            c = containers.get(name)
+            t_v = (((getattr(c, "template_resources", None) or {}).get("requests") or {}).get(resource))
+            base_n = parse(t_v) if t_v else None
+        if cap_pct > 0 and base_n:
+            hi = int(base_n * (1 + cap_pct / 100.0))
+            lo = -(-int(base_n * (100 - cap_pct)) // 100)
+            out = min(max(out, lo), hi)
+        # Damping: the step sizes around the pods' running requests, which follow what it wrote, so
+        # without a deadband its own feedback crawls the request a few millicores per sync. A move
+        # within the deadband of the live request is not made; the target is derived from the kept one.
+        if live_n and rc.hpa_request_deadband_percent >= 0:
+            floor_abs = 5 if resource == "cpu" else 8 * _MIB
+            if abs(out - live_n) <= max(live_n * rc.hpa_request_deadband_percent / 100.0, floor_abs) \
+                    and rc.hpa_request_deadband_percent > 0:
+                out = live_n
+        if out != value:
+            jl.info("  [hpa] %s: the %s request the step wanted (%s) is bounded to %s by growOnly / "
+                    "shrinkOnly / maxChangePercent / the request deadband; the target is derived from the kept request",
+                    who, resource, value, out)
+        return out
+
+    def _settle(entry: dict) -> dict | None:
+        c = containers.get(entry["name"])
+        return _hpa_settle_container(
+            entry, bounds, rc=rc, template=getattr(c, "template_resources", None) or {},
+            live=prev_res.get(entry["name"]),
+            # The memory limit an OOM bump / sticky floor imposed on THIS container
+            # (0 = none), never the limit the entry happens to carry: a limit a
+            # previous step raised for another reason must be able to come back down.
+            oom_limit=(oom_limits or {}).get(entry["name"], 0))
+
+    def _unknown(reason: str, *, all_if_none: bool = False, code: str = "unknown"):
+        scaled = ({e.get("resource") for e in (live_hpa or {}).get("metrics") or []}
+                  | {m.resource for a in found for m in a.utilization_metrics()})
+        scaled.discard(None)
+        if not scaled and all_if_none:
+            scaled = {"cpu", "memory"}
+        states = _hpa_container_states(rec, payload, prev_res, pod_requests)
+        moves = _hpa.hold_requests(states, scaled)
+        jl.warning(
+            "  [hpa] %s: %s — holding the %s request(s) at their current values and keeping "
+            "spec.hpa unchanged until the autoscaler state is known",
+            who, reason, "/".join(sorted(scaled)) or "(no)",
+            extra={"namespace": rec.namespace, "workload": rec.target_name, "status": "hpa-unknown"})
+        jl.outcome, jl.reason = "held_unknown", code
+        return (payload if derive_only else _hpa_apply_moves(payload, moves, _settle, oom_containers, _bound),
+                live_hpa, [], carried, jl)
+
+    if rec.namespace in unreadable_namespaces:
+        return _unknown("the live ResourceOverrides could not be read, so the anchor and the "
+                        "baseline are unknown", all_if_none=True, code="unreadable_live_state")
+    if rec.namespace in failed_namespaces:
+        return _unknown("autoscaler discovery failed or was not permitted in this namespace "
+                        "(see the earlier [hpa] warning)", all_if_none=True, code="discovery_failed")
+    if rc.hpa_target_min > rc.hpa_target_max:
+        return _unknown(f"effective hpaTargetMin ({rc.hpa_target_min}) > hpaTargetMax "
+                        f"({rc.hpa_target_max}) after the helm<ns<workload merge; fix the "
+                        f"conflicting annotation", code="bounds_conflict")
+    owned = [a for a in found if a.owner]
+    if owned:
+        a = owned[0]
+        return _unknown(f"HPA {a.name} is generated by {a.owner[0]}/{a.owner[1]}, so its target "
+                        f"cannot be adjusted on the HPA itself; enable the matching scaler "
+                        f"adapter in config.hpaAdapters", code="generated_without_adapter")
+    # minReplicas == maxReplicas: the autoscaler does not scale horizontally,
+    # so there is no scale point to keep — as if there were no HPA.
+    live_found = []
+    for a in found:
+        if a.min_replicas is not None and a.max_replicas is not None and a.min_replicas == a.max_replicas:
+            key = (a.namespace, a.kind, a.name)
+            jl.once(key, "info", "  [hpa] %s %s/%s: minReplicas == maxReplicas (%d) — not horizontally "
+                    "scaling; sized as if there were no autoscaler",
+                    who, a.kind, a.name, a.min_replicas)
+        else:
+            live_found.append(a)
+    found = live_found
+    if not found:
+        return payload, None, [], _carry_anchor(), jl
+    if len(found) > 1:
+        return _unknown("more than one autoscaler targets this workload ("
+                        + ", ".join(f"{a.kind}/{a.name}" for a in found)
+                        + "); keep one autoscaler per workload", code="ambiguous_autoscalers")
+    a = found[0]
+    if not a.metrics:
+        return payload, None, [], _carry_anchor(), jl
+    if pods_known and pod_requests is None:
+        return _unknown("no running pod of the workload could be read, so the pod-level request sum "
+                        "(including containers injected at admission) is unknown", code="no_running_pod")
+
+    states = _hpa_container_states(rec, payload, prev_res, pod_requests)
+    if rc.hpa_mode == _hpa.ADJUST:
+        # The headroom check needs the usage of EVERY container the metric is
+        # computed over — also the ones the tool does not size.
+        for resource in sorted({m.resource for m in a.utilization_metrics()}):
+            for st in states:
+                if st.new.get(resource) is None and st.usage.get(resource) is None and st.baseline.get(resource):
+                    st.usage[resource] = _hpa_query_usage(cfg, rec, st.name, resource)
+    stored = _hpa.parse_anchor(live_anns)
+    if live_anns.get(_hpa.HPA_ANCHOR_ANNOTATION) and (not stored or stored.get("dropped")):
+        jl.warning("  [hpa] %s: the stored scale-point anchor is unreadable (%s) — re-anchoring on "
+                     "the autoscaler's own target", who,
+                     "malformed" if not stored else f"{stored['dropped']} malformed entr(ies) dropped")
+    plan = _hpa.plan_autoscaler(a, states, rc, cr_hpa=live_hpa,
+                                anchors=stored, oom_memory_up=oom_memory_up)
+    jl.autoscaler = f"{a.kind}/{a.name}"
+    jl.anchor_in = dict(stored or {})
+    new_payload = payload if derive_only else _hpa_apply_moves(payload, plan.requests, _settle, oom_containers, _bound)
+
+    final = {
+        e["name"]: {
+            "cpu": _parse_cpu_m(e["requests"]["cpu"]) if "cpu" in (e.get("requests") or {}) else None,
+            "memory": (_parse_memory_bytes(e["requests"]["memory"])
+                       if "memory" in (e.get("requests") or {}) else None),
+        } for e in new_payload
+    }
+    _hpa.finalize_plan(plan, states, final, rc)
+
+    for note in plan.notes:
+        if note.startswith("INFO "):
+            jl.info("  [hpa] %s %s/%s: %s", who, a.kind, a.name, note[5:])
+        else:
+            jl.warning("  [hpa] %s %s/%s: %s", who, a.kind, a.name, note)
+    for mp in plan.metrics:
+        jl.info("  [hpa] %s %s/%s %s: target %d%% -> %d%% (%s)", who, mp.autoscaler_kind,
+                mp.autoscaler_name, mp.resource, mp.old_target, mp.new_target, mp.detail,
+                extra={"namespace": rec.namespace, "workload": rec.target_name})
+    # The `seen` stamp is refreshed only when the anchor changes or it is a quarter of
+    # the retention window old, so a steady-state sync rewrites nothing.
+    anchor = plan.anchor_annotation(
+        now_epoch, prior=stored,
+        refresh_after=int(max(rc.hpa_anchor_retention_hours * 900, 3600)))
+    jl.outcome = _hpa_workload_outcome(plan.metrics)
+    jl.anchor_out = anchor or ""
+    jl.plan = plan.metrics
+    return (new_payload, plan.section(), plan.metrics,
+            {_hpa.HPA_ANCHOR_ANNOTATION: anchor} if anchor else {}, jl)
 
 
 def fetch_oom_floors(
@@ -578,6 +1269,15 @@ def fetch_oom_floors(
     return out
 
 
+class ResourceOverrideCrdMissing(RuntimeError):
+    """The `ResourceOverride` CRD is not installed: listing it returned 404.
+
+    A namespaced custom-resource list never 404s for a missing namespace, so
+    the only thing a 404 here can mean is "no such resource type". Reported
+    once instead of as a failed read per namespace.
+    """
+
+
 def fetch_oom_state(
     custom_objects_api,
     namespaces: list[str],
@@ -590,7 +1290,8 @@ def fetch_oom_state(
                               "history":     {container: str},
                               "annotations": {full annotations dict},
                               "labels":      {full labels dict},
-                              "containers":  {container_name: {"requests": {...}, "limits": {...}}}}}`.
+                              "containers":  {container_name: {"requests": {...}, "limits": {...}}},
+                              "hpa":         the CR's `spec.hpa` block ({} when absent)}}`.
 
     Used for:
       - `_render_cr_doc` carry-forward (annotations + labels survive rebuild)
@@ -609,6 +1310,13 @@ def fetch_oom_state(
                 plural="resourceoverrides",
             )
         except ApiException as exc:
+            if exc.status == 404:
+                raise ResourceOverrideCrdMissing(
+                    "the ResourceOverride CRD (resourceoverrides.kube-resource-updater.io) "
+                    "is not installed in this cluster — install it with the chart "
+                    "(crds.install: true, the default) or apply it yourself; the sync "
+                    "reads it in every mode, including dry run"
+                ) from exc
             _log.warning(
                 "[oom] failed to list ResourceOverrides in %s: %s — "
                 "skipping floor enforcement / dedupe / grow-shrink for this namespace.",
@@ -655,6 +1363,9 @@ def fetch_oom_state(
                 # changed, which tracking metadata to strip, and which
                 # object an Event refers to.
                 "selector": dict((spec.get("selector") or {}).get("matchLabels") or {}),
+                # The CR's HPA section — baseline for the next HPA plan and
+                # the carry-forward when autoscalers cannot be read.
+                "hpa": dict(spec.get("hpa") or {}),
                 "managed_fields": list(meta.get("managedFields") or []),
                 "uid": meta.get("uid", ""),
                 "resource_version": meta.get("resourceVersion", ""),
@@ -966,8 +1677,18 @@ def _build_containers_payload(
     oom_floor_enabled: bool = True,
     oom_floor_reset: bool = False,
     health_gate_enabled: bool = True,
+    hpa_step=None,
+    hpa_out: dict | None = None,
 ) -> tuple[list[dict], dict[str, str], dict[str, str]]:
     """Compute requests/limits for every container; apply OOM bump + floor + grow/shrink.
+
+    `hpa_step` (optional) is the HPA-aware step: `hpa_step(payload, oom_memory_up=,
+    oom_containers=)` returns `(payload, spec.hpa, per-metric plans, CR annotations,
+    journal)`. It runs on the value that would be written, BEFORE the apply
+    thresholds look at it (so a request it raises for headroom is what the deadband
+    compares), and again on the held values when the thresholds hold the workload
+    (so the target is derived from the request actually written and nothing moves).
+    Its results land in `hpa_out`.
 
     Returns `(payload, oom_annotations, held)`:
       - `payload`: the `containers[]` list for the CR's spec.
@@ -1052,6 +1773,7 @@ def _build_containers_payload(
                 "on the workload, lowest in the override chain).",
                 rec.namespace, rec.target_name, name, min_v, name, max_v,
             )
+            _runstats.skip_workload("bounds_conflict")
             return [], {}, {}
 
     kept, dropped = _filter_skipped_containers(rec)
@@ -1076,6 +1798,7 @@ def _build_containers_payload(
             "use the skip annotation explicitly.",
             rec.namespace, rec.target_name, ", ".join(dropped),
         )
+        _runstats.skip_workload("all_containers_skipped")
 
     prior_floor: dict[str, int] = (oom_state or {}).get("floor") or {}
     prior_last_event: dict[str, str] = (oom_state or {}).get("last_event") or {}
@@ -1110,6 +1833,8 @@ def _build_containers_payload(
     out_last_event = dict(prior_last_event)
     out_history = dict(prior_history)
     out_investigation = dict(prior_investigation)
+    containers_by_name = {c.container_name: c for c in rec.containers}
+    oom_limits: dict[str, int] = {}
 
     # Cooldown: a workload whose CR changed less than `cooldown_hours` ago
     # keeps its current values; only OOM-driven changes still apply (the
@@ -1131,7 +1856,13 @@ def _build_containers_payload(
 
     payload: list[dict] = []
     held: dict[str, str] = {}
+    # (container, wanted values, oom_driven) for the apply-threshold step.
+    threshold_rows: list[tuple[str, dict, bool]] = []
+    drs: list = []
     for c in kept:
+        dr = _decisions.begin(rec, c, cfg, live=prev_res_lookup.get(c.container_name),
+                              oom_state=oom_state)
+        drs.append(dr)
         cooled = prev_res_lookup.get(c.container_name) if in_cooldown else None
         # ── (0) Sample-quality gates ──────────────────────────────────────
         # Runs BEFORE the value queries. A percentile computed from a
@@ -1147,6 +1878,8 @@ def _build_containers_payload(
             if health_gate_enabled and cfg.prometheus_url and not cooled
             else NOT_HELD
         )
+        if health_gate_enabled and cfg.prometheus_url and not cooled:
+            dr.verdict(verdict)
         if cooled:
             # Cooldown: start from the values pods run with today. Steps
             # (2)-(5) still run, so a fresh OOM bumps memory on top.
@@ -1154,6 +1887,7 @@ def _build_containers_payload(
                 "requests": dict(cooled.get("requests") or {}),
                 "limits": dict(cooled.get("limits") or {}),
             }
+            dr.source("cooldown", res)
         elif verdict.held:
             held[c.container_name] = verdict.detail
             # PRESERVE, don't prune. Dropping the container here (and with
@@ -1181,6 +1915,7 @@ def _build_containers_payload(
                            "container": c.container_name, "status": "held",
                            "reason": verdict.reason},
                 )
+                dr.omit("health_hold_no_committed_cr")
                 continue
             _log.warning(
                 "  [health-hold] %s/%s/%s: %s — recommendation NOT recomputed; "
@@ -1207,10 +1942,17 @@ def _build_containers_payload(
                 "requests": dict(preserved.get("requests") or {}),
                 "limits": dict(preserved.get("limits") or {}),
             }
+            dr.source("health_hold", res)
         else:
             # Prometheus values are passed as scalar overrides to _build_container_resources;
             # any of them being None means "fall back to multipliers/VPA target".
             prom = _query_prom_values(c, rec, cfg.prometheus_url, rc) if cfg.prometheus_url else None
+            if prom:
+                dr.prometheus(prom)
+            if prom is not None:
+                # Kept for the HPA-aware step (usage the scale point must clear).
+                c.observed_cpu_m = getattr(prom, "observed_cpu_m", None)
+                c.observed_memory_bytes = getattr(prom, "observed_memory_bytes", None)
 
             res = _build_container_resources(
                 c, bounds,
@@ -1229,6 +1971,7 @@ def _build_containers_payload(
                 stored = prior_last_event.get(c.container_name, "")
                 fresh_oom = oom_eligible and ev is not None and ev.finished_at > stored
                 if not fresh_oom:
+                    dr.omit("no_prometheus_data")
                     continue
                 cpu_floor_m = max(bounds.min_cpu_request_m, rc.cold_start_cpu_floor_m)
                 cpu_cap_m = max(
@@ -1244,16 +1987,50 @@ def _build_containers_payload(
                     "requests": {"cpu": f"{cpu_floor_m}m", "memory": _fmt_memory(str(mem_req_b))},
                     "limits": {"cpu": f"{cpu_cap_m}m", "memory": _fmt_memory(str(mem_lim_b))},
                 }
+                dr.source("cold_start_oom", res)
+            else:
+                dr.source("prometheus" if prom else "target", res)
+
+        # ── (1b) Limit policy — seed ──────────────────────────────────────
+        # keepLimits / raiseLimitsIfNeeded decide the limit from the pod's
+        # own limits instead of the Prometheus peak. Seeded BEFORE the OOM
+        # steps so the bump starts from the limit the pod really runs with
+        # (the OOM trap), and asserted again after the policies below.
+        cpu_lp = rc.effective_cpu_limit_policy
+        mem_lp = rc.effective_memory_limit_policy
+        lp_managed = cpu_lp != _LP_COMPUTE or mem_lp != _LP_COMPUTE
+        lp_live = prev_res_lookup.get(c.container_name) if prev_res_lookup else None
+        lp_template = getattr(c, "template_resources", None) or {}
+        lp_passthrough: set[str] = set()
+        if lp_managed:
+            res, lp_passthrough, _lp_notes = apply_limit_policy(
+                res, cpu_policy=cpu_lp, memory_policy=mem_lp,
+                raise_ratio=rc.limit_raise_ratio, live=lp_live, template=lp_template,
+                bounds=bounds, emit_cpu_limits=rc.emit_cpu_limits,
+            )
+        dr.stage("limit_policy_seed", res, evaluated=lp_managed,
+                 cpu_policy=cpu_lp, memory_policy=mem_lp)
 
         # ── OPERATION ORDER ────────────────────────────────
         # 1. Initial floors/ceilings already applied inside _build_container_resources.
+        # 1b. Limit policy, seed: a policy-managed limit starts from the pod's own limit.
         # 2. OOM bump if fresh event (computes desired lim/req; may be reverted
         #    by grow/shrink below — that's intentional, operator policy wins).
         # 3. Sticky OOM floor from prior bumps.
         # 4. grow/shrink vs apiserver-source old_res.
-        # 5. Final floors/ceilings pass (hard invariants always win over policy).
+        # 4b. Per-sync change cap (maxChangePercent).
+        # 5. Final ceilings then floors pass (hard invariants always win over
+        #    policy; floors last).
+        # 5a. Limit policy, assert: last word on the limit of a managed resource
+        #     (wins over the floors and the cap), then limit >= request.
+        # 5b. CPU-limit emission policy.
+        #     5-5b are `_finalize_resources`, shared with the apply-threshold
+        #     comparison and the threshold hold.
         # 6. Detect "bump was reverted by policy": don't update oom_floor
         #    annotation, advance last_event for dedupe, log clear warning.
+        # 7. (whole workload, after the loop) Apply thresholds: no container
+        #    moved enough → every container keeps its live-CR values, which
+        #    go through the same steps 5-5b (and the sticky OOM floor, 3-4).
         # ─────────────────────────────────────────────────────────────────
 
         # Snapshot pre-bump for the suppression detector at the end.
@@ -1298,7 +2075,12 @@ def _build_containers_payload(
                     )
                 else:
                     oom_bump_attempted = True
+                    # Round UP to a whole Mi: limits and the recorded floor are
+                    # formatted in Mi, and a target between two Mi values would
+                    # otherwise format below itself — the bump would then fail
+                    # the "did it take effect" comparison and be dropped.
                     oom_bump_target_bytes = int(ev.trap_limit_bytes * rc.oom_bump_factor)
+                    oom_bump_target_bytes = -(-oom_bump_target_bytes // _MIB) * _MIB
                     # Cap at maxMemoryLimitMi (if set; 0 = unbounded). Operator
                     # ceiling beats bump — workload that exceeds wants explicit raise.
                     if rc.max_memory_limit_mi:
@@ -1321,11 +2103,32 @@ def _build_containers_payload(
                     res = _apply_oom_floor(res, oom_bump_target_bytes, rc.memory_limit_multiplier)
                     post_bump_lim_bytes = _parse_memory_bytes(res["limits"]["memory"])
 
+        if ev is not None:
+            dr.oom_event_seen(trap_limit_bytes=ev.trap_limit_bytes, finished_at=ev.finished_at,
+                              fresh=ev.finished_at > prior_last_event.get(c.container_name, ""))
+        dr.stage("oom_bump", res, evaluated=bool(oom_eligible and ev is not None),
+                 attempted=oom_bump_attempted,
+                 trap_limit_bytes=ev.trap_limit_bytes if ev is not None else None,
+                 target_bytes=oom_bump_target_bytes or None, factor=rc.oom_bump_factor)
+
         # ── (3) Sticky OOM floor from prior bumps ─────────────────────────
         if oom_floor_enabled:
             floor_bytes = prior_floor.get(c.container_name)
             if floor_bytes:
                 res = _apply_oom_floor(res, floor_bytes, rc.memory_limit_multiplier)
+
+        dr.stage("oom_floor", res, evaluated=bool(oom_floor_enabled and prior_floor.get(c.container_name)),
+                 floor_bytes=prior_floor.get(c.container_name) or None)
+
+        # Memory limit an OOM bump / sticky floor imposed (0 = none). Used by
+        # the limit-policy assert below so a kept limit still rises for it.
+        oom_limit_bytes = 0
+        if oom_bump_attempted or (oom_floor_enabled and prior_floor.get(c.container_name)):
+            oom_limit_bytes = max(
+                oom_bump_target_bytes if oom_bump_attempted else 0,
+                prior_floor.get(c.container_name, 0) if oom_floor_enabled else 0,
+            )
+        oom_limits[c.container_name] = oom_limit_bytes
 
         # ── (4) grow/shrink vs apiserver-source old_res ───────────────────
         # Operator policy — clamps res relative to what's currently in the
@@ -1347,6 +2150,14 @@ def _build_containers_payload(
             _log_grow_shrink_clamp(
                 rec, c.container_name, res_pre_clamp, res, cfg.grow_only, cfg.shrink_only,
             )
+
+        # The apply-threshold comparison (step 7) uses the value this sync
+        # WANTS, before the change cap: a cap smaller than the threshold must
+        # not hold a large wanted change forever — the capped step goes out.
+        res_wanted = res
+
+        dr.stage("grow_shrink", res, evaluated=bool((cfg.grow_only or cfg.shrink_only) and old_res),
+                 grow_only=cfg.grow_only, shrink_only=cfg.shrink_only)
 
         # ── (4b) Per-sync change cap vs the current baseline ──────────────
         # Baseline = live CR (what pods are admitted with), else the pod
@@ -1373,18 +2184,41 @@ def _build_containers_payload(
                         rc.max_change_percent, _res_brief(res_pre_cap), _res_brief(res),
                     )
 
-        # ── (5) Final floors/ceilings pass ─────────────────────────────────
-        # Hard invariants always win. If grow/shrink kept a value below the
-        # floor or above the ceiling, this clamps it back into bounds.
-        res = _enforce_floors(res, bounds)
+        dr.stage("max_change", res, evaluated=rc.max_change_percent > 0, percent=rc.max_change_percent)
 
-        # ── (5b) CPU-limit emission policy ────────────────────────────────
-        # Applied last so no earlier step (Prometheus, cold-start synthesis,
-        # grow/shrink carrying the old CR value) can reintroduce it.
-        if not rc.emit_cpu_limits:
-            res = _drop_cpu_limit(res)
+        # ── (5) Final ceilings + floors pass ───────────────────────────────
+        # Hard invariants always win. Step 1 applied the bounds to the
+        # Prometheus values only; values carried over from the live CR
+        # (growOnly/shrinkOnly, cooldown, sample-quality hold) never passed
+        # them, so a ceiling lowered since is re-applied here first, then the
+        # floors. Floors run last and win: a min* floor above a max* ceiling
+        # of the other dimension (minCpuRequestM > maxCpuLimitM) raises the
+        # limit back to the floored request. Same-dimension min > max is
+        # rejected earlier (workload skipped).
+        res, res_pre_lp, lp_passthrough, lp_notes = _finalize_resources(
+            res, bounds=bounds, rc=rc, cpu_lp=cpu_lp, mem_lp=mem_lp,
+            lp_live=lp_live, lp_template=lp_template, oom_limit_bytes=oom_limit_bytes,
+            on_stage=dr.stage,
+        )
+        if lp_managed:
+            for note in lp_notes:
+                _log.info("  [limit-policy] %s/%s/%s: %s",
+                          rec.namespace, rec.target_name, c.container_name, note)
+            if (cpu_lp != _LP_COMPUTE and not rc.emit_cpu_limits
+                    and (lp_template.get("limits") or {}).get("cpu")):
+                _log.info(
+                    "  [limit-policy] %s/%s/%s: emitCpuLimits=false overrides cpuLimitPolicy=%s — "
+                    "the template's CPU limit is removed",
+                    rec.namespace, rec.target_name, c.container_name, cpu_lp)
+            floor_req = (res_pre_lp.get("requests") or {})
+            if (res.get("requests") or {}) != floor_req:
+                _log.info(
+                    "  [limit-policy] %s/%s/%s: request lowered to stay within the kept limit "
+                    "(wins over minimum-request floors; a request above its limit is rejected "
+                    "at admission)", rec.namespace, rec.target_name, c.container_name)
 
         # ── (6) OOM bump suppression detection ────────────────────────────
+        bump_took_effect = False
         # Did the OOM bump's intended lim survive grow/shrink + final floors?
         # If not (typically because shrink_only reverted the growth), the
         # bump did NOT take effect on the actual CR limit. Don't record an
@@ -1401,6 +2235,8 @@ def _build_containers_payload(
             bump_took_effect = final_lim_bytes >= post_bump_lim_bytes and final_lim_bytes > prev_lim_bytes_pre_bump
 
             if bump_took_effect:
+                dr.oom_applied(from_bytes=prev_lim_bytes_pre_bump, to_bytes=final_lim_bytes,
+                               factor=rc.oom_bump_factor)
                 if oom_floor_enabled:
                     out_floor[c.container_name] = max(
                         prior_floor.get(c.container_name, 0), oom_bump_target_bytes,
@@ -1446,21 +2282,163 @@ def _build_containers_payload(
                     _fmt_memory(str(final_lim_bytes)),
                 )
 
-        requests = res.get("requests") or {}
-        limits = res.get("limits") or {}
-        if not requests and not limits:
+        # What the CR actually carries: limits the limit policy only keeps from the
+        # pod template are not emitted (the webhook leaves the template's alone).
+        dr.stage("limit_passthrough",
+                 _emitted_resources(res, rc.emit_cpu_limits, lp_passthrough if lp_managed else None),
+                 evaluated=lp_managed)
+        entry = _payload_entry(
+            c.container_name, res, rc.emit_cpu_limits,
+            lp_passthrough=lp_passthrough if lp_managed else None,
+        )
+        if entry is None:
+            dr.omit("empty_resources")
             continue
-
-        entry: dict = {"name": c.container_name}
-        if requests:
-            entry["requests"] = dict(requests)
-        if limits:
-            entry["limits"] = dict(limits)
-        elif not rc.emit_cpu_limits:
-            # Explicit empty `limits` tells the webhook to REMOVE the pod's
-            # limits sub-tree; an absent key would leave a template CPU limit.
-            entry["limits"] = {}
         payload.append(entry)
+        if rc.apply_thresholds_enabled:
+            # Same bounds pass as step 5, so the held and the written path
+            # resolve a floor-vs-ceiling conflict identically (the ceiling
+            # caps OOM growth) and consecutive syncs agree.
+            # Same tail as the written value (bounds, limit policy, limit >=
+            # request, CPU-limit emission) and the same emitted form: a limit
+            # the limit policy only passes through from the pod template is not
+            # in the live CR, so it is not compared against it either.
+            wanted, _, wanted_pt, _ = _finalize_resources(
+                res_wanted, bounds=bounds, rc=rc, cpu_lp=cpu_lp, mem_lp=mem_lp,
+                lp_live=lp_live, lp_template=lp_template, oom_limit_bytes=oom_limit_bytes,
+            )
+            wanted = _emitted_resources(wanted, rc.emit_cpu_limits,
+                                        wanted_pt if lp_managed else None)
+            # OOM-driven only when the bump / sticky floor actually raises the
+            # EMITTED memory (after policy, cap and bounds) above the live CR;
+            # a floor that cannot land (shrinkOnly, freeze, ceiling) must not
+            # exempt the workload from the deadband every sync.
+            floor_b = prior_floor.get(c.container_name, 0) if oom_floor_enabled else 0
+            live_lim = ((old_res or {}).get("limits") or {}).get("memory")
+            floor_lands = bool(floor_b) and (
+                not live_lim or _parse_memory_bytes(live_lim) < floor_b)
+            oom_driven = (bump_took_effect or floor_lands) and _memory_above(res, old_res)
+            threshold_rows.append((c.container_name, wanted, oom_driven))
+
+    # ── (6b) HPA-aware step ────────────────────────────────────────────────
+    # Last guard before the deadband: it may move a request (preserve modes,
+    # headroom for an idle HPA, holds) and derives each autoscaler target from the
+    # request that ends up in the CR. The thresholds then compare THIS value.
+    hpa_state: dict = {}
+    if hpa_step is not None and payload:
+        floor_names = {c for c in out_floor
+                       if c in containers_by_name and (c in {p["name"] for p in payload} or c in prior_floor)}
+
+        def _run_hpa(pl: list[dict], derive_only: bool = False):
+            return hpa_step(
+                pl, derive_only=derive_only,
+                oom_memory_up=bool(events) or bool(floor_names),
+                oom_containers={p["name"] for p in pl if p["name"] in events or p["name"] in floor_names},
+                oom_limits=oom_limits)
+        hpa_state["payload"], *hpa_state["rest"], hpa_state["journal"] = _run_hpa(payload)
+        hpa_state["probe"] = bool(threshold_rows and prev_res_lookup)
+        if hpa_state["probe"]:
+            # A request the HPA step moved is the value the deadband must see.
+            pre = {p["name"]: p for p in payload}
+            post = {p["name"]: p for p in hpa_state["payload"]}
+            rows = []
+            for name, wanted, oom_driven in threshold_rows:
+                a_, b_ = pre.get(name), post.get(name)
+                if a_ is not None and b_ is not None:
+                    # Only what the step MOVED replaces the wanted value: a resource it did
+                    # not touch keeps the value the sync wants before the change cap, so a
+                    # cap smaller than the threshold still converges.
+                    wanted = {"requests": dict((wanted or {}).get("requests") or {}),
+                              "limits": dict((wanted or {}).get("limits") or {})}
+                    for sec in ("requests", "limits"):
+                        for res_key in ("cpu", "memory"):
+                            before, after = (a_.get(sec) or {}).get(res_key), (b_.get(sec) or {}).get(res_key)
+                            if before != after:
+                                if after is None:
+                                    wanted[sec].pop(res_key, None)
+                                else:
+                                    wanted[sec][res_key] = after
+                rows.append((name, wanted, oom_driven))
+            threshold_rows = rows
+        for d in drs:
+            d.hpa(hpa_state["journal"], entry=next(
+                (p for p in hpa_state["payload"] if p["name"] == d.container), None))
+    threshold_held = False
+
+    # ── (7) Apply thresholds (deadband) ───────────────────────────────────
+    # Whole-workload decision: one container moving enough writes them all.
+    # Exempt: no live CR yet (first write), a container or field added or
+    # removed, OOM-driven memory growth.
+    dr_by_name = {d.container: d for d in drs}
+    thresholds_ran = bool(threshold_rows and prev_res_lookup)
+    if thresholds_ran:
+        passing = _apply_threshold_reason(
+            threshold_rows, prev_res_lookup, {p["name"] for p in payload}, rc)
+        if passing is None:
+            _log.info(
+                "  [apply-threshold] %s/%s: no container change reaches the apply "
+                "thresholds (cpu >= %dm and >= %g%%, memory >= %dMi and >= %g%%) — "
+                "keeping current values",
+                rec.namespace, rec.target_name,
+                rc.min_cpu_change_m, rc.min_cpu_change_percent,
+                rc.min_memory_change_mi, rc.min_memory_change_percent,
+            )
+            held_payload: list[dict] = []
+            for p in payload:
+                old = prev_res_lookup[p["name"]]
+                kept_res = {"requests": dict(old.get("requests") or {}),
+                            "limits": dict(old.get("limits") or {})}
+                # Same steps (3), (4), (5), (5b) as the written path, so both
+                # resolve policy and bounds conflicts identically.
+                floor_b = prior_floor.get(p["name"]) if oom_floor_enabled else 0
+                if floor_b:
+                    kept_res = _apply_oom_floor(kept_res, floor_b, rc.memory_limit_multiplier)
+                if cfg.grow_only or cfg.shrink_only:
+                    kept_res = _apply_grow_shrink(kept_res, old_res=old, grow_only=cfg.grow_only,
+                                                  shrink_only=cfg.shrink_only)
+                kept_c = containers_by_name.get(p["name"])
+                kept_res, _, kept_pt, _ = _finalize_resources(
+                    kept_res, bounds=bounds, rc=rc, cpu_lp=cpu_lp, mem_lp=mem_lp,
+                    lp_live=old,
+                    lp_template=getattr(kept_c, "template_resources", None) or {},
+                    oom_limit_bytes=floor_b or 0,
+                )
+                kept_entry = _payload_entry(
+                    p["name"], kept_res, rc.emit_cpu_limits,
+                    lp_passthrough=kept_pt if lp_managed else None,
+                )
+                held_payload.append(kept_entry if kept_entry is not None else p)
+            payload = held_payload
+            threshold_held = True
+            for p in payload:
+                if p["name"] in dr_by_name:
+                    dr_by_name[p["name"]].threshold(evaluated=True, held=True, entry=p,
+                                                    reason="no change reaches the apply thresholds")
+        else:
+            _log.debug("  [apply-threshold] %s/%s: written (%s)",
+                       rec.namespace, rec.target_name, passing)
+            for p in payload:
+                if p["name"] in dr_by_name:
+                    dr_by_name[p["name"]].threshold(evaluated=True, held=False, reason=passing)
+    if not thresholds_ran:
+        for d in drs:
+            d.threshold(evaluated=False)
+
+    if hpa_state:
+        if threshold_held:
+            # The deadband kept the live requests: derive the HPA targets from THOSE
+            # (same requests, same anchor, so the target does not move). It may only derive
+            # targets and the anchor: the requests stay exactly the live ones.
+            hpa_state["payload"], *hpa_state["rest"], hpa_state["journal"] = _run_hpa(
+                payload, derive_only=True)
+            for d in drs:
+                d.hpa(hpa_state["journal"], entry=next(
+                    (p for p in hpa_state["payload"] if p["name"] == d.container), None))
+        payload = hpa_state["payload"]
+        hpa_state["journal"].flush()
+        if hpa_out is not None:
+            hpa_out["section"], hpa_out["report"], hpa_out["annotations"] = hpa_state["rest"]
+            hpa_out["outcome"] = hpa_state["journal"].outcome
 
     # Build the per-container annotation map. Only emit annotations for
     # containers that have non-empty state. The rules are:
@@ -1506,6 +2484,7 @@ def _build_containers_payload(
             continue
         oom_annotations[investigation_annotation_key(container)] = "true"
 
+    _decisions.finalize(drs, payload)
     return payload, oom_annotations, held
 
 
@@ -1526,10 +2505,62 @@ class OomEvent:
     trap_limit_bytes: int   # the limit that was killing the container
 
 
+def list_pods(core_v1_api, namespaces: list[str]) -> tuple[dict[str, list], set[str]]:
+    """`({namespace: [pod, ...]}, failed_namespaces)` — one listing per
+    namespace, shared by OOM detection and the HPA-aware step (which reads a
+    running pod's requests). A namespace that cannot be listed is reported,
+    never guessed."""
+    from kubernetes.client.rest import ApiException
+    pods: dict[str, list] = {}
+    failed: set[str] = set()
+    for ns in sorted(set(namespaces)):
+        try:
+            pods[ns] = list(core_v1_api.list_namespaced_pod(ns).items or [])
+        except ApiException as exc:
+            _log.warning("[pods] failed to list pods in %s: %s", ns, exc)
+            failed.add(ns)
+    return pods, failed
+
+
+def build_pod_requests_lookup(pods_by_ns: dict, workload_keys: set[tuple[str, str]]) -> dict:
+    """`{(ns, workload): {container: {"cpu": m | None, "memory": bytes | None}}}`
+    from the newest Running, non-terminating pod of each workload.
+
+    An autoscaler's utilization is computed over every container of the pod —
+    including ones injected at admission (service-mesh proxies and the like)
+    that the workload's own spec does not list — so the pod, not the spec, is
+    the source of the pod-level request sum. Init containers do not count.
+    """
+    out: dict = {}
+    for ns, pods in pods_by_ns.items():
+        best: dict = {}
+        for pod in pods:
+            if getattr(pod.status, "phase", None) != "Running" or pod.metadata.deletion_timestamp:
+                continue
+            wl = _resolve_workload_name_from_pod(pod)
+            if not wl or (ns, wl) not in workload_keys:
+                continue
+            created = str(pod.metadata.creation_timestamp or "")
+            if wl not in best or created > best[wl][0]:
+                best[wl] = (created, pod)
+        for wl, (_, pod) in best.items():
+            reqs = {}
+            for c in pod.spec.containers or []:
+                r = getattr(c.resources, "requests", None) or {}
+                reqs[c.name] = {
+                    "cpu": (_parse_cpu_m(str(r["cpu"])) or None) if r.get("cpu") else None,
+                    "memory": (_parse_memory_bytes(str(r["memory"])) or None) if r.get("memory") else None,
+                }
+            out[(ns, wl)] = reqs
+    return out
+
+
 def detect_oom_events(
     core_v1_api,
     namespaces: list[str],
     workload_keys: set[tuple[str, str]],
+    failed_namespaces: "set[str] | None" = None,
+    pods_by_ns: dict | None = None,
 ) -> dict[tuple[str, str, str], OomEvent]:
     """List pods in opted-in namespaces, scan `lastState.terminated`,
     and return the most-recent OOM per `(ns, workload, container)`.
@@ -1542,17 +2573,30 @@ def detect_oom_events(
     Pods are mapped to workload via ownerReferences (Deployment via
     ReplicaSet, StatefulSet directly, DaemonSet directly). Pods with
     no resolvable workload are skipped silently.
+
+    `pods_by_ns` is a listing already made by `list_pods` (shared with the
+    HPA-aware step); without it the pods are listed here.
     """
     from kubernetes.client.rest import ApiException
 
     events: dict[tuple[str, str, str], OomEvent] = {}
     for ns in sorted(set(namespaces)):
-        try:
-            result = core_v1_api.list_namespaced_pod(ns)
-        except ApiException as exc:
-            _log.warning("[oom] failed to list pods in %s: %s — skipping ns", ns, exc)
-            continue
-        for pod in result.items or []:
+        if pods_by_ns is not None:
+            if ns not in pods_by_ns:
+                # its listing failed (already warned by `list_pods`)
+                if failed_namespaces is not None:
+                    failed_namespaces.add(ns)
+                continue
+            items = pods_by_ns[ns]
+        else:
+            try:
+                items = core_v1_api.list_namespaced_pod(ns).items or []
+            except ApiException as exc:
+                _log.warning("[oom] failed to list pods in %s: %s — skipping ns", ns, exc)
+                if failed_namespaces is not None:
+                    failed_namespaces.add(ns)
+                continue
+        for pod in items:
             workload_name = _resolve_workload_name_from_pod(pod)
             if not workload_name:
                 continue
@@ -1707,6 +2751,186 @@ def _apply_max_change(
         lim = (out.get("limits") or {}).get(key)
         if req and lim and parse(lim) < parse(req):
             out["limits"][key] = req
+    return out
+
+
+def _emitted_resources(res: dict, emit_cpu_limits: bool,
+                       lp_passthrough: set[str] | None) -> dict:
+    """What the CR carries for `res`: the limits the limit policy only passes
+    through from the pod template are omitted (the webhook leaves the template's
+    limits alone), unless `emitCpuLimits: false` forces the sub-tree to be
+    replaced, in which case the kept memory limit is pinned."""
+    limits = res.get("limits") or {}
+    if (lp_passthrough is not None and emit_cpu_limits
+            and not any(k not in lp_passthrough for k in limits)):
+        out = dict(res)
+        out.pop("limits", None)
+        return out
+    return res
+
+
+def _finalize_resources(res: dict, *, bounds, rc, cpu_lp: str, mem_lp: str,
+                        lp_live: dict | None, lp_template: dict,
+                        oom_limit_bytes: int,
+                        on_stage=None) -> tuple[dict, dict, set[str], list[str]]:
+    """The single tail every emitted value goes through, in this order:
+
+      (5)  ceilings, then floors (floors win)
+      (5a) limit policy, the last word on the limit of a policy-managed
+           resource; an OOM-imposed memory limit still raises a kept limit
+      (5a') limit >= request
+      (5b) CPU-limit emission policy (`emitCpuLimits: false`)
+
+    Used for the value written, the value the apply thresholds compare and the
+    value a threshold hold keeps, so the three cannot drift apart. `on_stage`
+    (the decision record's `stage`) is told about each step of the written path
+    only. Returns `(res, res_before_limit_policy, passthrough, notes)`.
+    """
+    def _note(name, value, **kw):
+        if on_stage is not None:
+            on_stage(name, value, **kw)
+
+    cpu_limit = (res.get("limits") or {}).get("cpu")
+    if not rc.emit_cpu_limits and cpu_limit:
+        # The CPU limit is dropped at 5b anyway: it must not first lower a request that
+        # growOnly / the live CR kept above it (`limit < request` lowers the request). It
+        # is put back after the ceilings so 5b still shows it going.
+        res = _clamp_to_ceilings(_drop_cpu_limit(res), bounds)
+        res = {**res, "limits": {**(res.get("limits") or {}), "cpu": cpu_limit}}
+    else:
+        res = _clamp_to_ceilings(res, bounds)
+    _note("ceilings_final", res)
+    res = _enforce_floors(res, bounds)
+    _note("floors_final", res)
+    res_pre_lp = res
+    passthrough: set[str] = set()
+    notes: list[str] = []
+    managed = cpu_lp != _LP_COMPUTE or mem_lp != _LP_COMPUTE
+    if managed:
+        # A grow/shrink that suppressed the OOM bump keeps it suppressed: the
+        # OOM limit only applies while the memory limit still carries it.
+        mem_now = (res.get("limits") or {}).get("memory")
+        oom_survives = bool(mem_now) and _parse_memory_bytes(mem_now) >= oom_limit_bytes
+        res, passthrough, notes = apply_limit_policy(
+            res, cpu_policy=cpu_lp, memory_policy=mem_lp,
+            raise_ratio=rc.limit_raise_ratio, live=lp_live, template=lp_template,
+            bounds=bounds, oom_limit_bytes=oom_limit_bytes if oom_survives else 0,
+            emit_cpu_limits=rc.emit_cpu_limits,
+        )
+    _note("limit_policy", res, evaluated=managed, cpu_policy=cpu_lp, memory_policy=mem_lp,
+          passthrough=sorted(passthrough) or None)
+    res = ensure_limit_covers_request(res)
+    _note("limit_covers_request", res)
+    if not rc.emit_cpu_limits:
+        res = _drop_cpu_limit(res)
+    _note("cpu_limit_policy", res, evaluated=not rc.emit_cpu_limits)
+    return res, res_pre_lp, passthrough, notes
+
+
+def _payload_entry(name: str, res: dict, emit_cpu_limits: bool,
+                   lp_passthrough: set[str] | None = None) -> dict | None:
+    """One `spec.containers[]` item from computed resources (None when empty)."""
+    res = _emitted_resources(res, emit_cpu_limits, lp_passthrough)
+    requests = res.get("requests") or {}
+    limits = res.get("limits") or {}
+    if not requests and not limits:
+        return None
+    entry: dict = {"name": name}
+    if requests:
+        entry["requests"] = dict(requests)
+    if limits:
+        entry["limits"] = dict(limits)
+    elif not emit_cpu_limits:
+        # Explicit empty `limits` tells the webhook to REMOVE the pod's
+        # limits sub-tree; an absent key would leave a template CPU limit.
+        entry["limits"] = {}
+    return entry
+
+
+def _memory_above(res: dict, live: dict | None) -> bool:
+    """True when `res` emits a memory request or limit above the live one."""
+    for section in ("limits", "requests"):
+        new_v = (res.get(section) or {}).get("memory")
+        old_v = ((live or {}).get(section) or {}).get("memory")
+        if new_v and (not old_v or _parse_memory_bytes(new_v) > _parse_memory_bytes(old_v)):
+            return True
+    return False
+
+
+def _change_passes(new_v: str, old_v: str, is_cpu: bool, rc) -> bool:
+    """True when one field's move reaches BOTH thresholds of its resource.
+
+    A resource whose two thresholds are 0 is not gated: any real change
+    passes. Both comparisons are inclusive (exactly at a threshold passes).
+    """
+    if is_cpu:
+        new_n, old_n = _parse_cpu_m(new_v), _parse_cpu_m(old_v)
+        unit_thr, pct_thr = rc.min_cpu_change_m, rc.min_cpu_change_percent
+    else:
+        new_n = _parse_memory_bytes(new_v) / _MIB
+        old_n = _parse_memory_bytes(old_v) / _MIB
+        unit_thr, pct_thr = rc.min_memory_change_mi, rc.min_memory_change_percent
+    delta = abs(new_n - old_n)
+    if delta == 0:
+        return False
+    # Percent of the LARGER of the two values: symmetric, so a move and its
+    # reverse are judged alike (relative-to-old lets 100→110 pass at 10% but
+    # holds 110→100 at 9.1%, ratcheting values up). Always within (0, 100].
+    # Rounded to drop float noise (9.999999 %) so the boundary is exact.
+    pct = round(delta * 100.0 / max(old_n, new_n), 9)
+    return round(delta, 9) >= unit_thr and pct >= pct_thr
+
+
+def _apply_threshold_reason(
+    rows: list[tuple[str, dict, bool]],
+    live: dict[str, dict],
+    payload_names: set[str],
+    rc,
+) -> str | None:
+    """Why the workload's change is worth writing, or None to keep live values.
+
+    `rows` holds `(container, wanted resources, oom_driven)`; `live` is the
+    live CR's per-container resources.
+    """
+    if set(live) != payload_names:
+        return "container set changed"
+    for name, wanted, oom_driven in rows:
+        if oom_driven:
+            return f"{name}: OOM-driven"
+        old = live.get(name) or {}
+        for section in ("requests", "limits"):
+            new_s = wanted.get(section) or {}
+            old_s = old.get(section) or {}
+            if set(new_s) != set(old_s):
+                return f"{name}: {section} fields changed"
+            for key in ("cpu", "memory"):
+                if key in new_s and _change_passes(new_s[key], old_s[key], key == "cpu", rc):
+                    return f"{name}: {section}.{key}"
+    return None
+
+
+def _clamp_to_ceilings(res: dict, bounds: ResourceBounds) -> dict:
+    """Lower every request/limit above its configured maximum (0 = unset).
+
+    Restores `limits >= requests` afterwards by LOWERING the request to a
+    clamped limit, so the result never exceeds any ceiling. Floors are the
+    caller's next step (`_enforce_floors`) and win over this.
+    """
+    out = {s: dict(res.get(s) or {}) for s in ("requests", "limits") if res.get(s) is not None}
+    for (section, key), attr in _MAX_BOUND_ATTR.items():
+        max_v = getattr(bounds, attr, 0)
+        val = (out.get(section) or {}).get(key)
+        if not max_v or not val:
+            continue
+        if key == "cpu" and _parse_cpu_m(val) > max_v:
+            out[section][key] = f"{max_v}m"
+        elif key == "memory" and _parse_memory_bytes(val) > max_v * _MIB:
+            out[section][key] = _fmt_memory(str(max_v * _MIB))
+    for key, parse in (("cpu", _parse_cpu_m), ("memory", _parse_memory_bytes)):
+        req = (out.get("requests") or {}).get(key)
+        lim = (out.get("limits") or {}).get(key)
+        if req and lim and parse(lim) < parse(req):
+            out["requests"][key] = lim
     return out
 
 
@@ -1985,6 +3209,8 @@ def _render_cr_doc(e: WebhookEntry, prev_doc: dict | None = None) -> dict:
                 # Written by ArgoCD on the live object, never meaningful in
                 # git; carrying it would make another Application claim the CR.
                 continue
+            if k == _hpa.HPA_ANCHOR_ANNOTATION:
+                continue  # owned by the HPA step — set below from the entry
             if _is_oom_annotation(k):
                 # Owned by the OOM logic — handled below via
                 # e.oom_annotations. Skip here to drop legacy CSV keys
@@ -1997,6 +3223,7 @@ def _render_cr_doc(e: WebhookEntry, prev_doc: dict | None = None) -> dict:
     # prev state already, so this is the canonical post-merge view.
     if e.oom_annotations:
         annotations.update(e.oom_annotations)
+    annotations.update(e.hpa_annotations or {})
 
     # Change audit: refreshed only when the container resources differ from
     # the previously committed doc, so a no-op sync renders identical bytes.
@@ -2028,16 +3255,19 @@ def _render_cr_doc(e: WebhookEntry, prev_doc: dict | None = None) -> dict:
         k: DoubleQuotedScalarString(v) for k, v in e.selector_labels.items()
     }
 
+    spec: dict = {
+        "selector": {
+            "matchLabels": match_labels,
+        },
+        "containers": [_ordered_container(c) for c in e.containers],
+    }
+    if e.hpa:
+        spec["hpa"] = e.hpa
     return {
         "apiVersion": CR_API_VERSION,
         "kind": CR_KIND,
         "metadata": metadata,
-        "spec": {
-            "selector": {
-                "matchLabels": match_labels,
-            },
-            "containers": [_ordered_container(c) for c in e.containers],
-        },
+        "spec": spec,
     }
 
 
@@ -2168,11 +3398,18 @@ def _direct_apply_body(e: WebhookEntry, live: dict | None) -> dict:
         if k in live_anns
     }
     annotations.update(e.oom_annotations or {})
+    annotations.update(e.hpa_annotations or {})
     _stamp_change_audit(
         annotations, e.containers,
         [{"name": n, **v} for n, v in ((live or {}).get("containers") or {}).items()],
         existed=live is not None,
     )
+    spec: dict = {
+        "selector": {"matchLabels": {k: str(v) for k, v in e.selector_labels.items()}},
+        "containers": [_ordered_container(c) for c in e.containers],
+    }
+    if e.hpa:
+        spec["hpa"] = e.hpa
     return {
         "apiVersion": CR_API_VERSION,
         "kind": CR_KIND,
@@ -2182,10 +3419,7 @@ def _direct_apply_body(e: WebhookEntry, live: dict | None) -> dict:
             "labels": {MANAGED_BY_LABEL: MANAGED_BY_VALUE},
             "annotations": annotations,
         },
-        "spec": {
-            "selector": {"matchLabels": {k: str(v) for k, v in e.selector_labels.items()}},
-            "containers": [_ordered_container(c) for c in e.containers],
-        },
+        "spec": spec,
     }
 
 
@@ -2203,13 +3437,17 @@ def _direct_unchanged(body: dict, live: dict | None) -> bool:
         return False
     if body["spec"]["selector"]["matchLabels"] != (live.get("selector") or {}):
         return False
+    # A live `spec.hpa` the new state drops still needs an apply (SSA removes it).
+    if (body["spec"].get("hpa") or {}) != (live.get("hpa") or {}):
+        return False
     live_anns = live.get("annotations") or {}
     want = body["metadata"]["annotations"]
     if any(live_anns.get(k) != v for k, v in want.items()):
         return False
     # A tool-owned OOM annotation the new state drops (e.g. oomFloorReset)
     # still needs an apply so server-side apply removes it.
-    if any((_is_oom_annotation(k) or k.startswith(OOM_INVESTIGATION_PREFIX)) and k not in want
+    if any((_is_oom_annotation(k) or k.startswith(OOM_INVESTIGATION_PREFIX)
+            or k == _hpa.HPA_ANCHOR_ANNOTATION) and k not in want
            for k in live_anns):
         return False
     if (live.get("labels") or {}).get(MANAGED_BY_LABEL) != MANAGED_BY_VALUE:
@@ -2390,6 +3628,8 @@ def _apply_direct(
                                 prune_scope=prune_scope, adopt_foreign=adopt_foreign)
     _log.info("[direct] %d applied, %d unchanged, %d failed, %d orphan(s) deleted",
               len(applied), unchanged, failed, len(deleted))
+    _runstats.note_apply_results(applied=len(applied), unchanged=unchanged, failed=failed,
+                                 deleted=len(deleted))
     if not applied and not deleted:
         return None
     namespaces = sorted({e.namespace for e in applied} | {ns for ns, _ in deleted})
@@ -2666,20 +3906,21 @@ def _commit_repo(
                                 "squash": mr_config.squash,
                             },
                         )
-                    mr_url = provider.open_or_update_pr(
-                        source_branch=work_branch,
-                        target_branch=branch,
-                        title=_mr_title(mr_entries),
-                        description=_mr_description(mr_entries, old_docs, path,
-                                                     auto_rollout_by_namespace=auto_rollout_by_namespace,
-                                                     held_report=held_report),
-                        assignees=assignee_ids,
-                        reviewers=reviewer_ids,
-                        labels=(mr_config.labels if mr_config else None),
-                        squash=(mr_config.squash if mr_config else False),
-                        remove_source_branch=(mr_config.remove_source_branch if mr_config else True),
-                        project_path=_project_path_from_url(repo_url),
-                    )
+                    with _runstats.git_op(op="mr") as _mr_obs:
+                        mr_url = _mr_obs.result(provider.open_or_update_pr(
+                            source_branch=work_branch,
+                            target_branch=branch,
+                            title=_mr_title(mr_entries),
+                            description=_mr_description(mr_entries, old_docs, path,
+                                                         auto_rollout_by_namespace=auto_rollout_by_namespace,
+                                                         held_report=held_report),
+                            assignees=assignee_ids,
+                            reviewers=reviewer_ids,
+                            labels=(mr_config.labels if mr_config else None),
+                            squash=(mr_config.squash if mr_config else False),
+                            remove_source_branch=(mr_config.remove_source_branch if mr_config else True),
+                            project_path=_project_path_from_url(repo_url),
+                        ))
                     ns_list = sorted({e.namespace for e in mr_entries})
                     # `[mr] opened` — was `[OK] webhook: MR
                     # opened ...` before. `[OK]` is reserved for per-ns CR
@@ -3036,17 +4277,77 @@ def _mr_description(
         )
 
     footer = "\n".join(footer_parts)
+    hpa_section = _hpa_mr_section(entries)
     body = (
         "## ResourceOverride CRs\n\n"
         "| Namespace | Workload | Container | CPU req | Mem req | CPU limit | Mem limit |\n"
         "|---|---|---|---|---|---|---|\n"
         + "\n".join(rows) + "\n\n"
         f"**Modified files:**\n{files_str}\n\n"
+        f"{hpa_section}"
         f"{held_section}"
         f"{footer}\n\n"
         "---\n*Auto-generated by **kube-resource-updater** (webhook write-back mode).*\n"
     )
     return _truncate_mr_description(body)
+
+
+def _hpa_mr_section(entries: list[WebhookEntry]) -> str:
+    """The MR's "HPA targets" section: per autoscaler metric the old and new
+    target, the request change and the scale-point math. Empty when no entry
+    has an autoscaler decision to show.
+
+    Row cells start without a backtick on purpose: `_count_container_rows`
+    counts lines starting with "| `" as container rows.
+    """
+    rows: list[str] = []
+    notes: list[str] = []
+    needs_manual = False
+    for e in sorted(entries, key=lambda x: (x.namespace, x.cr_name)):
+        for mp in e.hpa_report:
+            if mp.branch in ("unusable", "skipped"):
+                continue
+            q = lambda v: _hpa._fmt_qty(mp.resource, v)  # noqa: E731
+            if not mp.needs_autoscaler_change:
+                applied = "no change to the autoscaler"
+            elif e.hpa_webhook:
+                applied = "at admission (webhook)"
+            else:
+                applied = f"NOT applied: set the target to {mp.new_target}% by hand"
+                needs_manual = True
+            rows.append(
+                f"| {e.namespace} | {e.cr_name} | {mp.autoscaler_kind}/{mp.autoscaler_name} "
+                f"| {mp.resource}{f' ({mp.container})' if mp.container else ''} "
+                f"| {q(mp.old_request)} -> {q(mp.new_request)} "
+                f"| {mp.old_target}% -> {mp.new_target}% "
+                f"| {q(round(mp.old_scale_point, 1))} -> {q(round(mp.new_scale_point, 1))} "
+                f"| {applied} |"
+            )
+            notes.append(f"- {e.namespace}/{e.cr_name} {mp.autoscaler_kind}/{mp.autoscaler_name} "
+                         f"{mp.resource}: {mp.detail}")
+    if not rows:
+        return ""
+    intro = (
+        "A workload below is scaled by an autoscaler on a `Utilization` target, which is a "
+        "percentage of the pod's request: the scale point is `request x target`. The "
+        "targets are recomputed so the scale point stays where it was.\n\n"
+    )
+    if needs_manual:
+        intro += (
+            "**Some targets are NOT applied automatically** (`webhook.hpa.enabled` is false): "
+            "until the autoscaler's target is changed to the value below, the workload scales "
+            "out earlier (or later) than before this change.\n\n"
+        )
+    else:
+        intro += ("The webhook applies the targets to the autoscaler at admission "
+                  "(`webhook.hpa.enabled`).\n\n")
+    return (
+        "## HPA targets\n\n" + intro
+        + "| Namespace | Workload | Autoscaler | Metric | Request | Target | Scale point | Applied |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        + "\n".join(rows) + "\n\n"
+        + "\n".join(notes) + "\n\n"
+    )
 
 
 def _truncate_mr_description(body: str, cap_bytes: int = _MR_DESCRIPTION_CAP_BYTES) -> str:
@@ -3107,6 +4408,10 @@ def _count_container_rows(body: str) -> int:
 class GitPushError(RuntimeError):
     """A push the remote rejected for good. The message is operator-facing
     and already redacted — callers log it and exit non-zero, no traceback."""
+
+    # Redacted by construction, so telemetry may record the message (see
+    # `SpanHandle.error`); every other exception is recorded by type only.
+    telemetry_safe = True
 
 
 # git's wording for "the remote moved on": `(fetch first)` / `non-fast-forward`.
@@ -3170,13 +4475,57 @@ _GIT_SUBPROCESS_TIMEOUT_S = 300
 
 def _run(cmd: list[str], allow_nonzero: bool = False,
          timeout: float = _GIT_SUBPROCESS_TIMEOUT_S) -> subprocess.CompletedProcess:
-    """Run a subprocess, raising on non-zero unless allow_nonzero is set."""
+    """Run a subprocess, raising on non-zero unless allow_nonzero is set.
+
+    Timed and traced as `kru.git.<subcommand>`; argv is never recorded (it can
+    carry the clone URL with a token).
+    """
+    with _runstats.git_op(cmd) as g:
+        return g.result(_run_unobserved(cmd, allow_nonzero, timeout))
+
+
+def _scrub_text(value):
+    """`_redact_auth` for str or bytes (subprocess output is either), None passes through."""
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        return _redact_auth(value.decode("utf-8", "replace")).encode("utf-8")
+    return _redact_auth(value)
+
+
+def _scrub_subprocess_error(exc: subprocess.SubprocessError) -> None:
+    """Strip credentials from a TimeoutExpired / CalledProcessError in place.
+
+    The exception outlives this module: it is printed in tracebacks and, via
+    str(exc), could be copied into a span or log line by any caller. Its argv
+    carries the auth URL and its captured output echoes the clone URL.
+    """
+    cmd = getattr(exc, "cmd", None)
+    if cmd:
+        exc.cmd = [_redact_auth(c) if isinstance(c, str) else c
+                   for c in (cmd if isinstance(cmd, (list, tuple)) else [cmd])]
+    for attr in ("output", "stdout", "stderr"):
+        if hasattr(exc, attr):
+            try:
+                setattr(exc, attr, _scrub_text(getattr(exc, attr)))
+            except AttributeError:   # a read-only alias (stdout -> output)
+                pass
+    # BaseException.args is what repr(exc) prints, and it still holds the originals.
+    exc.args = tuple(
+        [_redact_auth(c) if isinstance(c, str) else c for c in a] if isinstance(a, (list, tuple))
+        else _scrub_text(a) if isinstance(a, (str, bytes)) else a
+        for a in exc.args)
+
+
+def _run_unobserved(cmd: list[str], allow_nonzero: bool = False,
+                    timeout: float = _GIT_SUBPROCESS_TIMEOUT_S) -> subprocess.CompletedProcess:
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         sanitized_cmd = [c if "@" not in c or "://" not in c else _strip_auth(c) for c in cmd]
         _log.error("git command timed out after %ss: %s",
                    timeout, " ".join(sanitized_cmd))
+        _scrub_subprocess_error(exc)
         raise
     if result.returncode != 0 and not allow_nonzero:
         sanitized_cmd = [c if "@" not in c or "://" not in c else _strip_auth(c) for c in cmd]
@@ -3189,11 +4538,10 @@ def _run(cmd: list[str], allow_nonzero: bool = False,
             result.check_returncode()
         except subprocess.CalledProcessError as exc:
             # check_returncode() sets exc.cmd = the original argv, which carries
-            # the auth URL (token). Python prints exc.cmd in the default
-            # traceback, so an unhandled exception would leak the token even
-            # though the log above is scrubbed. Strip it before re-raising.
-            exc.cmd = [c if "@" not in c or "://" not in c else _strip_auth(c)
-                       for c in (exc.cmd or [])]
+            # the auth URL (token), and exc.stderr/stdout echo it. Python prints
+            # exc.cmd in the default traceback, so an unhandled exception would
+            # leak the token even though the log above is scrubbed.
+            _scrub_subprocess_error(exc)
             raise
     return result
 

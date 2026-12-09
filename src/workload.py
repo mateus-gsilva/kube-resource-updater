@@ -36,6 +36,10 @@ class ContainerRecommendation:
     # captured at discovery. Baseline for the per-sync change cap when no
     # ResourceOverride exists yet.
     template_resources: dict = field(default_factory=dict)
+    # Observed usage at the request percentile (margin not applied), filled
+    # in when the recommendation is computed; the HPA-aware step reads it.
+    observed_cpu_m: int | None = None
+    observed_memory_bytes: int | None = None
 
 
 @dataclass
@@ -64,6 +68,9 @@ class WorkloadRecommendation:
     # discovery; the writeback layer reads it to drop the named regular
     # containers from the generated CR.
     skip_containers: list[str] = field(default_factory=list)
+    # Set by the sync when this workload's overrides could not be resolved: the
+    # build then emits a dry-run placeholder instead of computing it.
+    resolve_failed: bool = False
 
     @property
     def has_recommendation(self) -> bool:

@@ -39,10 +39,16 @@ spec:
         {{- if .Values.podLabels }}
         {{- toYaml .Values.podLabels | nindent 8 }}
         {{- end }}
-      {{- with .Values.podAnnotations }}
       annotations:
+        {{- /*
+        The webhook reads the ConfigMap once, at start (namespace policy, log level,
+        ...). A checksum of the rendered ConfigMap in the pod template rolls the
+        Deployment whenever that config changes.
+        */}}
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- end }}
     spec:
       serviceAccountName: {{ include "kube-resource-updater.webhook.fullname" . }}
       {{- with (include "kube-resource-updater.imagePullSecrets" . | trim) }}
@@ -142,6 +148,11 @@ spec:
             # the webhook does not have the verb to patch Deployments /
             # StatefulSets anyway. Same toggle/tuning split as status
             # writer above.
+            # Autoscaler target mutation (webhook.hpa.enabled). Always
+            # injected; with it off the /mutate-hpa route admits untouched
+            # and the chart does not register it with the apiserver.
+            - name: WEBHOOK_HPA_ENABLED
+              value: {{ .Values.webhook.hpa.enabled | quote }}
             - name: WEBHOOK_AUTO_ROLLOUT_ENABLED
               value: {{ .Values.webhook.autoRollout.enabled | quote }}
             {{- if .Values.webhook.autoRollout.enabled }}
@@ -159,7 +170,7 @@ spec:
             # string short-circuits every VWC code path; the chart only
             # sets it when webhook.validating.enabled is true and the
             # ValidatingWebhookConfiguration template renders.
-            {{- if .Values.webhook.validating.enabled }}
+            {{- if and .Values.webhook.validating.enabled (eq (include "kube-resource-updater.webhook.tlsMode" .) "self") }}
             - name: WEBHOOK_VWC
               value: {{ include "kube-resource-updater.webhook.fullname" . | quote }}
             {{- end }}
@@ -167,8 +178,22 @@ spec:
             # webhook cert SAN matches the apiserver-dialed DNS suffix on
             # clusters with custom clusterDomain (e.g. `cluster.foo.com`).
             # Default `cluster.local` keeps every existing deployment working.
+            # Serving-cert source: `self` = in-process reconciler (Secret +
+            # caBundle), `existingSecret` = operator-provided kubernetes.io/tls
+            # Secret mounted below, caBundle from the chart. In the latter the
+            # process makes no API call for TLS and hot-reloads a rotated
+            # mounted cert (kubelet refreshes the volume by itself).
+            - name: WEBHOOK_TLS_MODE
+              value: {{ include "kube-resource-updater.webhook.tlsMode" . | quote }}
+            {{- if eq (include "kube-resource-updater.webhook.tlsMode" .) "existingSecret" }}
+            - name: WEBHOOK_TLS_RELOAD_INTERVAL_SECONDS
+              value: {{ (.Values.webhook.tls).reloadIntervalSeconds | default 30 | quote }}
+            {{- end }}
             - name: WEBHOOK_CLUSTER_DOMAIN
               value: {{ .Values.clusterDomain | default "cluster.local" | quote }}
+            {{- with (include "kube-resource-updater.observability.env" (dict "ctx" . "component" "webhook") | trim) }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- with .Values.extraEnvVars }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -181,6 +206,9 @@ spec:
             # about nested mountPaths).
             - name: cert
               mountPath: /var/run/kube-resource-updater/cert
+              {{- if eq (include "kube-resource-updater.webhook.tlsMode" .) "existingSecret" }}
+              readOnly: true
+              {{- end }}
             - name: tmp
               mountPath: /tmp
             # Same ConfigMap the CronJob mounts. Mounting it removes the
@@ -191,7 +219,16 @@ spec:
               readOnly: true
       volumes:
         - name: cert
+          {{- if eq (include "kube-resource-updater.webhook.tlsMode" .) "existingSecret" }}
+          secret:
+            secretName: {{ .Values.webhook.tls.secretName | quote }}
+            {{- if .Values.podSecurityContext.enabled }}
+            # Private key readable by owner + fsGroup only.
+            defaultMode: 0440
+            {{- end }}
+          {{- else }}
           emptyDir: {}
+          {{- end }}
         - name: tmp
           emptyDir: {}
         - name: config

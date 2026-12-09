@@ -4,6 +4,433 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## 0.3.0 — Namespace selection, recommendation controls, HPA-aware sizing and observability (2026-12-10)
+
+### Upgrade notes
+
+**`crds.install` now defaults to `true`.**
+Until now the `ResourceOverride` CRD rendered only with `webhook.enabled: true`. It now
+renders whenever `crds.install` is true (the default), including CronJob-only installs.
+If you applied the CRD by hand (or from another release) and the release has the webhook
+off, the upgrade fails with "exists and cannot be imported into the current release".
+Pick one before upgrading:
+
+- keep owning it yourself: set `crds.install: false`; or
+- let the release adopt it (replace `kube-resource-updater` with your release name and
+  namespace):
+
+```bash
+kubectl annotate crd resourceoverrides.kube-resource-updater.io \
+  meta.helm.sh/release-name=kube-resource-updater \
+  meta.helm.sh/release-namespace=kube-resource-updater --overwrite
+kubectl label crd resourceoverrides.kube-resource-updater.io \
+  app.kubernetes.io/managed-by=Helm --overwrite
+```
+
+Installs with the webhook on already had the CRD from the chart and need nothing. The CRD
+keeps `helm.sh/resource-policy: keep`, so `helm uninstall` still never deletes it.
+
+**A sync against an unreachable or empty Prometheus now fails up front.**
+The empty-tenant guard aborts the sync with exit code 1 (nothing is written)
+instead of warning per container. Set `config.prometheusSanityQuery: ""` to
+disable the check, for example for a backend that lacks the default series.
+
+### Added
+
+**Apply thresholds (`config.minCpuChangeM`, `minCpuChangePercent`,
+`minMemoryChangeMi`, `minMemoryChangePercent`).** A deadband against noisy
+MRs: a workload's `ResourceOverride` changes only when, for at least one
+container, a CPU request/limit moves by at least the unit **and** the percent
+threshold, or a memory request/limit does (inclusive; the percent is of the
+larger of the live and new values, so a move and its reverse count alike);
+otherwise every container keeps its live values. Always written: a workload's
+first CR, a container or field added or removed, OOM-driven memory growth.
+Measured on the value the sync wants before `maxChangePercent`, so a cap
+smaller than the threshold still converges in capped steps. Kept values still
+pass the sticky OOM floor, the `max*` ceilings and the `min*` floors. All `0`
+by default (disabled); per-namespace / per-workload annotations, where a
+negative or non-numeric value is ignored with a warning.
+
+**Goal presets (`config.cpuGoal`, `config.memGoal`).** `savings`,
+`balanced` or `reliability` set a resource's request percentile and request
+margin (CPU p80/+5%, p90/+10%, p95/+20%; memory p85/+5%, p90/+10%,
+p99/+20%; `balanced` matches the defaults while `marginFraction` stays
+`0.10`). An explicit percentile / request margin wins over the goal at the
+same layer; a more specific layer wins whichever it sets, including a
+`marginFraction` over a less specific goal's margin; `cpuGoal: ""` (or
+`none`) clears an inherited goal. Unknown goals fail startup (and the chart schema) and are
+ignored with a warning in annotations.
+
+**Namespace selection by config.** `config.includeNamespaces` (exact
+names or `*` / `?` globs) opts namespaces in without a Namespace annotation, and
+`config.excludeNamespaces` takes namespaces out; the exclude list always wins.
+`config.defaultEnabled: true` flips to cluster-wide opt-out: every namespace is
+managed except excluded ones and those annotated `kube-resource-updater.enabled:
+"false"`. A namespace is managed when it is annotated `"true"` OR listed in
+`includeNamespaces` (or `defaultEnabled`), AND is not excluded, AND is not
+annotated `"false"`. `kube-system` and the release namespace are never managed,
+whatever the annotation or the lists say (the sync logs one INFO line when it finds the
+annotation on the release namespace). Per-namespace annotation overrides still apply to included
+namespaces. The sync and the admission webhook share one policy
+(`src/namespaces.py`) — the webhook gates in-process, since a
+`MutatingWebhookConfiguration` `namespaceSelector` cannot select on annotations
+or lists. Also readable from `INCLUDE_NAMESPACES`, `EXCLUDE_NAMESPACES` and
+`DEFAULT_ENABLED` for local runs; the chart injects `releaseNamespace` into the
+ConfigMap.
+
+**`crds.install` (default `true`).** The `ResourceOverride` CRD now renders
+independently of `webhook.enabled`. The sync lists `resourceoverrides` in every mode
+(live-state baseline, OOM state, direct write-back, dry run), so a CronJob-only or
+dry-run install used to fail those reads with a 404 per namespace. The CRD keeps
+`helm.sh/resource-policy: keep`. Set `crds.install: false` when something else owns it.
+
+**Install from Git.** README section "Install from Git": Argo CD
+(multi-source `Application` with a `$values` file ref), Flux (`GitRepository` +
+`HelmRelease`) and plain `helm install` from a checkout, all pinned to a release
+tag. The vendored `common` subchart is committed, so a fresh clone renders with no
+`helm dependency build`; a QA check pins that (tracked, not ignored, matches
+`Chart.lock`, renders from tracked files only).
+
+**Prometheus request headers and authentication.** Static headers
+(`config.prometheusHeaders`, e.g. a multi-tenant `X-Tenant-Id`) and an
+optional bearer token or basic auth (`prometheus.existingSecret` +
+`bearerTokenKey` / `basicAuthUsernameKey` / `basicAuthPasswordKey` /
+`headersKey`) are sent on every Prometheus call, including the connectivity
+check and scrape-interval detection. Credentials are read from an existing
+Secret via `secretKeyRef` env vars only; they are never rendered into the
+ConfigMap and never logged. Invalid combinations (bearer + basic, an
+`Authorization` header next to either, a malformed header) fail at
+`helm template` or at config load.
+
+**Empty-tenant guard.** Multi-tenant backends answer HTTP 200 with an
+empty result for a missing or wrong tenant. The sync now runs a sanity query
+(`config.prometheusSanityQuery`) before any work and
+aborts with exit code 1 — writing nothing — when it returns no series, is
+rejected with 401/403 or is unreachable; `check-prometheus` reports
+`NO DATA`. The default query is `count(container_memory_working_set_bytes)`,
+a series the tool reads; transient failures are retried 3 times with
+2s/5s/10s backoff first. Header values must be strings (quote numeric ids), are
+validated (no stray whitespace/control characters; never logged), redirects are
+never followed, and `Authorization` is rejected in `config.prometheusHeaders`.
+
+**Externally managed webhook TLS (`webhook.tls.mode: existingSecret`).**
+Default stays `self` (the in-process reconciler, unchanged). In
+`existingSecret` mode the chart mounts an operator-provided `kubernetes.io/tls`
+Secret (`webhook.tls.secretName`, produced by whatever issues your
+certificates) and renders `webhook.tls.caBundle` into the
+MutatingWebhookConfiguration and, when enabled, the
+ValidatingWebhookConfiguration. The reconciler then makes no API call at all —
+it never creates the Secret nor patches a caBundle — and the chart drops the
+webhook's Secret `Role` and its write access to the webhook configurations.
+Rotation needs no reloader or restart: the webhook reloads the mounted
+cert/key into its live TLS context (`webhook.tls.reloadIntervalSeconds`,
+default 30) and refuses a pair that does not load. The render fails on a
+missing Secret name or caBundle, a caBundle that is not a base64 PEM, an
+unknown mode, or existingSecret-only values set in `self` mode.
+
+**Limit policy (`config.limitPolicy`, per resource).**
+`compute` (default, unchanged), `raiseLimitsIfNeeded` and `keepLimits`, set
+globally, per resource (`cpuLimitPolicy`, `memoryLimitPolicy`) or per
+namespace / workload by annotation. `raiseLimitsIfNeeded` starts from the
+pod-template limit (not the live CR, so switching from `compute` returns
+limits to the template values) and raises it to the request x
+`limitRaiseRatio` (1.0-10.0, default 1.0) only while the request exceeds it. `keepLimits` never emits a limit and clamps the request to the
+template limit. For runtimes that size themselves from the container limit
+(a JVM heap taken from the memory limit) and for admission policies requiring
+limits >= requests. A kept limit is pinned in the CR whenever another limit is
+emitted, because the webhook replaces the whole `limits` sub-tree; otherwise
+the CR carries no `limits` and the pod keeps its own. OOM bumps still raise
+the memory limit (and persist as the sticky floor), `emitCpuLimits: false`
+wins over a CPU policy, and the request clamp wins over request floors. The
+final clamp order is documented in `docs/reference.md`.
+
+**Added — observability.** Metrics, traces and decision logs for troubleshooting
+and for tuning the recommendation algorithm. All optional and off by default;
+only open standards (OpenTelemetry/OTLP over HTTP and the standard `OTEL_*`
+variables, the Prometheus exposition format and Pushgateway protocol, JSON on
+stdout). A telemetry failure never fails a sync or an admission: errors are
+swallowed, exports time out after 5 s, and a dead collector or gateway delays
+the end of a run by a bounded few seconds at most. Reference:
+[docs/reference.md → Observability](docs/reference.md#observability).
+
+- **Webhook metrics** on the existing `/metrics`: admission requests by outcome
+  (`patched` / `noop` / `no_cr` / `error`) and reason, an admission latency
+  histogram, patch operations by kind, validation outcomes, cache size, age and
+  readiness, watch reconnects, certificate expiry seconds, and the autoRollout
+  queue depth, in-flight restarts, restarts, timeouts and errors. The original
+  `resource_updater_webhook_*` counters and the shipped `PrometheusRule` are
+  unchanged.
+- **Sync metrics, pushed once at the end of a run** to a Pushgateway
+  (`observability.pushgateway.url`; the run's metrics replace the group, the
+  last-success timestamp lives in its own group written only on success; grouped
+  per Helm release and namespace) and/or over OTLP: run success, duration, phase
+  durations and last-success timestamp; workloads discovered and by outcome
+  (`updated` / `unchanged` / `held` / `skipped` / `error`) and reason per
+  namespace; which guard stages changed values; Prometheus query count, latency
+  and errors by kind; git, MR and direct-apply timing and results. They are
+  gauges describing the last run (a CronJob is a new process each time).
+  Opt-in per-container gauges (`observability.metrics.perContainer.enabled`,
+  capped) carry the current, raw Prometheus, recommended and delta values per
+  namespace/workload/container/resource.
+- **Decision records** (`observability.decisionRecords.enabled`): one JSON log
+  line per container per resource with every input (raw and after-margin
+  Prometheus values, sample coverage, restarts, live CR, OOM state), every guard
+  in pipeline order with before/after, and the final value. Schema
+  `kru.decision/v1`, documented in the reference. Every log line of a sync now
+  carries a `run_id`, and `trace_id`/`span_id` when tracing is on; the run ends
+  with a `[run-summary]` line.
+- **Traces** over OTLP/HTTP: `kru.sync.run` > phase > namespace > workload >
+  Prometheus query (PromQL, duration, series count), plus write-back and one
+  span per git subcommand (arguments are never recorded), and one
+  `kru.webhook.admission` root span per admission (nothing is propagated).
+- **`explain`** (`python main.py explain <namespace>/<workload>`, also
+  `sync --explain`): runs the sync's own computation for one workload,
+  read-only, and prints the inputs, every guard that fired with before/after
+  and the final value; `--json` prints the decision records.
+- **Decision records and metrics follow the whole pipeline.** Records list every
+  guard in the one clamp order (the limit policy's seed, assert and
+  `limit >= request`, the ceilings re-applied to kept values, the apply-threshold
+  verdict), carry the resolved goal preset under `inputs.goal`, and a workload
+  whose computation raised is an `error` record. `sync_workloads` counts a
+  deadband hold as `held` / `apply_threshold` and a failed workload as
+  `error` / `workload_error`, apart from `unchanged` and `skipped`.
+- **`explain` uses the sync's own code for the rest too**: the namespace
+  selection policy (includeNamespaces / excludeNamespaces / defaultEnabled, the
+  release namespace), the Prometheus headers and credentials, thresholds and the
+  limit policy. It runs the data-access check once, reports a failure as a note
+  and still answers (it never aborts and never writes).
+- **Chart**: `observability.*` values (standard `OTEL_*` variables including
+  OTLP headers from a value or a Secret, Pushgateway, per-container gauges,
+  decision records); a PodMonitor toggle; configurable `labels` and
+  `annotations` on the ServiceMonitor, PodMonitor and PrometheusRule (operators
+  select by label); a dashboard ConfigMap with configurable namespace, labels and
+  annotations, and the same dashboard JSON shipped as
+  `dashboards/kube-resource-updater.json` (datasource is a variable). A default
+  install renders identically to before.
+
+**HPA-aware rightsizing.** A HorizontalPodAutoscaler on a `Utilization`
+target scales on a percentage of the pod's request, so lowering a request alone
+makes the workload scale out earlier. The sync now reads the autoscalers that
+target each workload (autoscaling/v2 HPAs; `Resource` and `ContainerResource`
+cpu/memory metrics) and keeps the scale point `request x target` where it was:
+`new_target = round(current_request x current_target / new_request)`, computed
+on the pod-level sum of container requests (one container for container-scoped
+metrics). `AverageValue` and external metrics need no adjustment; the workload
+is rightsized as before.
+
+- `config.hpaMode` — `ignore` (default: an upgrade changes no request and renders no autoscaler RBAC; set `adjust` or `preserve`, or `rbac.autoscalerRead: true` plus the annotation for per-workload opt-in), `adjust` (out-of-bounds target is set to the
+  nearest bound of `hpaTargetMin` / `hpaTargetMax`, default 50 / 90, and the
+  lower scale point is accepted only while it stays `hpaScalePointHeadroom`,
+  default 0.2, above observed usage — otherwise the request is raised just
+  enough, so an idle HPA keeps its target untouched), `preserve` (clamp the
+  request instead), `preserveUnlessUnderProvisioned` (preserve, but allow
+  request increases when the HPA is saturated at maxReplicas) and `ignore`.
+  `hpaSkipScaledResources` leaves the resources an autoscaler scales on alone;
+  `hpaTargetDeadband` (default 2) keeps the target when the change is smaller.
+- Targets are derived from an anchor on the CR (`kube-resource-updater.io/hpa-anchor`),
+  not from the previous rounded target, so noisy requests cannot drift or
+  ratchet the scale point. An operator's edit of the autoscaler's own target
+  re-anchors (the webhook records the pre-patch value in
+  `kube-resource-updater.io/hpa-source`).
+- The anchor survives a sync without its autoscaler for `hpaAnchorRetentionHours`
+  (default 168), is re-derived when its autoscaler or the pod's composition
+  changes or when it fails a 0.2x-5x sanity check, and a target applied by hand
+  from the printed value is not mistaken for an operator edit (`set`). OOM
+  safety applies inside every hold. Known limitation: an edit equal to the last
+  value written is invisible.
+- The pod-level request sum comes from a running pod (injected sidecars
+  included); the usage of unmanaged containers is read too. Unknown or
+  ambiguous autoscaler state (list failed or 403, two autoscalers, an HPA
+  generated by a scaler without its adapter, contradictory bounds, no readable
+  pod, unknown usage) holds the scaled resources at the live CR values and
+  carries `spec.hpa` forward. `minReplicas == maxReplicas` is treated as no HPA.
+  With webhook mutation off one summary warning lists the targets to set by hand.
+  All overridable per namespace / workload (`kube-resource-updater.hpa*`),
+  with malformed annotations dropped with a warning.
+- The HPA step is step 6b of the clamp order: after OOM, growOnly / shrinkOnly,
+  `maxChangePercent`, cooldown, the ceilings / floors and the limit policy, and
+  before the apply thresholds. The deadband therefore compares the request the
+  step leaves (a request lifted for headroom counts), and a workload the
+  thresholds hold keeps its live requests, its autoscaler target and its anchor.
+  The hard invariants are re-applied after it through the same tail as every
+  other value: the limit follows a raised request under `compute`
+  (`raiseLimitsIfNeeded` raises it, `keepLimits` clamps the request), and a
+  `max*` ceiling lowers the request instead of being exceeded. The target is
+  derived from the request that ends up in the CR. A failure in the step is
+  isolated to its workload. It shows up as an `hpa` stage in the decision
+  records, in `resource_updater_sync_hpa_workloads`, in spans around the
+  autoscaler discovery and the pod read, and in `explain`.
+- New optional `spec.hpa` on `ResourceOverride` (autoscaler `ref` + target
+  `averageUtilization` per metric), written in gitops and direct mode. The sync
+  never patches an autoscaler. Logs and the MR description show old / new target
+  and the scale-point math, and call out targets that must change while webhook
+  mutation is off.
+- `webhook.hpa.enabled` (default `false`): a separate webhook entry
+  (`failurePolicy: Ignore`, CREATE / UPDATE) rewrites the matching `Utilization`
+  targets of an admitted HPA from the CR named by `spec.hpa.ref`. Minimal and
+  idempotent; AverageValue metrics, generated HPAs and objects already at the
+  target are left alone. The new target reaches the autoscaler the next time it
+  is created or updated. GitOps drift on `spec.metrics`: Argo CD
+  `ignoreDifferences` + `RespectIgnoreDifferences=true`, Flux and `kubectl`
+  notes in the reference.
+- Optional scaler adapters (`config.hpaAdapters`, none by default): scalers
+  that generate an HPA from their own object plug in through
+  `src/hpa_adapters.py`; `keda` (ScaledObject cpu / memory triggers) ships. An
+  adapter whose CRD is absent is skipped. The chart grants read access and
+  webhook rules only for the adapters you enable.
+- Chart: `config.hpa*` values + schema, `spec.hpa` in the CRD, read-only
+  `horizontalpodautoscalers` RBAC (not rendered with `hpaMode: ignore`, unless
+  `rbac.autoscalerRead: true`; the `pods` read is rendered for it too),
+  `webhook.hpa.enabled`, render-time validation.
+
+### Changed
+
+**The chart renders `config.cpuPercentile` / `memPercentile` as
+`""`.** Empty means "the goal's value, else `0.90`" — the effective default is
+unchanged; values files that set a percentile keep it.
+
+**A missing CRD is one clear error.** When listing `resourceoverrides`
+returns 404 the sync stops with a single `[crd]` error naming `crds.install` and exits
+non-zero, instead of a `live_state_failed` warning for every namespace.
+
+**Least-privilege RBAC in dry run.** With `config.dryRun: true` and
+`writebackMode: direct` the chart no longer grants the sync create/patch/delete on
+`resourceoverrides` nor create/patch on `events`; read verbs stay. A dry run never
+reaches those verbs in the code (the chart-level flag also overrides a namespace /
+workload `dryRun: "false"` annotation), now pinned by a mock-client test. Set
+`dryRun: false` and upgrade to go live.
+
+**The release namespace is never managed.** 0.2.0 trusted an
+`enabled: "true"` annotation on it in the sync, while the webhook never admitted pods
+there (its `namespaceSelector` excludes it), so the sync wrote CRs nothing applied. The
+sync and the webhook now agree: the release namespace is skipped even when annotated
+(one INFO line). In `direct` mode the CRs of an already-annotated release namespace
+are pruned on the next sync.
+
+**Dry run and the webhook.** With `config.dryRun: true` the webhook no longer
+performs autoRollout restarts; it logs `[rollout] DRY RUN: would restart ...`. Existing
+CRs are still applied at admission (documented).
+
+**Empty selection warns.** When no namespace is selected but tool-owned
+`ResourceOverride`s remain, the sync logs one WARNING (still pruning nothing, which is
+intentional). Removing a namespace from the selection deleting its CRs on the next sync,
+and the empty-selection asymmetry, are now documented in "Namespace selection" and
+`values.yaml`.
+
+**`limit >= request` is now enforced on every emitted container**
+under every policy, as the last step before write-back (a pod whose request
+exceeds its limit is rejected after the webhook has mutated it).
+
+**Changed — one failing workload no longer aborts the sync.** A workload whose
+overrides cannot be resolved or whose `ResourceOverride` cannot be computed
+(an unexpected error in the recommendation, apply-threshold or limit-policy
+code) is logged as `[workload-error]`, skipped for that sync and kept as a
+dry-run placeholder, so its committed CR is carried forward and never read as
+"workload gone". The rest of the run completes, and the sync then exits
+non-zero.
+
+**Changed — Prometheus queries.** Prometheus instant queries go through one instrumented helper
+(`_instant_query`, on top of the request-header / auth path) instead of seven copies of the request code. New runtime
+dependencies: `prometheus-client` and the OpenTelemetry API, SDK and OTLP/HTTP
+exporter (pinned in `requirements.lock`).
+
+### Fixed
+
+- With an empty namespace selection, the "managed CRs remain" check let a
+  transport error (API server unreachable) escape and fail the sync. It is a
+  best-effort warning and now never fails the run. The QA suite is hermetic:
+  it points kubeconfig at a missing file so no test can reach a real cluster.
+- `max*` ceilings were not re-applied to values kept from the live CR. growOnly
+  keeping an old value, a cooldown, or a sample-quality hold could write a
+  request/limit above a `maxCpu*` / `maxMemory*` ceiling lowered since (e.g.
+  live `limits.cpu: 400m` stayed at `400m` under `maxCpuLimitM: 300`). The
+  final bounds pass now clamps to the ceilings, lowers a request above a
+  clamped limit so `limits >= requests` holds, then applies the `min*` floors,
+  which still win.
+- Apply thresholds: a sticky OOM floor above a lowered `maxMemoryLimitMi` (or a
+  floor-scaled request above `maxMemoryRequestMi`) no longer alternates
+  between the held and the written value on consecutive syncs, and a floor
+  that cannot land (shrinkOnly, freeze, ceiling) no longer exempts the whole
+  workload from the deadband every sync. The held path now applies
+  growOnly/shrinkOnly like the written one.
+- `nan` / `inf` were accepted for float settings (an apply threshold of `nan`
+  held a workload forever, an `inf` change cap disabled it): they now fail
+  startup and are ignored with a warning in annotations. Percent thresholds
+  above 100 are rejected the same way. A startup warning names the resource
+  left ungated when only CPU or only memory thresholds are set.
+- The per-workload `[override]` log line now shows the apply thresholds and
+  the effective request margins (including goal-derived ones).
+- **String booleans in the chart.** The chart branched on config booleans with a
+  bare `if`, so `--set-string config.dryRun=false` (a string) counted as true: the dry-run
+  RBAC cut dropped the write verbs while the sync ran live. Every chart branch on
+  `dryRun`, `oomDetectionEnabled` and the `createMr` note now goes through one helper that
+  parses `1` / `true` / `yes` like the Python side. Also fixed: `config.oomFloorEnabled:
+  false` was rendered as `OOM_FLOOR_ENABLED=true` (a `default true` swallowed the false).
+- **The webhook now rolls on a config change.** It reads the ConfigMap once, at
+  start, and nothing restarted it when the ConfigMap changed. The webhook pod template
+  now carries a `checksum/config` annotation (sha256 of the rendered ConfigMap).
+- **An empty `enabled` annotation is "not set".** `kube-resource-updater.enabled: ""`
+  was read as an explicit opt-out, so it switched a namespace off under `defaultEnabled` or
+  `includeNamespaces`. Only an explicit false (`false` / `no` / `0`) opts out now.
+- **The webhook validates the namespace lists.** `includeNamespaces` /
+  `excludeNamespaces` were only checked by the sync, so a webhook-only install accepted a
+  bad entry. The webhook now exits at start on an invalid entry (only these lists are
+  checked, since a webhook-only install has no git or Prometheus settings), and `[` / `]`
+  are rejected explicitly: character classes are not supported.
+- **AutoRollout respects the namespace policy.** A `ResourceOverride` change in a
+  namespace the policy does not select (an excluded namespace, or one removed from the
+  lists, whose CR was still around) could still restart workloads. The rollout trigger now
+  checks the same policy as admission.
+- **The `createMr` credential check reads the boolean like the sync.** The chart
+  only treated the literal string `"true"` as on, so `--set-string
+  config.createMr=yes` (or `1`) skipped the "no git credentials" render error
+  that the sync would later hit as a 401. It now goes through the same helper as
+  every other config boolean.
+- **Prometheus credentials are scrubbed from every log line, span attribute and
+  `explain` line.** The bearer token, the basic-auth credentials, header values
+  that are credentials by name or long enough to be one, and URL userinfo are
+  removed wherever they were formatted, not only in the exceptions the query
+  code logs itself. The instrumented query path goes through the same
+  header / credential / no-redirect request function as every other call.
+- **Cross-feature review.** A seeded fuzz of the per-workload pipeline across three syncs (now a QA
+  section) found and fixed:
+  - the HPA anchor's `seen` stamp was rewritten every run, so every autoscaled workload's CR changed on
+    every sync (a commit / MR per run in gitops, an apply and an Event in direct mode); it is now
+    refreshed only when the anchor changes or is a quarter of the retention window old;
+  - with `raiseLimitsIfNeeded` the HPA step treated the limit the CR already carried as an OOM limit,
+    inflating it and, with the apply thresholds, flip-flopping the CR on alternate syncs;
+  - the `/mutate-hpa` webhook entry got no `caBundle` with `webhook.tls.mode: existingSecret`, so it
+    never applied a target;
+  - a workload the apply thresholds held could still get a request change from the HPA re-run, and the
+    HPA probe could overwrite the value the change cap wants, holding a workload forever;
+  - a request the HPA step raised ignored `growOnly`, `shrinkOnly` and `maxChangePercent`;
+  - `webhook.tls.mode: existingSecret` never set the certificate-expiry metric, exactly where nothing
+    renews the certificate here;
+  - in gitops mode a workload that produced nothing (no Prometheus data, a bounds conflict, every
+    container skipped) dropped its CR from the namespace file and GitOps pruned it; the committed CR is
+    now kept, as in direct mode;
+  - with `emitCpuLimits: false` the CPU limit, dropped anyway, could lower a request that `growOnly`
+    kept above it.
+  - the HPA step's own feedback crawled a request by a few millicores per sync, rewriting the CR (and
+    restarting the workload with autoRollout) for days: a container capped by a kept limit lost its
+    share of the pod-level request every sync, and sub-percent moves were followed; the shortfall now goes
+    to the uncapped containers and `config.hpaRequestDeadbandPercent` (default 2%, at least 5m CPU /
+    8Mi memory) keeps the live request for moves that small. Enable the apply thresholds with `hpaMode`;
+  - the clipped-share handoff treated a request one rounding step below its share as capped (a
+    473Mi / 512Mi alternation) and ignored shares that `shrinkOnly` or `maxChangePercent` kept a
+    container from taking, so the pod-level request shrank for several syncs; a share a container cannot take
+    now goes to the containers that can;
+  - the clipped-share handoff between containers gave the share back to containers that had already
+    hit their cap, round after round, so the pod-level request crept down for several syncs before settling;
+  - the scale-point anchor's sanity window was taken around the autoscaler's own target only, so after
+    the tool moved the target on purpose (for example 90% over the autoscaler's 70%) and the request
+    shrank, a sync with unchanged requests could reject its own anchor and reset the target; the window
+    now spans both targets;
+  - a sticky OOM floor's memory request could be lowered again by the HPA step's limit-policy seed
+    (it did not see the OOM limit), so the CR alternated between syncs.
+
+---
+
 ## 0.2.0 — Direct write-back and change guardrails (2026-10-15)
 
 **Added — `config.writebackMode: direct`.** The sync can server-side apply the

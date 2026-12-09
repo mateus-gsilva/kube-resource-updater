@@ -9,11 +9,18 @@ deprecated env-var path stays around as a fallback for local development
 (`Config.from_env`) and emits a warning when used in production.
 """
 import logging
+import math
 import os
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 _log = logging.getLogger(__name__)
+
+# PromQL the sync runs before any work; it must return at least one series.
+# A series the tool itself reads, so "answers but holds no data for this
+# caller" (e.g. a wrong tenant) is caught. "" disables the check.
+DEFAULT_SANITY_QUERY = "count(container_memory_working_set_bytes)"
 
 CONFIG_FILE = "/etc/kube-resource-updater/config.yaml"
 
@@ -52,6 +59,16 @@ def _opt_float(val) -> "float | None":
         return None
 
 
+def _hpa_mode(val) -> str:
+    """Normalise an `hpaMode` value to its canonical spelling.
+
+    An unrecognised value is returned unchanged so `Config.validate()` can
+    reject it with the allowed list instead of the loader guessing.
+    """
+    from src.hpa import normalize_mode
+    return normalize_mode(str(val if val is not None else "ignore")) or str(val)
+
+
 def _int_bound(val, default: int = 0, *, field: str = "") -> int:
     """Convert a ConfigMap value to an int, guarding against YAML bool coercion.
 
@@ -78,6 +95,167 @@ def _int_bound(val, default: int = 0, *, field: str = "") -> int:
         )
         return default
     return int(val)
+
+
+# Recommendation goal presets: (request percentile, request margin) per
+# resource. "balanced" matches the built-in defaults while marginFraction
+# stays 0.10 (it pins the request margin at 0.10 otherwise). CPU is compressible (a short peak above the request is throttled,
+# not killed), so "savings" can sit lower than memory's; memory is not, so
+# "reliability" goes to p99. Limits are untouched — they come from
+# max_over_time, the limit margins and the OOM path.
+GOAL_PRESETS: dict[str, dict[str, tuple[float, float]]] = {
+    "cpu": {"savings": (0.80, 0.05), "balanced": (0.90, 0.10), "reliability": (0.95, 0.20)},
+    "mem": {"savings": (0.85, 0.05), "balanced": (0.90, 0.10), "reliability": (0.99, 0.20)},
+}
+GOALS: tuple[str, ...] = ("savings", "balanced", "reliability")
+
+
+def _goal(val) -> str:
+    """Normalise a goal value: trimmed, lower-case; unset or "none" → ""."""
+    if val is None:
+        return ""
+    v = str(val).strip().lower()
+    return "" if v == "none" else v
+
+
+# Keys of the helm layer the goal resolver needs, kept raw (explicit only).
+_GOAL_LAYER_KEYS = ("cpuGoal", "cpuPercentile", "cpuRequestMargin",
+                    "memGoal", "memPercentile", "memRequestMargin", "marginFraction")
+
+
+def _goal_layer(raw: dict) -> dict:
+    """The helm layer's explicitly-set goal-related keys, typed.
+
+    Lets the annotation resolver apply "explicit beats goal at a layer, more
+    specific layer wins" across helm, namespace and workload.
+    """
+    out: dict = {}
+    for key in _GOAL_LAYER_KEYS:
+        val = raw.get(key)
+        if val is None or (val == "" and not key.endswith("Goal")):
+            continue
+        if key.endswith("Goal"):
+            g = _goal(val)
+            if g in GOALS:
+                out[key] = g
+            continue
+        try:
+            out[key] = float(val)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _float_or(val, default: float) -> float:
+    """float(val); an absent key or empty string means `default`."""
+    if val is None or val == "":
+        return default
+    return float(val)
+
+
+def _apply_goal(goal: str, resource: str, percentile: "float | None",
+                margin: "float | None", default_percentile: float) -> "tuple[float, float | None]":
+    """Fill the percentile / request margin a goal implies when not set explicitly.
+
+    An explicit value (not None) always wins over the goal; an unknown goal
+    is left for `Config.validate` to reject and changes nothing here.
+    """
+    preset = GOAL_PRESETS[resource].get(goal)
+    if preset is None:
+        return (default_percentile if percentile is None else percentile), margin
+    return (preset[0] if percentile is None else percentile,
+            preset[1] if margin is None else margin)
+
+
+# ── Limit policy ──────────────────────────────────────────────────────────── #
+LIMIT_POLICIES = ("compute", "raiseLimitsIfNeeded", "keepLimits")
+_LIMIT_POLICY_BY_LOWER = {p.lower(): p for p in LIMIT_POLICIES}
+
+
+def _limit_policy(val, default: "str | None" = "compute") -> "str | None":
+    """Canonical limit-policy name (case-insensitive); unknown strings pass
+    through unchanged so `Config.validate` can name them; empty -> `default`."""
+    if val is None or str(val).strip() == "":
+        return default
+    raw = str(val).strip()
+    return _LIMIT_POLICY_BY_LOWER.get(raw.lower(), raw)
+
+
+# ── Prometheus access (headers / auth) ───────────────────────────────────── #
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
+_PROM_AUTH_ENV = (
+    "PROMETHEUS_HEADERS",
+    "PROMETHEUS_BEARER_TOKEN",
+    "PROMETHEUS_BASIC_AUTH_USERNAME",
+    "PROMETHEUS_BASIC_AUTH_PASSWORD",
+)
+
+
+def header_value_problem(value: str) -> str:
+    """Why `value` is unusable as an HTTP header value ("" when fine).
+
+    Mirrors what `requests` refuses (leading whitespace, CR/LF) plus what it
+    would mangle or fail on later (trailing whitespace, other control
+    characters, characters outside Latin-1). The message never contains the
+    value — callers put the header NAME next to it.
+    """
+    if value != value.strip():
+        return "has leading or trailing whitespace"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return "contains a control character (such as a line break)"
+    if any(ord(ch) > 255 for ch in value):
+        return "contains a character outside Latin-1"
+    return ""
+
+
+def _merge_prometheus_headers(cm_headers, env_json: str) -> "tuple[dict[str, str], list[str]]":
+    """Merge ConfigMap headers with the Secret-sourced JSON object from env.
+
+    Env wins per header name, compared case-insensitively (HTTP header names
+    are). Returns `(headers, errors)`; a malformed value is reported, never
+    raised, so `Config.validate` can print every problem at once.
+    """
+    errors: list[str] = []
+    merged: dict[str, str] = {}
+    if cm_headers:
+        if isinstance(cm_headers, dict):
+            merged.update({str(k): str(v) for k, v in cm_headers.items()})
+            if any(str(k).lower() == "authorization" for k in cm_headers):
+                errors.append(
+                    "config.prometheusHeaders must not set Authorization — credentials come "
+                    "only from a Secret (prometheus.bearerTokenKey / basicAuth*Key / headersKey)"
+                )
+        else:
+            errors.append("config.prometheusHeaders must be a map of header name to value")
+    if env_json and env_json.strip():
+        try:
+            import json
+            extra = json.loads(env_json)
+            if not isinstance(extra, dict):
+                raise ValueError("not a JSON object")
+            for k, v in extra.items():
+                for existing in [m for m in merged if m.lower() == str(k).lower()]:
+                    del merged[existing]
+                merged[str(k)] = str(v)
+        except ValueError as exc:
+            errors.append(f"PROMETHEUS_HEADERS is not a JSON object of header name to value ({exc})")
+    return merged, errors
+
+
+def _prometheus_access_kwargs(cm_headers, sanity_query) -> dict:
+    """`Config` kwargs for the Prometheus access block (ConfigMap + env)."""
+    headers, errors = _merge_prometheus_headers(cm_headers, os.environ.get("PROMETHEUS_HEADERS", ""))
+    return dict(
+        prometheus_headers=headers,
+        prometheus_bearer_token=os.environ.get("PROMETHEUS_BEARER_TOKEN", "").strip(),
+        # Stripped like the bearer token: Secrets made with --from-file carry a
+        # trailing newline that would otherwise corrupt the credential.
+        prometheus_basic_username=os.environ.get("PROMETHEUS_BASIC_AUTH_USERNAME", "").strip(),
+        prometheus_basic_password=os.environ.get("PROMETHEUS_BASIC_AUTH_PASSWORD", "").strip(),
+        # None (key absent) keeps the default; an explicit "" disables the guard.
+        prometheus_sanity_query=(DEFAULT_SANITY_QUERY if sanity_query is None else str(sanity_query).strip()),
+        prometheus_auth_errors=errors,
+    )
 
 
 @dataclass
@@ -158,6 +336,79 @@ class ResourceConfig:
     # Minimum hours between two non-OOM changes of one workload's CR,
     # measured from the CR's `last-changed` annotation. 0 disables.
     cooldown_hours: float = 0.0
+    # Recommendation goal per resource ("" | savings | balanced |
+    # reliability). Resolved into the percentile / request margin at load
+    # time (see GOAL_PRESETS); kept here for logging and validation.
+    cpu_goal: str = ""
+    mem_goal: str = ""
+    # Apply thresholds — a deadband. A workload's CR changes only when some
+    # container's CPU change is >= BOTH min_cpu_change_m AND
+    # min_cpu_change_percent, or its memory change is >= BOTH memory
+    # thresholds. All 0 = disabled; a resource whose two thresholds are 0 is
+    # not gated.
+    min_cpu_change_m: int = 0
+    min_cpu_change_percent: float = 0.0
+    min_memory_change_mi: int = 0
+    min_memory_change_percent: float = 0.0
+    # Explicitly-set goal-related keys of the helm layer (see `_goal_layer`).
+    goal_layer: dict = field(default_factory=dict, repr=False, compare=False)
+
+    @property
+    def apply_thresholds_enabled(self) -> bool:
+        return bool(self.min_cpu_change_m or self.min_cpu_change_percent
+                    or self.min_memory_change_mi or self.min_memory_change_percent)
+
+    # ── Limit policy ─────────────────────────────────────────────────────
+    # How a container's LIMIT is decided, per resource (see
+    # docs/reference.md "Limit policy"):
+    #   compute              limits come from the Prometheus peak / multipliers
+    #   raiseLimitsIfNeeded  start from the pod-template limit; only while the
+    #                        new request exceeds it, raise it to
+    #                        request x limit_raise_ratio
+    #   keepLimits           never emit a limit; the pod keeps its template
+    #                        limit and the request is clamped to it
+    # `limit_policy` is the default for both resources; the per-resource
+    # fields (None = inherit) override it.
+    limit_policy: str = "compute"
+    cpu_limit_policy: "str | None" = None
+    memory_limit_policy: "str | None" = None
+    limit_raise_ratio: float = 1.0
+
+    @property
+    def effective_cpu_limit_policy(self) -> str:
+        return self.cpu_limit_policy or self.limit_policy
+
+    @property
+    def effective_memory_limit_policy(self) -> str:
+        return self.memory_limit_policy or self.limit_policy
+
+    # ── HPA-aware rightsizing (see src/hpa.py) ───────────────────────────
+    # How to treat an autoscaler (HPA) that scales the workload on a
+    # `Utilization` target (a percentage of the pod's request): `adjust`
+    # moves the target so the scale point request x target stays
+    # put; `preserve` clamps the request instead; `preserveUnlessUnder-
+    # Provisioned` is `preserve` except it lets requests grow when the HPA is
+    # saturated at maxReplicas; `ignore` rightsizes as if no HPA existed.
+    hpa_mode: str = "ignore"
+    # Bounds (percent) for a target the tool is willing to write.
+    hpa_target_min: int = 50
+    hpa_target_max: int = 90
+    # Never touch the requests of the resources an HPA scales on.
+    hpa_skip_scaled_resources: bool = False
+    # When the needed target is out of bounds, the scale point may drop only
+    # while it stays at least this fraction above observed usage.
+    hpa_scale_point_headroom: float = 0.2
+    # A recomputed target within this many points of the one in effect is not
+    # written (the scale point is anchored, so skipping never accumulates).
+    hpa_target_deadband: int = 2
+    # A request move the HPA step makes that is within this percent of the live request
+    # (and within 5m CPU / 8Mi memory, whichever is larger) is not made: the step sizes
+    # around the pods' running requests, which follow what it wrote, so without it the
+    # request would crawl by a few millicores every sync. 0 = always follow.
+    hpa_request_deadband_percent: float = 2.0
+    # How long the scale-point anchor outlives the autoscaler it came from
+    # (absent, no cpu/memory metric, or hpaMode ignore). 0 = no grace.
+    hpa_anchor_retention_hours: float = 168.0
 
     @property
     def effective_cpu_request_margin(self) -> float:
@@ -188,16 +439,26 @@ class ResourceConfig:
 
     @classmethod
     def from_dict(cls, d: dict) -> "ResourceConfig":
+        cpu_goal = _goal(d.get("cpuGoal"))
+        mem_goal = _goal(d.get("memGoal"))
+        cpu_raw = d.get("cpuPercentile")
+        mem_raw = d.get("memPercentile")
+        cpu_percentile, cpu_request_margin = _apply_goal(
+            cpu_goal, "cpu", None if cpu_raw in (None, "") else float(cpu_raw),
+            _opt_float(d.get("cpuRequestMargin")), 0.90)
+        mem_percentile, mem_request_margin = _apply_goal(
+            mem_goal, "mem", None if mem_raw in (None, "") else float(mem_raw),
+            _opt_float(d.get("memRequestMargin")), 0.90)
         return cls(
-            cpu_percentile=float(d.get("cpuPercentile", "0.90")),
-            mem_percentile=float(d.get("memPercentile", "0.90")),
+            cpu_percentile=cpu_percentile,
+            mem_percentile=mem_percentile,
             cpu_request_window=str(d.get("cpuRequestWindow", "3d")),
             mem_request_window=str(d.get("memRequestWindow", "8d")),
             cpu_limit_window=str(d.get("cpuLimitWindow", "7d")),
             mem_limit_window=str(d.get("memLimitWindow", "7d")),
-            margin_fraction=float(d.get("marginFraction", "0.10")),
-            cpu_request_margin=_opt_float(d.get("cpuRequestMargin")),
-            mem_request_margin=_opt_float(d.get("memRequestMargin")),
+            margin_fraction=_float_or(d.get("marginFraction"), 0.10),
+            cpu_request_margin=cpu_request_margin,
+            mem_request_margin=mem_request_margin,
             cpu_limit_margin=_opt_float(d.get("cpuLimitMargin")),
             mem_limit_margin=_opt_float(d.get("memLimitMargin")),
             round_values=_bool(d.get("roundValues", False)),
@@ -230,20 +491,52 @@ class ResourceConfig:
             emit_cpu_limits=_bool(d.get("emitCpuLimits", True), default=True),
             max_change_percent=float(d.get("maxChangePercent", 0) or 0),
             cooldown_hours=float(d.get("cooldownHours", 0) or 0),
+            cpu_goal=cpu_goal,
+            mem_goal=mem_goal,
+            min_cpu_change_m=_int_bound(d.get("minCpuChangeM", 0) or 0, field="minCpuChangeM"),
+            min_cpu_change_percent=float(d.get("minCpuChangePercent", 0) or 0),
+            min_memory_change_mi=_int_bound(
+                d.get("minMemoryChangeMi", 0) or 0, field="minMemoryChangeMi"),
+            min_memory_change_percent=float(d.get("minMemoryChangePercent", 0) or 0),
+            goal_layer=_goal_layer(d),
+            limit_policy=_limit_policy(d.get("limitPolicy")),
+            cpu_limit_policy=_limit_policy(d.get("cpuLimitPolicy"), default=None),
+            memory_limit_policy=_limit_policy(d.get("memoryLimitPolicy"), default=None),
+            limit_raise_ratio=float(d.get("limitRaiseRatio", 1.0) or 1.0),
+            # HPA-aware (grouped; see src/hpa.py)
+            hpa_mode=_hpa_mode(d.get("hpaMode", "ignore")),
+            hpa_target_min=_int_bound(d.get("hpaTargetMin", 50), default=50, field="hpaTargetMin"),
+            hpa_target_max=_int_bound(d.get("hpaTargetMax", 90), default=90, field="hpaTargetMax"),
+            hpa_skip_scaled_resources=_bool(d.get("hpaSkipScaledResources", False)),
+            hpa_scale_point_headroom=float(d.get("hpaScalePointHeadroom", 0.2)),
+            hpa_target_deadband=_int_bound(d.get("hpaTargetDeadband", 2), default=2, field="hpaTargetDeadband"),
+            hpa_request_deadband_percent=float(d.get("hpaRequestDeadbandPercent", 2.0)),
+            hpa_anchor_retention_hours=float(d.get("hpaAnchorRetentionHours", 168)),
         )
 
     @classmethod
     def from_env(cls) -> "ResourceConfig":
+        env = os.environ
+        cpu_goal = _goal(env.get("CPU_GOAL"))
+        mem_goal = _goal(env.get("MEM_GOAL"))
+        cpu_percentile, cpu_request_margin = _apply_goal(
+            cpu_goal, "cpu",
+            float(env["CPU_PERCENTILE"]) if env.get("CPU_PERCENTILE") else None,
+            float(env["CPU_REQUEST_MARGIN"]) if env.get("CPU_REQUEST_MARGIN") else None, 0.90)
+        mem_percentile, mem_request_margin = _apply_goal(
+            mem_goal, "mem",
+            float(env["MEM_PERCENTILE"]) if env.get("MEM_PERCENTILE") else None,
+            float(env["MEM_REQUEST_MARGIN"]) if env.get("MEM_REQUEST_MARGIN") else None, 0.90)
         return cls(
-            cpu_percentile=float(os.environ.get("CPU_PERCENTILE", "0.90")),
-            mem_percentile=float(os.environ.get("MEM_PERCENTILE", "0.90")),
+            cpu_percentile=cpu_percentile,
+            mem_percentile=mem_percentile,
             cpu_request_window=os.environ.get("CPU_REQUEST_WINDOW", "3d"),
             mem_request_window=os.environ.get("MEM_REQUEST_WINDOW", "8d"),
             cpu_limit_window=os.environ.get("CPU_LIMIT_WINDOW", "7d"),
             mem_limit_window=os.environ.get("MEM_LIMIT_WINDOW", "7d"),
             margin_fraction=float(os.environ.get("MARGIN_FRACTION", "0.10")),
-            cpu_request_margin=float(os.environ["CPU_REQUEST_MARGIN"]) if os.environ.get("CPU_REQUEST_MARGIN") else None,
-            mem_request_margin=float(os.environ["MEM_REQUEST_MARGIN"]) if os.environ.get("MEM_REQUEST_MARGIN") else None,
+            cpu_request_margin=cpu_request_margin,
+            mem_request_margin=mem_request_margin,
             cpu_limit_margin=float(os.environ["CPU_LIMIT_MARGIN"]) if os.environ.get("CPU_LIMIT_MARGIN") else None,
             mem_limit_margin=float(os.environ["MEM_LIMIT_MARGIN"]) if os.environ.get("MEM_LIMIT_MARGIN") else None,
             round_values=os.environ.get("ROUND_VALUES", "false").lower() in ("1", "true", "yes"),
@@ -268,6 +561,33 @@ class ResourceConfig:
             emit_cpu_limits=os.environ.get("EMIT_CPU_LIMITS", "true").lower() in ("1", "true", "yes"),
             max_change_percent=float(os.environ.get("MAX_CHANGE_PERCENT", "0") or 0),
             cooldown_hours=float(os.environ.get("COOLDOWN_HOURS", "0") or 0),
+            cpu_goal=cpu_goal,
+            mem_goal=mem_goal,
+            min_cpu_change_m=int(env.get("MIN_CPU_CHANGE_M", "0") or 0),
+            min_cpu_change_percent=float(env.get("MIN_CPU_CHANGE_PERCENT", "0") or 0),
+            min_memory_change_mi=int(env.get("MIN_MEMORY_CHANGE_MI", "0") or 0),
+            min_memory_change_percent=float(env.get("MIN_MEMORY_CHANGE_PERCENT", "0") or 0),
+            goal_layer=_goal_layer({
+                "cpuGoal": env.get("CPU_GOAL"), "memGoal": env.get("MEM_GOAL"),
+                "cpuPercentile": env.get("CPU_PERCENTILE") or None,
+                "memPercentile": env.get("MEM_PERCENTILE") or None,
+                "cpuRequestMargin": env.get("CPU_REQUEST_MARGIN") or None,
+                "memRequestMargin": env.get("MEM_REQUEST_MARGIN") or None,
+                "marginFraction": env.get("MARGIN_FRACTION") or None,
+            }),
+            limit_policy=_limit_policy(os.environ.get("LIMIT_POLICY")),
+            cpu_limit_policy=_limit_policy(os.environ.get("CPU_LIMIT_POLICY"), default=None),
+            memory_limit_policy=_limit_policy(os.environ.get("MEMORY_LIMIT_POLICY"), default=None),
+            limit_raise_ratio=float(os.environ.get("LIMIT_RAISE_RATIO", "1.0") or 1.0),
+            # HPA-aware (grouped; see src/hpa.py)
+            hpa_mode=_hpa_mode(os.environ.get("HPA_MODE", "ignore")),
+            hpa_target_min=int(os.environ.get("HPA_TARGET_MIN", "50")),
+            hpa_target_max=int(os.environ.get("HPA_TARGET_MAX", "90")),
+            hpa_skip_scaled_resources=os.environ.get("HPA_SKIP_SCALED_RESOURCES", "false").lower() in ("1", "true", "yes"),
+            hpa_scale_point_headroom=float(os.environ.get("HPA_SCALE_POINT_HEADROOM", "0.2")),
+            hpa_target_deadband=int(os.environ.get("HPA_TARGET_DEADBAND", "2")),
+            hpa_request_deadband_percent=float(os.environ.get("HPA_REQUEST_DEADBAND_PERCENT", "2")),
+            hpa_anchor_retention_hours=float(os.environ.get("HPA_ANCHOR_RETENTION_HOURS", "168")),
         )
 
 
@@ -361,10 +681,140 @@ class Config:
     # (e.g. still applied by Argo CD). Off by default — such CRs are skipped
     # with an error; turn on for one deliberate migration sync.
     direct_adopt_foreign_crs: bool = False
+    # Namespace selection on top of the `enabled` Namespace annotation. A
+    # namespace is managed when annotated "true" OR listed in
+    # include_namespaces (or default_enabled), and is not listed in
+    # exclude_namespaces and not annotated "false". Entries are exact names or
+    # `*` / `?` globs. See src/namespaces.py.
+    include_namespaces: list[str] = field(default_factory=list)
+    exclude_namespaces: list[str] = field(default_factory=list)
+    default_enabled: bool = False
+    # Namespace the release runs in (chart-injected). Never managed, even when
+    # annotated — the webhook excludes it from admission.
+    release_namespace: str = ""
+    # ── Prometheus access ────────────────────────────────────────────────
+    # Static request headers for every Prometheus call (e.g. a multi-tenant
+    # `X-Tenant-Id`), merged from `config.prometheusHeaders` (ConfigMap,
+    # plain values) and the PROMETHEUS_HEADERS env (JSON object, from a
+    # Secret). Credentials only ever arrive via env: PROMETHEUS_BEARER_TOKEN
+    # or PROMETHEUS_BASIC_AUTH_USERNAME / _PASSWORD. The sanity query must
+    # return at least one series at sync start — a multi-tenant backend
+    # answers 200 with an empty result for a wrong tenant. "" disables it.
+    prometheus_headers: dict = field(default_factory=dict)
+    prometheus_bearer_token: str = ""
+    prometheus_basic_username: str = ""
+    prometheus_basic_password: str = ""
+    prometheus_sanity_query: str = DEFAULT_SANITY_QUERY
+    prometheus_auth_errors: list = field(default_factory=list)
+    # HPA-aware: the chart's `webhook.hpa.enabled`. Only changes the wording
+    # of logs / MR text (a target change is "applied at admission" vs "must
+    # be applied by hand"); the sync never patches an autoscaler itself.
+    hpa_webhook_enabled: bool = False
+    # HPA-aware: ids of optional scaler adapters (src/hpa_adapters.py) to
+    # look for besides plain HPAs. Empty = HPAs only.
+    hpa_adapters: list[str] = field(default_factory=list)
 
     @property
     def is_direct(self) -> bool:
         return self.writeback_mode == "direct"
+
+    def _namespace_selection_errors(self) -> list[str]:
+        """Problems in the namespace selection lists (shared by the sync's full
+        `validate()` and the webhook's `validate_namespace_selection()`)."""
+        import re
+
+        errors: list[str] = []
+        # Entries are namespace names (DNS-1123 labels) with `*` / `?` as the
+        # only wildcards. `[` / `]` are rejected explicitly: the matcher is
+        # fnmatch, which would honour a character class and select more (or
+        # less) than the operator meant.
+        ns_entry_re = re.compile(r"^[a-z0-9*?]([a-z0-9*?-]*[a-z0-9*?])?$")
+        for label, entries in (("config.includeNamespaces", self.include_namespaces),
+                               ("config.excludeNamespaces", self.exclude_namespaces)):
+            for entry in entries:
+                if "[" in entry or "]" in entry:
+                    errors.append(
+                        f"{label} entry {entry!r} uses '[' / ']' — character classes are not "
+                        f"supported; '*' (any characters) and '?' (one character) are the only "
+                        f"wildcards."
+                    )
+                elif len(entry) > 63 or not ns_entry_re.match(entry):
+                    errors.append(
+                        f"{label} entry {entry!r} is not a valid namespace name or glob — "
+                        f"use lowercase letters, digits and '-' (max 63 characters), with "
+                        f"'*' / '?' as the only wildcards."
+                    )
+        _never = {"kube-system"} | ({self.release_namespace} if self.release_namespace else set())
+        for entry in self.include_namespaces:
+            if entry in _never:
+                _log.warning(
+                    "[config] config.includeNamespaces lists %r, which is never managed "
+                    "(system / release namespace) — the entry has no effect.", entry)
+        return errors
+
+    def validate_namespace_selection(self) -> None:
+        """Exit 2 on a bad includeNamespaces / excludeNamespaces entry.
+
+        The webhook calls this instead of `validate()`: a webhook-only install
+        (`cronjob.enabled: false`) has no git or Prometheus settings, which the
+        full validation requires.
+        """
+        import sys
+
+        errors = self._namespace_selection_errors()
+        if errors:
+            for msg in errors:
+                _log.error("[config] %s", msg)
+            sys.exit(2)
+
+    def prometheus_access_errors(self) -> list[str]:
+        """Problems with the Prometheus headers / credentials (empty = fine).
+
+        Messages name the offending header or credential, never its value.
+        """
+        errors: list[str] = list(self.prometheus_auth_errors)
+        for name, value in self.prometheus_headers.items():
+            if not _HEADER_NAME_RE.match(name):
+                errors.append(f"config.prometheusHeaders: {name!r} is not a valid HTTP header name")
+            problem = header_value_problem(str(value))
+            if problem:
+                errors.append(f"config.prometheusHeaders[{name}] {problem}")
+        for label, value in (("Prometheus bearer token", self.prometheus_bearer_token),
+                             ("Prometheus basic-auth username", self.prometheus_basic_username),
+                             ("Prometheus basic-auth password", self.prometheus_basic_password)):
+            problem = header_value_problem(value)
+            if not problem and label.endswith("token") and any(ch.isspace() for ch in value):
+                problem = "contains whitespace"
+            if problem:
+                errors.append(f"{label} {problem}")
+        if ":" in self.prometheus_basic_username:
+            errors.append("Prometheus basic-auth username contains ':' (not allowed by RFC 7617)")
+        has_bearer = bool(self.prometheus_bearer_token)
+        has_basic = bool(self.prometheus_basic_username or self.prometheus_basic_password)
+        if has_bearer and has_basic:
+            errors.append(
+                "Prometheus bearer token and basic auth are both set — pick one "
+                "(prometheus.bearerTokenKey OR prometheus.basicAuth*Key)"
+            )
+        if self.prometheus_basic_password and not self.prometheus_basic_username:
+            errors.append("Prometheus basic auth password is set without a username")
+        if (has_bearer or has_basic) and any(
+                k.lower() == "authorization" for k in self.prometheus_headers):
+            errors.append(
+                "config.prometheusHeaders sets Authorization while a bearer token / basic auth "
+                "is also configured — ambiguous; drop one of them"
+            )
+        return errors
+
+    def validate_prometheus_access(self) -> None:
+        """Exit 2 on a bad Prometheus header/credential (used by `check-prometheus`,
+        which has no business failing on unrelated git settings)."""
+        import sys
+        errors = self.prometheus_access_errors()
+        for msg in errors:
+            _log.error("[config] %s", msg)
+        if errors:
+            sys.exit(2)
 
     def validate(self) -> None:
         """Fail fast at runtime when configuration is missing or inconsistent.
@@ -387,7 +837,6 @@ class Config:
         Each failure category logs its specific message + the chart-value
         path to fix, then exits with code 2.
         """
-        import re
         import sys
 
         errors: list[str] = []
@@ -430,6 +879,9 @@ class Config:
                 "(auto-discovery was removed). Set it to a reachable Prometheus URL."
             )
 
+        # ── (1b) Prometheus headers / auth ────────────────────────────────
+        errors.extend(self.prometheus_access_errors())
+
         # ── (2) Inconsistent bounds ───────────────────────────────────────
         rc = self.resource
         # min > 0 AND max > 0 AND min > max → bug. 0 means disabled.
@@ -450,6 +902,8 @@ class Config:
                     f"config.min{name} ({min_val}) > config.max{name} ({max_val}) — "
                     f"any computed value would be clamped outside the stated bounds"
                 )
+
+        errors.extend(self._namespace_selection_errors())
 
         # ── (3) Out-of-range numerics ─────────────────────────────────────
         for attr, label, low, high in [
@@ -476,11 +930,79 @@ class Config:
                 f"use 0 to disable the per-sync change cap"
             )
 
+        for attr, label in [
+            ("limit_policy",         "config.limitPolicy"),
+            ("cpu_limit_policy",     "config.cpuLimitPolicy"),
+            ("memory_limit_policy",  "config.memoryLimitPolicy"),
+        ]:
+            val = getattr(rc, attr)
+            if val is not None and val not in LIMIT_POLICIES:
+                errors.append(
+                    f"{label} = {val!r} is not a valid limit policy. "
+                    f"Allowed values: {', '.join(LIMIT_POLICIES)}."
+                )
+        if not (1.0 <= rc.limit_raise_ratio <= 10.0):
+            errors.append(
+                f"config.limitRaiseRatio = {rc.limit_raise_ratio} is out of range [1.0, 10.0] — "
+                f"a ratio below 1 would leave the raised limit under the request"
+            )
+
         if rc.cooldown_hours < 0:
             errors.append(
                 f"config.cooldownHours = {rc.cooldown_hours} is negative — "
                 f"use 0 to disable the cooldown"
             )
+
+        # nan / inf pass every `<` / `>` check above and below; a nan
+        # threshold or cap would hold or unbound workloads forever.
+        for f in fields(rc):
+            val = getattr(rc, f.name)
+            if isinstance(val, float) and not math.isfinite(val):
+                errors.append(f"config resource field {f.name} = {val} is not a finite number")
+
+        for attr, label in [
+            ("min_cpu_change_percent",    "config.minCpuChangePercent"),
+            ("min_memory_change_percent", "config.minMemoryChangePercent"),
+        ]:
+            if getattr(rc, attr) > 100:
+                errors.append(
+                    f"{label} = {getattr(rc, attr):g} is above 100 — the change percent "
+                    f"(|new - live| / max(new, live)) never exceeds 100, so no change "
+                    f"would ever be written"
+                )
+
+        cpu_gated = bool(rc.min_cpu_change_m or rc.min_cpu_change_percent)
+        mem_gated = bool(rc.min_memory_change_mi or rc.min_memory_change_percent)
+        if cpu_gated != mem_gated:
+            ungated = "CPU" if mem_gated else "memory"
+            _log.warning(
+                "[config] apply thresholds are set for %s only — %s is ungated, so any "
+                "%s change (however small) still writes the whole workload. Set the "
+                "%s thresholds too to gate both.",
+                "memory" if mem_gated else "CPU", ungated, ungated, ungated,
+            )
+
+        for attr, label in [
+            ("min_cpu_change_m",          "config.minCpuChangeM"),
+            ("min_cpu_change_percent",    "config.minCpuChangePercent"),
+            ("min_memory_change_mi",      "config.minMemoryChangeMi"),
+            ("min_memory_change_percent", "config.minMemoryChangePercent"),
+        ]:
+            if getattr(rc, attr) < 0:
+                errors.append(
+                    f"{label} = {getattr(rc, attr)} is negative — use 0 to disable "
+                    f"this apply threshold"
+                )
+
+        for attr, label in [("cpu_goal", "config.cpuGoal"), ("mem_goal", "config.memGoal")]:
+            goal = getattr(rc, attr)
+            if goal and goal not in GOALS:
+                errors.append(
+                    f"{label} = {goal!r} is not a valid goal. Allowed values: "
+                    f"{', '.join(GOALS)} (or empty for no preset)."
+                )
+        from src.hpa import config_errors as _hpa_config_errors
+        errors.extend(_hpa_config_errors(rc, self.hpa_adapters))
 
         # Per-type margins (optional fields; None = inherit marginFraction).
         for attr, label in [
@@ -807,6 +1329,13 @@ class Config:
             git_app_private_key=os.environ.get("GITHUB_APP_PRIVATE_KEY", ""),
             writeback_mode=str(cfg.get("writebackMode", "gitops") or "gitops").strip().lower(),
             direct_adopt_foreign_crs=_bool((cfg.get("direct") or {}).get("adoptForeignCRs", False)),
+            include_namespaces=_parse_csv(cfg.get("includeNamespaces")),
+            exclude_namespaces=_parse_csv(cfg.get("excludeNamespaces")),
+            default_enabled=_bool(cfg.get("defaultEnabled", False)),
+            release_namespace=str(cfg.get("releaseNamespace", "") or "").strip(),
+            **_prometheus_access_kwargs(cfg.get("prometheusHeaders"), cfg.get("prometheusSanityQuery")),
+            hpa_webhook_enabled=_bool(cfg.get("hpaWebhookEnabled", False)),
+            hpa_adapters=[a.lower() for a in _parse_csv(cfg.get("hpaAdapters", ""))],
         )
 
     @classmethod
@@ -877,6 +1406,13 @@ class Config:
             git_app_private_key=os.environ.get("GITHUB_APP_PRIVATE_KEY", ""),
             writeback_mode=(os.environ.get("WRITEBACK_MODE", "gitops") or "gitops").strip().lower(),
             direct_adopt_foreign_crs=os.environ.get("DIRECT_ADOPT_FOREIGN_CRS", "false").lower() in ("1", "true", "yes"),
+            include_namespaces=_parse_csv(os.environ.get("INCLUDE_NAMESPACES", "")),
+            exclude_namespaces=_parse_csv(os.environ.get("EXCLUDE_NAMESPACES", "")),
+            default_enabled=os.environ.get("DEFAULT_ENABLED", "false").lower() in ("1", "true", "yes"),
+            release_namespace=os.environ.get("POD_NAMESPACE", "").strip(),
+            **_prometheus_access_kwargs(None, os.environ.get("PROMETHEUS_SANITY_QUERY")),
+            hpa_webhook_enabled=os.environ.get("HPA_WEBHOOK_ENABLED", "false").lower() in ("1", "true", "yes"),
+            hpa_adapters=[a.lower() for a in _parse_csv(os.environ.get("HPA_ADAPTERS", ""))],
         )
 
     @classmethod

@@ -12,9 +12,10 @@ persists through every sync without a fail-open window. The
 older approach rendered `caBundle: ""`, which let argocd-controller own the
 field and zero it on every sync, reopening a brief fail-open gap each time.
 
-If you supply a pre-existing CA bundle via webhook.caBundle (e.g. an external
-PKI / cert-manager ca-injector), it is emitted here and the in-process
-reconciler must be configured not to overwrite it.
+With `webhook.tls.mode: existingSecret` the serving cert is operator-provided
+and the CA that signed it is supplied as `webhook.tls.caBundle`; it is emitted
+here and the in-process reconciler makes no API call (it never patches this
+object). The legacy `webhook.caBundle` is only honoured in `self` mode.
 
 Failure mode: with failurePolicy: Ignore, an outage of this webhook does not
 block pod admission anywhere in the cluster — pods admit with whatever
@@ -70,12 +71,67 @@ webhooks:
       {{- toYaml . | nindent 6 }}
     {{- end }}
     clientConfig:
-      {{- if .Values.webhook.caBundle }}
-      caBundle: {{ .Values.webhook.caBundle | quote }}
+      {{- with (include "kube-resource-updater.webhook.caBundle" .) }}
+      caBundle: {{ . | quote }}
       {{- end }}
       service:
         name: {{ include "kube-resource-updater.webhook.fullname" . }}
         namespace: {{ .Release.Namespace }}
         port: 443
         path: /mutate-pod
+{{- if .Values.webhook.hpa.enabled }}
+  {{- /*
+  Autoscaler target mutation (webhook.hpa.enabled). Its own webhook entry so
+  the pod webhook's rules and failure policy are untouched. failurePolicy is
+  Ignore regardless of webhook.failurePolicy: an outage of this webhook must
+  never block an HPA create/update. matchPolicy Equivalent converts an
+  autoscaling/v1 request to the v2 the webhook reads. Optional scaler
+  adapters (config.hpaAdapters) add their resource to the same entry.
+  */}}
+  - name: autoscalers.kube-resource-updater.io
+    admissionReviewVersions: ["v1"]
+    sideEffects: {{ .Values.webhook.sideEffects }}
+    failurePolicy: Ignore
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+    reinvocationPolicy: Never
+    matchPolicy: Equivalent
+    rules:
+      - apiGroups: ["autoscaling"]
+        apiVersions: ["v2"]
+        resources: ["horizontalpodautoscalers"]
+        operations: ["CREATE", "UPDATE"]
+        scope: "Namespaced"
+      {{- range (include "kube-resource-updater.hpa.enabledAdapters" . | fromYamlArray) }}
+      - apiGroups: [{{ .group | quote }}]
+        apiVersions: [{{ .version | quote }}]
+        resources: [{{ .resource | quote }}]
+        operations: ["CREATE", "UPDATE"]
+        scope: "Namespaced"
+      {{- end }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - {{ .Release.Namespace }}
+        {{- with .Values.webhook.namespaceSelector.matchExpressions }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.webhook.namespaceSelector.matchLabels }}
+        {{- range $k, $v := . }}
+        - key: {{ $k }}
+          operator: In
+          values: [{{ $v | quote }}]
+        {{- end }}
+        {{- end }}
+    clientConfig:
+      {{- with (include "kube-resource-updater.webhook.caBundle" .) }}
+      caBundle: {{ . | quote }}
+      {{- end }}
+      service:
+        name: {{ include "kube-resource-updater.webhook.fullname" . }}
+        namespace: {{ .Release.Namespace }}
+        port: 443
+        path: /mutate-hpa
+{{- end }}
 {{- end }}

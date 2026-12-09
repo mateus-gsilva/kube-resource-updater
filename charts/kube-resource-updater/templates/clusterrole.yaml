@@ -43,12 +43,15 @@ rules:
   - apiGroups: ["batch"]
     resources: ["cronjobs"]
     verbs: ["get", "list"]
-  {{- if .Values.config.oomDetectionEnabled }}
+  {{- if or (include "kube-resource-updater.bool" .Values.config.oomDetectionEnabled) (ne (.Values.config.hpaMode | default "ignore") "ignore") .Values.rbac.autoscalerRead }}
   # OOM-aware. Slow-path lists pods at sync time to scan
   # `containerStatuses[*].lastState.terminated.reason == "OOMKilled"`
   # events on opted-in workloads. Pods listed namespace-scoped (only
   # opted-in namespaces are checked); `list` cluster-wide is the
-  # simplest grant. Read-only — sync never modifies pods.
+  # simplest grant. Read-only — sync never modifies pods. The HPA-aware step
+  # also reads a running pod's requests (autoscaler utilization sums every
+  # container of the pod, injected ones included), so the grant is rendered
+  # for it as well.
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list"]
@@ -59,11 +62,28 @@ rules:
   - apiGroups: ["kube-resource-updater.io"]
     resources: ["resourceoverrides"]
     verbs: ["get", "list"]
-  {{- if eq (.Values.config.writebackMode | default "gitops") "direct" }}
+  {{- if or (ne (.Values.config.hpaMode | default "ignore") "ignore") .Values.rbac.autoscalerRead }}
+  # HPA-aware rightsizing reads the autoscalers that target each workload
+  # (read-only; the sync never patches one — the webhook does, if enabled).
+  # Rendered when config.hpaMode is not "ignore", or with rbac.autoscalerRead
+  # for per-workload opt-in (hpaMode annotation) under a global ignore.
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list", "watch"]
+  {{- range (include "kube-resource-updater.hpa.enabledAdapters" . | fromYamlArray) }}
+  # Optional scaler adapter `{{ .id }}` (config.hpaAdapters).
+  - apiGroups: [{{ .group | quote }}]
+    resources: [{{ .resource | quote }}]
+    verbs: ["get", "list", "watch"]
+  {{- end }}
+  {{- end }}
+  {{- if and (eq (.Values.config.writebackMode | default "gitops") "direct") (not (include "kube-resource-updater.bool" .Values.config.dryRun)) }}
   # Direct write-back (`config.writebackMode: direct`): server-side apply of
   # each CR, cleanup of tool-owned CRs no longer wanted, and one Event per
   # change as the audit trail. Absent in gitops mode, where CR writes go
-  # through git and the GitOps engine.
+  # through git and the GitOps engine, and absent when `config.dryRun: true`:
+  # a dry run only reads, so the sync ServiceAccount keeps read verbs only
+  # (the code never calls a write verb in dry run).
   - apiGroups: ["kube-resource-updater.io"]
     resources: ["resourceoverrides"]
     verbs: ["create", "patch", "delete"]

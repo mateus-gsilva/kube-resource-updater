@@ -1,0 +1,37 @@
+{{- if and .Values.webhook.enabled .Values.webhook.metrics.podMonitor.enabled -}}
+{{- /*
+PodMonitor for the webhook's /metrics (Prometheus Operator). Selects the webhook
+pods directly — no Service needed. Use this OR the ServiceMonitor, not both:
+each would scrape every pod. `labels` must satisfy your Prometheus's
+podMonitorSelector or the monitor is silently ignored.
+*/}}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ include "kube-resource-updater.webhook.fullname" . }}
+  namespace: {{ default .Release.Namespace .Values.webhook.metrics.podMonitor.namespace | quote }}
+  labels:
+    {{- include "kube-resource-updater.webhook.labels" . | nindent 4 }}
+    {{- with .Values.webhook.metrics.podMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.webhook.metrics.podMonitor.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      scheme: http
+      interval: {{ .Values.webhook.metrics.podMonitor.interval }}
+      {{- with .Values.webhook.metrics.podMonitor.scrapeTimeout }}
+      scrapeTimeout: {{ . }}
+      {{- end }}
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+  selector:
+    matchLabels:
+      {{- include "kube-resource-updater.webhook.selectorLabels" . | nindent 6 }}
+{{- end }}

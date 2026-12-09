@@ -46,7 +46,7 @@ run, build the diff, push the branch, then crash on MR-open with a 401.
 {{- if not (has $writebackMode (list "gitops" "direct")) }}
 {{- fail (printf "config.writebackMode = %q is not a valid mode. Allowed values: 'gitops' (commit CRs to git), 'direct' (apply CRs to the cluster API)." $writebackMode) }}
 {{- end }}
-{{- if and .Values.cronjob.enabled (eq $writebackMode "gitops") (eq (toString (.Values.config.createMr | default false)) "true") (not .Values.git.token) (not .Values.git.existingSecret) (not .Values.gitlab.token) (not .Values.gitlab.existingSecret) (not $hasAppAuth) }}
+{{- if and .Values.cronjob.enabled (eq $writebackMode "gitops") (include "kube-resource-updater.bool" .Values.config.createMr) (not .Values.git.token) (not .Values.git.existingSecret) (not .Values.gitlab.token) (not .Values.gitlab.existingSecret) (not $hasAppAuth) }}
 {{- fail "config.createMr=true but no git credentials are set — the MR-open call will get 401 mid-sync. Set a token via git.token, git.existingSecret, gitlab.token, or gitlab.existingSecret; OR configure GitHub App auth (git.appId + git.installationId + git.appPrivateKeySecret); or set config.createMr=false to push direct." }}
 {{- end }}
 
@@ -311,4 +311,119 @@ syntactically; runtime `Config.validate` rejects them; we mirror here.
       {{- fail (printf "config.%s = %q is a zero-length Prometheus window — every query returns no data, sync would write floor-only CRs everywhere. Set a real window (e.g. '3d' for request, '7d' for limit)." $name $val) }}
     {{- end }}
   {{- end }}
+{{- end }}
+
+{{- /*
+Prometheus credentials come from an existing Secret only. A *Key without the
+Secret name would render a secretKeyRef pointing nowhere; bearer + basic is
+ambiguous; a basic-auth username needs its password.
+*/}}
+{{- with .Values.prometheus }}
+{{- if and (or .bearerTokenKey .basicAuthUsernameKey .basicAuthPasswordKey .headersKey) (not .existingSecret) }}
+{{- fail "prometheus.*Key is set but prometheus.existingSecret is empty — credentials are read from an existing Secret only; set prometheus.existingSecret." }}
+{{- end }}
+{{- if and .bearerTokenKey (or .basicAuthUsernameKey .basicAuthPasswordKey) }}
+{{- fail "prometheus.bearerTokenKey and prometheus.basicAuth*Key are both set — pick one auth scheme." }}
+{{- end }}
+{{- if and (.basicAuthUsernameKey) (not .basicAuthPasswordKey) }}
+{{- fail "prometheus.basicAuthUsernameKey is set without prometheus.basicAuthPasswordKey — basic auth needs both." }}
+{{- end }}
+{{- if and (.basicAuthPasswordKey) (not .basicAuthUsernameKey) }}
+{{- fail "prometheus.basicAuthPasswordKey is set without prometheus.basicAuthUsernameKey — basic auth needs both." }}
+{{- end }}
+{{- end }}
+
+{{- /*
+Webhook TLS mode. `existingSecret` needs the Secret name and the CA that signed
+its cert (apiserver would otherwise fail the handshake silently — failurePolicy
+Ignore admits pods unpatched). `self` must not carry the existingSecret-only
+values, which would be ignored without a word.
+*/}}
+{{- if .Values.webhook.enabled }}
+{{- $tlsMode := include "kube-resource-updater.webhook.tlsMode" . }}
+{{- $tls := .Values.webhook.tls | default dict }}
+{{- if not (has $tlsMode (list "self" "existingSecret")) }}
+{{- fail (printf "webhook.tls.mode = %q is not valid. Allowed values: 'self' (in-process cert reconciler) or 'existingSecret' (operator-provided kubernetes.io/tls Secret)." $tlsMode) }}
+{{- end }}
+{{- if eq $tlsMode "existingSecret" }}
+{{- if not $tls.secretName }}
+{{- fail "webhook.tls.mode=existingSecret requires webhook.tls.secretName — the kubernetes.io/tls Secret (tls.crt + tls.key) to mount, e.g. produced by a certificate controller." }}
+{{- end }}
+{{- if not $tls.caBundle }}
+{{- fail "webhook.tls.mode=existingSecret requires webhook.tls.caBundle — the base64-encoded PEM of the CA that signed the serving cert; without it the apiserver cannot verify the webhook." }}
+{{- end }}
+{{- if not (contains "-----BEGIN CERTIFICATE-----" (b64dec $tls.caBundle)) }}
+{{- fail "webhook.tls.caBundle is not a base64-encoded PEM certificate (expected base64 of text starting with -----BEGIN CERTIFICATE-----)." }}
+{{- end }}
+{{- else }}
+{{- if or $tls.secretName $tls.caBundle }}
+{{- fail "webhook.tls.secretName / webhook.tls.caBundle only apply with webhook.tls.mode=existingSecret; in mode 'self' the in-process reconciler owns the Secret and the caBundle. Set the mode or remove them." }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- /*
+Observability: contradictory or ambiguous toggle combinations fail at install
+time rather than producing a monitor that silently scrapes twice or a header
+the SDK cannot read.
+*/}}
+{{- if and .Values.observability.otel.headers .Values.observability.otel.headersSecret.name }}
+  {{- fail "observability.otel.headers and observability.otel.headersSecret.name are both set — pick one: OTEL_EXPORTER_OTLP_HEADERS has a single source." }}
+{{- end }}
+{{- if and .Values.webhook.enabled .Values.webhook.metrics.podMonitor.enabled .Values.webhook.metrics.serviceMonitor.enabled }}
+  {{- fail "webhook.metrics.podMonitor.enabled and webhook.metrics.serviceMonitor.enabled are both true — each would scrape every webhook pod, doubling the series. Enable one." }}
+{{- end }}
+{{- if and .Values.observability.pushgateway.url (not (regexMatch "^https?://" .Values.observability.pushgateway.url)) }}
+  {{- fail (printf "observability.pushgateway.url = %q must start with http:// or https://" .Values.observability.pushgateway.url) }}
+{{- end }}
+{{- if and .Values.observability.otel.endpoint (not (regexMatch "^https?://" .Values.observability.otel.endpoint)) }}
+  {{- fail (printf "observability.otel.endpoint = %q must start with http:// or https:// (OTLP over HTTP; typically port 4318)." .Values.observability.otel.endpoint) }}
+{{- end }}
+{{- /* Grouping labels travel as a comma-separated `k=v` list in an environment variable. */}}
+{{- range $k, $v := (merge (dict "cluster" (.Values.observability.pushgateway.cluster | default "")) .Values.observability.pushgateway.grouping) }}
+  {{- if or (contains "," (toString $v)) (contains "=" (toString $v)) (contains "," $k) (contains "=" $k) }}
+    {{- fail (printf "observability.pushgateway grouping label %q=%q contains a comma or '=': the grouping travels as a comma-separated k=v list. Use a value without either." $k (toString $v)) }}
+  {{- end }}
+{{- end }}
+
+{{- /*
+HPA-aware rightsizing. hpaMode / hpaAdapters are checked here (the schema
+cannot know the adapter table); the runtime Config.validate mirrors all of
+it for hand-edited ConfigMap drift.
+*/}}
+{{- if and .Values.webhook.hpa.enabled (not .Values.webhook.enabled) }}
+{{- fail "webhook.hpa.enabled=true needs webhook.enabled=true — the autoscaler target mutation is served by the webhook Deployment." }}
+{{- end }}
+{{- $hpaTable := include "kube-resource-updater.hpa.adapters" . | fromYaml }}
+{{- range (include "kube-resource-updater.hpa.adapterIds" . | fromYamlArray) }}
+{{- if not (hasKey $hpaTable .) }}
+{{- fail (printf "config.hpaAdapters contains %q, which is not a known scaler adapter. Known: %s." . (keys $hpaTable | sortAlpha | join ", ")) }}
+{{- end }}
+{{- end }}
+{{- /* Bounds are only checked when HPA handling is on — same rule as Config.validate. */}}
+{{- if ne (.Values.config.hpaMode | default "ignore") "ignore" }}
+{{- $hmin := .Values.config.hpaTargetMin | default 50 | int }}
+{{- $hmax := .Values.config.hpaTargetMax | default 90 | int }}
+{{- if or (lt $hmin 1) (gt $hmin 100) }}
+{{- fail (printf "config.hpaTargetMin = %v is out of range [1, 100]" .Values.config.hpaTargetMin) }}
+{{- end }}
+{{- if or (lt $hmax 1) (gt $hmax 100) }}
+{{- fail (printf "config.hpaTargetMax = %v is out of range [1, 100]" .Values.config.hpaTargetMax) }}
+{{- end }}
+{{- if gt $hmin $hmax }}
+{{- fail (printf "config.hpaTargetMin (%v) > config.hpaTargetMax (%v) — no autoscaler target would ever be in bounds." .Values.config.hpaTargetMin .Values.config.hpaTargetMax) }}
+{{- end }}
+{{- if lt ((.Values.config.hpaAnchorRetentionHours | default 168) | float64) 0.0 }}
+{{- fail (printf "config.hpaAnchorRetentionHours = %v is negative — use 0 for no grace window." .Values.config.hpaAnchorRetentionHours) }}
+{{- end }}
+{{- $hrd := (.Values.config.hpaRequestDeadbandPercent | default 2) | float64 }}
+{{- if or (lt $hrd 0.0) (gt $hrd 100.0) }}
+{{- fail (printf "config.hpaRequestDeadbandPercent = %v is out of range [0, 100] — use 0 to always follow the step's request move." .Values.config.hpaRequestDeadbandPercent) }}
+{{- end }}
+{{- if lt ((.Values.config.hpaTargetDeadband | default 2) | int) 0 }}
+{{- fail (printf "config.hpaTargetDeadband = %v is negative — use 0 to always follow the recomputed target." .Values.config.hpaTargetDeadband) }}
+{{- end }}
+{{- if lt ((.Values.config.hpaScalePointHeadroom | default 0.2) | float64) 0.0 }}
+{{- fail (printf "config.hpaScalePointHeadroom = %v is negative — use 0 for no headroom." .Values.config.hpaScalePointHeadroom) }}
+{{- end }}
 {{- end }}

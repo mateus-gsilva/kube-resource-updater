@@ -1,6 +1,12 @@
-{{- if .Values.webhook.enabled -}}
+{{- if .Values.crds.install -}}
 {{- /*
 ResourceOverride CRD — declarative resource overrides applied by the mutation webhook.
+
+Rendered whenever `crds.install` is true (the default), independent of
+`webhook.enabled`: the sync CronJob reads the CRD's resources in every mode
+(live-state baseline, OOM state, direct write-back, dry run), so a CronJob-only
+install needs the CRD too. Set `crds.install: false` when something else owns
+it (another release, a CRD-only chart, kubectl apply).
 
 Schema design notes:
   - Cluster-scoped CRD, namespace-scoped resource. Each CR lives in the namespace
@@ -82,6 +88,50 @@ spec:
                       additionalProperties:
                         type: string
                       minProperties: 1
+                hpa:
+                  type: object
+                  description: |
+                    Optional. The autoscaler the tool sized this workload around, and the
+                    target utilization it decided for each cpu / memory metric. When the
+                    webhook's autoscaler mutation is on (webhook.hpa.enabled), the named
+                    object's targets are rewritten from this at admission. Written by the
+                    sync; the webhook only reads it.
+                  required: [ref, metrics]
+                  properties:
+                    ref:
+                      type: object
+                      required: [kind, name]
+                      properties:
+                        apiVersion:
+                          type: string
+                          maxLength: 63
+                        kind:
+                          type: string
+                          minLength: 1
+                          maxLength: 63
+                          description: HorizontalPodAutoscaler, or the kind a scaler adapter handles.
+                        name:
+                          type: string
+                          minLength: 1
+                          maxLength: 253
+                    metrics:
+                      type: array
+                      maxItems: 16
+                      x-kubernetes-list-type: atomic
+                      items:
+                        type: object
+                        required: [resource, averageUtilization]
+                        properties:
+                          resource:
+                            type: string
+                            enum: [cpu, memory]
+                          averageUtilization:
+                            type: integer
+                            minimum: 1
+                          container:
+                            type: string
+                            maxLength: 63
+                            description: Set for a container-scoped metric; absent = the pod-level metric.
                 containers:
                   type: array
                   minItems: 1

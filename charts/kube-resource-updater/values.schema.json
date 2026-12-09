@@ -103,6 +103,25 @@
         "emitCpuLimits": { "type": ["boolean", "string"] },
         "maxChangePercent": { "type": ["string", "number"] },
         "cooldownHours": { "type": ["string", "number"] },
+        "cpuGoal": { "type": "string", "enum": ["", "none", "savings", "balanced", "reliability"] },
+        "memGoal": { "type": "string", "enum": ["", "none", "savings", "balanced", "reliability"] },
+        "minCpuChangeM": { "type": ["string", "number"] },
+        "minCpuChangePercent": { "type": ["string", "number"] },
+        "minMemoryChangeMi": { "type": ["string", "number"] },
+        "minMemoryChangePercent": { "type": ["string", "number"] },
+        "limitPolicy": { "type": "string", "enum": ["compute", "raiseLimitsIfNeeded", "keepLimits"] },
+        "cpuLimitPolicy": { "type": "string", "enum": ["", "compute", "raiseLimitsIfNeeded", "keepLimits"] },
+        "memoryLimitPolicy": { "type": "string", "enum": ["", "compute", "raiseLimitsIfNeeded", "keepLimits"] },
+        "limitRaiseRatio": { "type": ["string", "number"] },
+        "hpaMode": { "type": "string", "enum": ["adjust", "preserve", "preserveUnlessUnderProvisioned", "ignore"] },
+        "hpaTargetMin": { "type": ["string", "number"] },
+        "hpaTargetMax": { "type": ["string", "number"] },
+        "hpaSkipScaledResources": { "type": ["boolean", "string"] },
+        "hpaScalePointHeadroom": { "type": ["string", "number"] },
+        "hpaTargetDeadband": { "type": ["string", "number"] },
+        "hpaRequestDeadbandPercent": { "type": ["string", "number"] },
+        "hpaAnchorRetentionHours": { "type": ["string", "number"] },
+        "hpaAdapters": { "type": ["array", "string"], "items": { "type": "string" } },
         "oomDetectionEnabled": { "type": ["boolean", "string"] },
         "oomBumpFactor": { "type": ["string", "number"] },
         "oomFloorEnabled": { "type": ["boolean", "string"] },
@@ -110,6 +129,9 @@
         "maxRestartsInWindow": { "type": ["string", "number"] },
         "minSampleCoverage": { "type": ["string", "number"] },
         "skipContainers": { "type": "string" },
+        "includeNamespaces": { "type": "array", "items": { "type": "string" } },
+        "excludeNamespaces": { "type": "array", "items": { "type": "string" } },
+        "defaultEnabled": { "type": "boolean" },
         "crWriteback": {
           "type": "object",
           "properties": {
@@ -119,6 +141,11 @@
           }
         },
         "prometheusUrl": { "type": "string" },
+        "prometheusHeaders": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "prometheusSanityQuery": { "type": "string" },
         "gitlabUsername": { "type": "string" },
         "mr": {
           "type": "object",
@@ -150,6 +177,16 @@
       }
     },
 
+    "prometheus": {
+      "type": "object",
+      "properties": {
+        "existingSecret": { "type": "string" },
+        "bearerTokenKey": { "type": "string" },
+        "basicAuthUsernameKey": { "type": "string" },
+        "basicAuthPasswordKey": { "type": "string" },
+        "headersKey": { "type": "string" }
+      }
+    },
     "gitlab": {
       "type": "object",
       "properties": {
@@ -173,7 +210,8 @@
     "rbac": {
       "type": "object",
       "properties": {
-        "create": { "type": "boolean" }
+        "create": { "type": "boolean" },
+        "autoscalerRead": { "type": "boolean" }
       }
     },
 
@@ -250,6 +288,13 @@
 
     "resources": { "type": "object" },
 
+    "crds": {
+      "type": "object",
+      "properties": {
+        "install": { "type": "boolean" }
+      }
+    },
+
     "webhook": {
       "type": "object",
       "properties": {
@@ -264,9 +309,24 @@
         "sideEffects": { "type": "string" },
         "resources": { "type": "object" },
         "caBundle": { "type": "string" },
+        "tls": {
+          "type": "object",
+          "properties": {
+            "mode": { "type": "string", "enum": ["self", "existingSecret"] },
+            "secretName": { "type": "string" },
+            "caBundle": { "type": "string" },
+            "reloadIntervalSeconds": { "type": "integer", "minimum": 1 }
+          }
+        },
         "namespaceSelector": { "type": "object" },
         "objectSelector": { "type": "object" },
         "validating": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" }
+          }
+        },
+        "hpa": {
           "type": "object",
           "properties": {
             "enabled": { "type": "boolean" }
@@ -298,7 +358,20 @@
                 "enabled": { "type": "boolean" },
                 "namespace": { "type": "string" },
                 "interval": { "type": "string" },
-                "labels": { "type": "object" }
+                "scrapeTimeout": { "type": "string" },
+                "labels": { "type": "object" },
+                "annotations": { "type": "object" }
+              }
+            },
+            "podMonitor": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "namespace": { "type": "string" },
+                "interval": { "type": "string" },
+                "scrapeTimeout": { "type": "string" },
+                "labels": { "type": "object" },
+                "annotations": { "type": "object" }
               }
             },
             "prometheusRule": {
@@ -306,7 +379,8 @@
               "properties": {
                 "enabled": { "type": "boolean" },
                 "namespace": { "type": "string" },
-                "labels": { "type": "object" }
+                "labels": { "type": "object" },
+                "annotations": { "type": "object" }
               }
             }
           }
@@ -321,6 +395,76 @@
         "nodeSelector": { "type": "object" },
         "tolerations": { "type": "array" },
         "affinity": { "type": "object" }
+      }
+    },
+
+    "observability": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "otel": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "endpoint": { "type": "string" },
+            "serviceName": { "type": "string" },
+            "resourceAttributes": { "type": "object" },
+            "traces": { "type": "object", "additionalProperties": false, "properties": { "enabled": { "type": "boolean" } } },
+            "metrics": { "type": "object", "additionalProperties": false, "properties": { "enabled": { "type": "boolean" } } },
+            "tracesSampler": { "type": "string" },
+            "tracesSamplerArg": { "type": ["string", "number"] },
+            "timeoutMs": { "type": ["string", "integer"] },
+            "headers": { "type": "object" },
+            "headersSecret": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "name": { "type": "string" }, "key": { "type": "string" } }
+            }
+          }
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "perContainer": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "maxSeries": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        },
+        "pushgateway": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": { "type": "string" },
+            "job": { "type": "string" },
+            "cluster": { "type": "string" },
+            "grouping": { "type": "object" },
+            "timeoutSeconds": { "type": "number" },
+            "existingSecret": { "type": "string" },
+            "usernameKey": { "type": "string" },
+            "passwordKey": { "type": "string" }
+          }
+        },
+        "decisionRecords": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": { "enabled": { "type": "boolean" } }
+        },
+        "dashboard": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "namespace": { "type": "string" },
+            "labels": { "type": "object" },
+            "annotations": { "type": "object" }
+          }
+        }
       }
     },
 

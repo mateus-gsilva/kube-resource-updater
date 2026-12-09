@@ -271,3 +271,203 @@ and dials the apiserver to patch the MWC/VWC caBundle. The Secret name
 and DNS SANs are computed inside the Python code from `POD_NAMESPACE`
 + the webhook fullname helper, not from chart templates.
 */}}
+
+{{/*
+Boolean normaliser: renders "true" or nothing, so `{{ if include "kube-resource-updater.bool" X }}`
+branches the way the Python side parses the same value (`1` / `true` / `yes`, any case).
+A bare `{{ if "false" }}` is truthy for a string, which is what `--set-string` and
+quoted values produce, so every chart branch on a config boolean goes through this.
+*/}}
+{{- define "kube-resource-updater.bool" -}}
+{{- if kindIs "string" . -}}
+{{- if has (lower (trim .)) (list "1" "true" "yes") -}}true{{- end -}}
+{{- else if . -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Webhook TLS mode: "self" (in-process cert reconciler, default) or
+"existingSecret" (operator-provided kubernetes.io/tls Secret + chart caBundle).
+*/}}
+{{- define "kube-resource-updater.webhook.tlsMode" -}}
+{{- (.Values.webhook.tls | default dict).mode | default "self" -}}
+{{- end }}
+
+{{/*
+caBundle the webhook configurations carry. In existingSecret mode it is
+webhook.tls.caBundle; in self mode only the legacy webhook.caBundle (empty by
+default, so the in-process reconciler owns the field).
+*/}}
+{{- define "kube-resource-updater.webhook.caBundle" -}}
+{{- if eq (include "kube-resource-updater.webhook.tlsMode" .) "existingSecret" -}}
+{{- (.Values.webhook.tls).caBundle | default "" -}}
+{{- else -}}
+{{- .Values.webhook.caBundle | default "" -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Observability environment for one component. Call with
+  (dict "ctx" . "component" "sync")   or   (dict "ctx" . "component" "webhook")
+Emits container `env` list items (no indentation context: pipe through nindent),
+or nothing at all when no signal is configured — so a default install carries
+no OTEL_* / KRU_* variable.
+
+OpenTelemetry uses the standard OTEL_* contract; the OTLP exporter in the image
+is HTTP/protobuf only. Sync-only switches (Pushgateway, per-container gauges,
+decision records) are never rendered for the webhook.
+*/}}
+{{- define "kube-resource-updater.observability.env" -}}
+{{- $o := .ctx.Values.observability -}}
+{{- $otel := $o.otel -}}
+{{- if $otel.endpoint }}
+- name: OBS_POD_NAMESPACE
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.namespace
+- name: OTEL_EXPORTER_OTLP_ENDPOINT
+  value: {{ $otel.endpoint | quote }}
+- name: OTEL_EXPORTER_OTLP_PROTOCOL
+  value: http/protobuf
+{{- with $otel.serviceName }}
+- name: OTEL_SERVICE_NAME
+  value: {{ . | quote }}
+{{- end }}
+{{- $attrs := list (printf "service.version=%s" (.ctx.Chart.AppVersion | default "")) "k8s.namespace.name=$(OBS_POD_NAMESPACE)" }}
+{{- range $k := keys ($otel.resourceAttributes | default dict) | sortAlpha }}
+{{- $attrs = append $attrs (printf "%s=%v" $k (index $otel.resourceAttributes $k)) }}
+{{- end }}
+- name: OTEL_RESOURCE_ATTRIBUTES
+  value: {{ join "," $attrs | quote }}
+{{- if not $otel.traces.enabled }}
+- name: OTEL_TRACES_EXPORTER
+  value: none
+{{- end }}
+{{- if not $otel.metrics.enabled }}
+- name: OTEL_METRICS_EXPORTER
+  value: none
+{{- end }}
+{{- with $otel.tracesSampler }}
+- name: OTEL_TRACES_SAMPLER
+  value: {{ . | quote }}
+{{- end }}
+{{- with $otel.tracesSamplerArg }}
+- name: OTEL_TRACES_SAMPLER_ARG
+  value: {{ . | quote }}
+{{- end }}
+{{- with $otel.timeoutMs }}
+- name: OTEL_EXPORTER_OTLP_TIMEOUT
+  value: {{ . | quote }}
+{{- end }}
+{{- if $otel.headersSecret.name }}
+- name: OTEL_EXPORTER_OTLP_HEADERS
+  valueFrom:
+    secretKeyRef:
+      name: {{ $otel.headersSecret.name | quote }}
+      key: {{ $otel.headersSecret.key | default "headers" | quote }}
+{{- else if $otel.headers }}
+{{- $hs := list }}
+{{- range $k := keys $otel.headers | sortAlpha }}
+{{- $hs = append $hs (printf "%s=%v" $k (index $otel.headers $k)) }}
+{{- end }}
+- name: OTEL_EXPORTER_OTLP_HEADERS
+  value: {{ join "," $hs | quote }}
+{{- end }}
+{{- end }}
+{{- if eq .component "sync" }}
+{{- with $o.pushgateway }}
+{{- if .url }}
+- name: KRU_PUSHGATEWAY_URL
+  value: {{ .url | quote }}
+- name: KRU_PUSHGATEWAY_JOB
+  value: {{ .job | default "kube-resource-updater" | quote }}
+- name: KRU_PUSHGATEWAY_TIMEOUT_SECONDS
+  value: {{ .timeoutSeconds | default 5 | quote }}
+{{- /*
+Grouping key of the run's group on the gateway. Always release name + release
+namespace, so two installs (or two clusters pushing to one gateway) never replace
+each other's metrics; `cluster` and free-form `grouping` labels are added on top.
+`release_namespace` (not `namespace`): a grouping label may not clash with a
+metric label, and the sync's metrics have a `namespace` label.
+*/ -}}
+{{- $g := dict "release" $.ctx.Release.Name "release_namespace" $.ctx.Release.Namespace }}
+{{- with .cluster }}{{- $_ := set $g "cluster" . }}{{- end }}
+{{- range $k, $v := .grouping }}{{- $_ := set $g $k $v }}{{- end }}
+{{- $gs := list }}
+{{- range $k := keys $g | sortAlpha }}
+{{- $gs = append $gs (printf "%s=%v" $k (index $g $k)) }}
+{{- end }}
+- name: KRU_PUSHGATEWAY_GROUPING
+  value: {{ join "," $gs | quote }}
+{{- if .existingSecret }}
+- name: KRU_PUSHGATEWAY_USERNAME
+  valueFrom:
+    secretKeyRef:
+      name: {{ .existingSecret | quote }}
+      key: {{ .usernameKey | default "username" | quote }}
+- name: KRU_PUSHGATEWAY_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ .existingSecret | quote }}
+      key: {{ .passwordKey | default "password" | quote }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if $o.metrics.perContainer.enabled }}
+- name: KRU_METRICS_PER_CONTAINER
+  value: "true"
+- name: KRU_METRICS_PER_CONTAINER_MAX
+  value: {{ ternary 2000 ($o.metrics.perContainer.maxSeries | int) (kindIs "invalid" $o.metrics.perContainer.maxSeries) | quote }}
+{{- end }}
+{{- if $o.decisionRecords.enabled }}
+- name: KRU_DECISION_RECORDS
+  value: "true"
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+Optional scaler adapters (src/hpa_adapters.py): id -> the API resource the
+adapter reads (sync RBAC) and the webhook intercepts. Nothing here is on by
+default; `config.hpaAdapters` lists the ids to enable. Add a scaler by adding
+an entry here and an adapter in the code.
+*/}}
+{{- define "kube-resource-updater.hpa.adapters" -}}
+keda:
+  group: keda.sh
+  version: v1alpha1
+  resource: scaledobjects
+{{- end }}
+
+{{/*
+`config.hpaAdapters` as a YAML list of lower-cased ids. Accepts a list or a
+comma-separated string, like the runtime (`config.py` parses both).
+*/}}
+{{- define "kube-resource-updater.hpa.adapterIds" -}}
+{{- $raw := (.Values.config).hpaAdapters | default list -}}
+{{- $ids := list -}}
+{{- if kindIs "string" $raw -}}
+{{- $raw = splitList "," $raw -}}
+{{- end -}}
+{{- range $raw -}}
+{{- $id := . | toString | trim | lower -}}
+{{- if $id -}}
+{{- $ids = append $ids $id -}}
+{{- end -}}
+{{- end -}}
+{{- $ids | toYaml -}}
+{{- end }}
+
+{{/*
+The enabled adapters as a YAML list of {id, group, version, resource}.
+*/}}
+{{- define "kube-resource-updater.hpa.enabledAdapters" -}}
+{{- $table := include "kube-resource-updater.hpa.adapters" . | fromYaml -}}
+{{- $out := list -}}
+{{- range (include "kube-resource-updater.hpa.adapterIds" . | fromYamlArray) -}}
+{{- $spec := get $table . -}}
+{{- if $spec -}}
+{{- $out = append $out (merge (dict "id" .) $spec) -}}
+{{- end -}}
+{{- end -}}
+{{- $out | toYaml -}}
+{{- end }}
