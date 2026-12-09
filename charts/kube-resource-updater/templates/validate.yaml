@@ -331,3 +331,9 @@ the SDK cannot read.
 {{- if and .Values.observability.otel.endpoint (not (regexMatch "^https?://" .Values.observability.otel.endpoint)) }}
   {{- fail (printf "observability.otel.endpoint = %q must start with http:// or https:// (OTLP over HTTP; typically port 4318)." .Values.observability.otel.endpoint) }}
 {{- end }}
+{{- /* Grouping labels travel as a comma-separated `k=v` list in an environment variable. */}}
+{{- range $k, $v := (merge (dict "cluster" (.Values.observability.pushgateway.cluster | default "")) .Values.observability.pushgateway.grouping) }}
+  {{- if or (contains "," (toString $v)) (contains "=" (toString $v)) (contains "," $k) (contains "=" $k) }}
+    {{- fail (printf "observability.pushgateway grouping label %q=%q contains a comma or '=': the grouping travels as a comma-separated k=v list. Use a value without either." $k (toString $v)) }}
+  {{- end }}
+{{- end }}

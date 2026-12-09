@@ -1437,7 +1437,7 @@ def _render(helm, extra="", show=None):
     base = ("config.crWriteback.repoUrl=https://github.com/acme/gitops.git,config.crWriteback.path=overrides,"
             "config.prometheusUrl=http://prom:9090,config.gitProvider=github,config.createMr=false,"
             "webhook.enabled=true")
-    cmd = [helm, "template", "kru", _CHART, "--set", base + ("," + extra if extra else "")]
+    cmd = [helm, "template", "kru", _CHART, "--namespace", "default", "--set", base + ("," + extra if extra else "")]
     if show:
         cmd += ["--show-only", show]
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -1531,7 +1531,8 @@ def section_chart_observability() -> None:
     env = _envs(cj)
     _check("[chart-obs] pushgateway url/job", (env.get("KRU_PUSHGATEWAY_URL"), env.get("KRU_PUSHGATEWAY_JOB")),
            ("http://pgw:9091", "kru"))
-    _check("[chart-obs] pushgateway grouping rendered as k=v", env.get("KRU_PUSHGATEWAY_GROUPING"), "cluster=c1")
+    _check("[chart-obs] pushgateway grouping: release + namespace by default, user labels merged, sorted",
+           env.get("KRU_PUSHGATEWAY_GROUPING"), "cluster=c1,release=kru,release_namespace=default")
     _check("[chart-obs] per-container gauges switch + cap",
            (env.get("KRU_METRICS_PER_CONTAINER"), env.get("KRU_METRICS_PER_CONTAINER_MAX")), ("true", "500"))
     _check("[chart-obs] decision records switch", env.get("KRU_DECISION_RECORDS"), "true")
@@ -1971,6 +1972,32 @@ def section_fix_flush_budget_and_span_tree() -> None:
     _reset_telemetry()
 
 
+def section_fix_chart_grouping_and_zero() -> None:
+    _section("fix — Pushgateway grouping defaults per install; maxSeries 0 renders 0")
+    helm = _helm()
+    if not helm or not os.path.isdir(_CHART):
+        print(f"  [{_SKIP}] helm or chart dir unavailable")
+        return
+    try:
+        import yaml  # noqa: F401
+    except ImportError:
+        return
+    rc, cj = _render(helm, "observability.pushgateway.url=http://pgw:9091", "templates/cronjob.yaml")
+    _check("[chart-grp] default grouping = release name + release namespace (two installs cannot collide)",
+           _envs(cj).get("KRU_PUSHGATEWAY_GROUPING"), "release=kru,release_namespace=default")
+    rc, cj = _render(helm, "observability.pushgateway.url=http://pgw:9091,observability.pushgateway.cluster=prod-1",
+                     "templates/cronjob.yaml")
+    _check("[chart-grp] optional cluster label (two clusters cannot collide)",
+           _envs(cj).get("KRU_PUSHGATEWAY_GROUPING"), "cluster=prod-1,release=kru,release_namespace=default")
+    for bad in ("observability.pushgateway.grouping.team=a\\,b", "observability.pushgateway.cluster=a\\,b"):
+        rc, out = _render(helm, f"observability.pushgateway.url=http://pgw:9091,{bad}")
+        _check(f"[chart-grp] a comma in a grouping value is rejected ({bad.split('.')[-1].split('=')[0]})",
+               rc != 0 and "comma" in out, True)
+    rc, cj = _render(helm, "observability.metrics.perContainer.enabled=true,observability.metrics.perContainer.maxSeries=0",
+                     "templates/cronjob.yaml")
+    _check("[chart-grp] maxSeries: 0 renders 0, not the default", _envs(cj).get("KRU_METRICS_PER_CONTAINER_MAX"), "0")
+
+
 def run() -> int:
     """Run every observability section; returns the failure count."""
     section_telemetry_settings()
@@ -1993,6 +2020,7 @@ def run() -> int:
     section_fix_token_never_reaches_telemetry()
     section_fix_pushgateway_semantics()
     section_fix_flush_budget_and_span_tree()
+    section_fix_chart_grouping_and_zero()
     return _failures
 
 

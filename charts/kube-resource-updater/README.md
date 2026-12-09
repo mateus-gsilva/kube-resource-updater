@@ -356,7 +356,8 @@ Metrics, traces and decision logs; all optional and off by default. See [docs/re
 | `observability.metrics.perContainer.maxSeries` | Hard cap on containers published per run (the rest are dropped with a warning) | `2000` |
 | `observability.pushgateway.url` | Sync: Pushgateway to push the run's metrics to at the end (e.g. `http://pushgateway:9091`). Empty = no push. Uses the add (POST) protocol so a failed run keeps the last-success timestamp. | `""` |
 | `observability.pushgateway.job` | Pushgateway `job` label | `"kube-resource-updater"` |
-| `observability.pushgateway.grouping` | Extra grouping labels (map), e.g. `cluster: prod-1`. Give each cluster its own grouping so runs do not overwrite each other. | `{}` |
+| `observability.pushgateway.cluster` | Value of an extra `cluster` grouping label. Set it when several clusters push to one gateway. | `""` |
+| `observability.pushgateway.grouping` | Extra grouping labels (map). The chart always groups by `release` (release name) and `release_namespace`, so two installs never replace each other's run; values must not contain commas or `=`. | `{}` |
 | `observability.pushgateway.timeoutSeconds` | Push timeout; a down gateway never fails the sync | `5` |
 | `observability.pushgateway.existingSecret` | Secret with basic-auth credentials for the gateway (keys usernameKey / passwordKey). Empty = no auth. | `""` |
 | `observability.pushgateway.usernameKey` | Key of the username in existingSecret | `"username"` |

@@ -382,6 +382,7 @@
           "properties": {
             "url": { "type": "string" },
             "job": { "type": "string" },
+            "cluster": { "type": "string" },
             "grouping": { "type": "object" },
             "timeoutSeconds": { "type": "number" },
             "existingSecret": { "type": "string" },

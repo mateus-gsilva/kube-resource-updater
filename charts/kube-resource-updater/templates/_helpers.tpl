@@ -349,14 +349,22 @@ decision records) are never rendered for the webhook.
   value: {{ .job | default "kube-resource-updater" | quote }}
 - name: KRU_PUSHGATEWAY_TIMEOUT_SECONDS
   value: {{ .timeoutSeconds | default 5 | quote }}
-{{- if .grouping }}
+{{- /*
+Grouping key of the run's group on the gateway. Always release name + release
+namespace, so two installs (or two clusters pushing to one gateway) never replace
+each other's metrics; `cluster` and free-form `grouping` labels are added on top.
+`release_namespace` (not `namespace`): a grouping label may not clash with a
+metric label, and the sync's metrics have a `namespace` label.
+*/ -}}
+{{- $g := dict "release" $.ctx.Release.Name "release_namespace" $.ctx.Release.Namespace }}
+{{- with .cluster }}{{- $_ := set $g "cluster" . }}{{- end }}
+{{- range $k, $v := .grouping }}{{- $_ := set $g $k $v }}{{- end }}
 {{- $gs := list }}
-{{- range $k := keys .grouping | sortAlpha }}
-{{- $gs = append $gs (printf "%s=%v" $k (index $o.pushgateway.grouping $k)) }}
+{{- range $k := keys $g | sortAlpha }}
+{{- $gs = append $gs (printf "%s=%v" $k (index $g $k)) }}
 {{- end }}
 - name: KRU_PUSHGATEWAY_GROUPING
   value: {{ join "," $gs | quote }}
-{{- end }}
 {{- if .existingSecret }}
 - name: KRU_PUSHGATEWAY_USERNAME
   valueFrom:
@@ -375,7 +383,7 @@ decision records) are never rendered for the webhook.
 - name: KRU_METRICS_PER_CONTAINER
   value: "true"
 - name: KRU_METRICS_PER_CONTAINER_MAX
-  value: {{ $o.metrics.perContainer.maxSeries | default 2000 | quote }}
+  value: {{ ternary 2000 ($o.metrics.perContainer.maxSeries | int) (kindIs "invalid" $o.metrics.perContainer.maxSeries) | quote }}
 {{- end }}
 {{- if $o.decisionRecords.enabled }}
 - name: KRU_DECISION_RECORDS

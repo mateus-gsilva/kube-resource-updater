@@ -902,7 +902,9 @@ observability:
     url: ""
     ## @param observability.pushgateway.job Pushgateway `job` label
     job: kube-resource-updater
-    ## @param observability.pushgateway.grouping Extra grouping labels (map), e.g. `cluster: prod-1`. Give each cluster its own grouping so runs do not overwrite each other.
+    ## @param observability.pushgateway.cluster Value of an extra `cluster` grouping label. Set it when several clusters push to one gateway.
+    cluster: ""
+    ## @param observability.pushgateway.grouping Extra grouping labels (map). The chart always groups by `release` (release name) and `release_namespace`, so two installs never replace each other's run; values must not contain commas or `=`.
     grouping: {}
     ## @param observability.pushgateway.timeoutSeconds Push timeout; a down gateway never fails the sync
     timeoutSeconds: 5
