@@ -635,6 +635,7 @@ def cmd_webhook(args: argparse.Namespace) -> int:
         auto_rollout_timeout = int(os.environ.get("WEBHOOK_AUTO_ROLLOUT_TIMEOUT_SECONDS", "600"))
     except ValueError:
         auto_rollout_timeout = 600
+    hpa_enabled = os.environ.get("WEBHOOK_HPA_ENABLED", "false").lower() in ("1", "true", "yes")
     run_webhook(
         port=args.port,
         cert_dir=args.cert_dir,
@@ -647,6 +648,7 @@ def cmd_webhook(args: argparse.Namespace) -> int:
         auto_rollout_max_concurrent=auto_rollout_max_concurrent,
         auto_rollout_min_interval_seconds=auto_rollout_min_interval,
         auto_rollout_timeout_seconds=auto_rollout_timeout,
+        hpa_enabled=hpa_enabled,
     )
     return 0
 

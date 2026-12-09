@@ -14010,6 +14010,284 @@ def section_hpa_writeback() -> None:
                Config.from_env().hpa_webhook_enabled, True)
 
 
+def _apply_jsonpatch(doc: dict, ops: list[dict]) -> dict:
+    """Minimal RFC 6902 applier (add / replace / remove) for the QA — proves a
+    patch is valid against the object, not merely well-formed."""
+    import copy
+    out = copy.deepcopy(doc)
+    for op in ops:
+        parts = [p.replace("~1", "/").replace("~0", "~") for p in op["path"].split("/")[1:]]
+        node = out
+        for key in parts[:-1]:
+            node = node[int(key)] if isinstance(node, list) else node[key]
+        last = parts[-1]
+        if isinstance(node, list):
+            idx = int(last)
+            if op["op"] == "add":
+                node.insert(idx, op["value"])
+            elif op["op"] == "replace":
+                assert idx < len(node), f"replace past the end: {op['path']}"
+                node[idx] = op["value"]
+            else:
+                del node[idx]
+        elif op["op"] == "replace":
+            assert last in node, f"replace of a missing key: {op['path']}"
+            node[last] = op["value"]
+        elif op["op"] == "add":
+            node[last] = op["value"]
+        else:
+            del node[last]
+    return out
+
+
+def _cr_doc_with_hpa(name="web", ns="acme", kind="HorizontalPodAutoscaler", metrics=None,
+                     ref_name="web"):
+    return {
+        "metadata": {"namespace": ns, "name": name},
+        "spec": {"selector": {"matchLabels": {"app": "web"}},
+                 "containers": [{"name": "app", "requests": {"cpu": "800m"}}],
+                 "hpa": {"ref": {"kind": kind, "name": ref_name},
+                         "metrics": metrics if metrics is not None else [
+                             {"resource": "cpu", "averageUtilization": 88}]}},
+    }
+
+
+def _hpa_v2(name="web", ns="acme", metrics=None, annotations=None):
+    obj = {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+           "metadata": {"name": name, "namespace": ns},
+           "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"},
+                    "minReplicas": 2, "maxReplicas": 10,
+                    "metrics": metrics if metrics is not None else [
+                        {"type": "Resource", "resource": {"name": "cpu", "target": {
+                            "type": "Utilization", "averageUtilization": 70}}}]}}
+    if annotations is not None:
+        obj["metadata"]["annotations"] = annotations
+    return obj
+
+
+def _scaled_obj(name="web", ns="acme", triggers=None, annotations=None):
+    obj = {"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject",
+           "metadata": {"name": name, "namespace": ns},
+           "spec": {"scaleTargetRef": {"name": "web"},
+                    "triggers": triggers if triggers is not None else [
+                        {"type": "cpu", "metricType": "Utilization", "metadata": {"value": "70"}}]}}
+    if annotations is not None:
+        obj["metadata"]["annotations"] = annotations
+    return obj
+
+
+def section_hpa_webhook() -> None:
+    """Webhook side: spec.hpa parsing, the autoscaler lookup, JSONPatch for an
+    HPA / KEDA ScaledObject, and the admission handler with its opt-in flag."""
+    _section("HPA-aware — webhook (CR parse, lookup, JSONPatch, handler, opt-in)")
+
+    import asyncio
+    import json as _json
+    from unittest.mock import AsyncMock
+    from src.webhook_cache import HpaMetricOverride, HpaOverride, ResourceOverrideCache, _parse
+    from src.webhook_hpa import build_hpa_patches
+    from src.webhook_patch import patches_to_jsonpatch
+    from src.webhook_server import _Metrics, _make_mutate_hpa_handler
+
+    # ── CR parsing ──────────────────────────────────────────────────────
+    ro = _parse(_cr_doc_with_hpa())
+    _check("[parse] spec.hpa becomes an HpaOverride",
+           ro.hpa, HpaOverride("HorizontalPodAutoscaler", "web",
+                               (HpaMetricOverride("cpu", 88, None),)))
+    _check("[parse] container-scoped entry keeps its container",
+           _parse(_cr_doc_with_hpa(metrics=[{"resource": "memory", "averageUtilization": 60,
+                                             "container": "app"}])).hpa.metrics,
+           (HpaMetricOverride("memory", 60, "app"),))
+    plain = _cr_doc_with_hpa()
+    del plain["spec"]["hpa"]
+    _check("[parse] a CR without spec.hpa has none (no-op for the webhook)", _parse(plain).hpa, None)
+    with _LogCapture("src.webhook_cache") as cap:
+        bad_kind = _parse(_cr_doc_with_hpa(kind="Deployment"))
+        bad_metrics = _parse(_cr_doc_with_hpa(metrics=[
+            {"resource": "disk", "averageUtilization": 50},
+            {"resource": "cpu", "averageUtilization": "abc"},
+            {"resource": "cpu", "averageUtilization": 0},
+            {"resource": "cpu"}]))
+        partly = _parse(_cr_doc_with_hpa(metrics=[
+            {"resource": "disk", "averageUtilization": 50},
+            {"resource": "cpu", "averageUtilization": 77}]))
+    _check("[parse] unknown autoscaler kind: spec.hpa ignored, the container patching still works",
+           (bad_kind.hpa, len(bad_kind.containers)), (None, 1))
+    _check("[parse] every malformed metric entry dropped -> no hpa", bad_metrics.hpa, None)
+    _check("[parse] a malformed entry does not take its valid siblings down",
+           partly.hpa.metrics, (HpaMetricOverride("cpu", 77, None),))
+    _check("[parse] the problems are logged", "spec.hpa" in cap.text, True)
+
+    # ── lookup ──────────────────────────────────────────────────────────
+    cache = ResourceOverrideCache(MagicMock())
+    cache._apply_event({"type": "ADDED", "object": _cr_doc_with_hpa()})
+    cache._apply_event({"type": "ADDED", "object": _cr_doc_with_hpa(
+        name="so", kind="ScaledObject", ref_name="web-so")})
+    _check("[lookup] by namespace + kind + name",
+           cache.lookup_hpa("acme", "HorizontalPodAutoscaler", "web").metrics[0].average_utilization, 88)
+    _check("[lookup] the ScaledObject ref resolves to its own CR",
+           cache.lookup_hpa("acme", "ScaledObject", "web-so") is not None, True)
+    _check("[lookup] other namespace: none", cache.lookup_hpa("globex", "HorizontalPodAutoscaler", "web"), None)
+    _check("[lookup] other kind: none", cache.lookup_hpa("acme", "ScaledObject", "web"), None)
+    _check("[lookup] other name: none", cache.lookup_hpa("acme", "HorizontalPodAutoscaler", "nope"), None)
+    cache._apply_event({"type": "DELETED", "object": _cr_doc_with_hpa()})
+    _check("[lookup] a deleted CR stops matching",
+           cache.lookup_hpa("acme", "HorizontalPodAutoscaler", "web"), None)
+
+    # ── HPA patch ───────────────────────────────────────────────────────
+    hpa_cr = _parse(_cr_doc_with_hpa()).hpa
+    obj = _hpa_v2(annotations={"team": "x"})
+    ops = patches_to_jsonpatch(build_hpa_patches(obj, hpa_cr, "acme/web"))
+    _check("[patch] Resource/Utilization target replaced in place",
+           ops[0], {"op": "replace", "path": "/spec/metrics/0/resource/target/averageUtilization",
+                    "value": 88})
+    patched = _apply_jsonpatch(obj, ops)
+    _check("[patch] the patch applies cleanly and only the target changed",
+           (patched["spec"]["metrics"][0]["resource"]["target"]["averageUtilization"],
+            patched["spec"]["minReplicas"], patched["spec"]["maxReplicas"]), (88, 2, 10))
+    _check("[patch] the source CR is recorded on the object",
+           patched["metadata"]["annotations"]["kube-resource-updater.applied-from"], "acme/web")
+    _check("[patch] existing annotations are kept", patched["metadata"]["annotations"]["team"], "x")
+    bare = _apply_jsonpatch(_hpa_v2(), patches_to_jsonpatch(build_hpa_patches(_hpa_v2(), hpa_cr, "acme/web")))
+    _check("[patch] an HPA with no annotations at all gets the whole map atomically",
+           bare["metadata"]["annotations"], {"kube-resource-updater.applied-from": "acme/web"})
+    same = _hpa_v2(metrics=[{"type": "Resource", "resource": {"name": "cpu", "target": {
+        "type": "Utilization", "averageUtilization": 88}}}])
+    _check("[patch] already at the target: no patch at all (idempotent, no annotation churn)",
+           build_hpa_patches(same, hpa_cr, "acme/web"), [])
+    avg = _hpa_v2(metrics=[{"type": "Resource", "resource": {"name": "cpu", "target": {
+        "type": "AverageValue", "averageValue": "500m"}}}])
+    _check("[patch] an AverageValue metric is never rewritten as a percentage",
+           build_hpa_patches(avg, hpa_cr, "acme/web"), [])
+    mem_only = _hpa_v2(metrics=[{"type": "Resource", "resource": {"name": "memory", "target": {
+        "type": "Utilization", "averageUtilization": 70}}}])
+    _check("[patch] a metric the CR has no entry for is left alone",
+           build_hpa_patches(mem_only, hpa_cr, "acme/web"), [])
+    both = _hpa_v2(metrics=[
+        {"type": "External", "external": {"metric": {"name": "q"}, "target": {
+            "type": "AverageValue", "averageValue": "5"}}},
+        {"type": "Resource", "resource": {"name": "memory", "target": {
+            "type": "Utilization", "averageUtilization": 70}}},
+        {"type": "Resource", "resource": {"name": "cpu", "target": {
+            "type": "Utilization", "averageUtilization": 70}}}])
+    _check("[patch] the right entry is addressed by index among other metrics",
+           [o["path"] for o in patches_to_jsonpatch(build_hpa_patches(both, hpa_cr, "acme/web"))][0],
+           "/spec/metrics/2/resource/target/averageUtilization")
+    cont_cr = _parse(_cr_doc_with_hpa(metrics=[
+        {"resource": "cpu", "averageUtilization": 55, "container": "app"}])).hpa
+    cont = _hpa_v2(metrics=[
+        {"type": "ContainerResource", "containerResource": {
+            "name": "cpu", "container": "side", "target": {"type": "Utilization",
+                                                            "averageUtilization": 70}}},
+        {"type": "ContainerResource", "containerResource": {
+            "name": "cpu", "container": "app", "target": {"type": "Utilization",
+                                                           "averageUtilization": 70}}}])
+    _check("[patch] ContainerResource matched by container name",
+           [o["path"] for o in patches_to_jsonpatch(build_hpa_patches(cont, cont_cr, "acme/web"))][0],
+           "/spec/metrics/1/containerResource/target/averageUtilization")
+    _check("[patch] a pod-level CR entry does not touch a ContainerResource metric",
+           build_hpa_patches(cont, hpa_cr, "acme/web"), [])
+
+    # ── KEDA patch ──────────────────────────────────────────────────────
+    so_cr = _parse(_cr_doc_with_hpa(kind="ScaledObject", metrics=[
+        {"resource": "cpu", "averageUtilization": 88}])).hpa
+    so = _scaled_obj(annotations={"a": "b"})
+    ops = patches_to_jsonpatch(build_hpa_patches(so, so_cr, "acme/web"))
+    _check("[keda] the cpu trigger's metadata.value is rewritten, as a string",
+           ops[0], {"op": "replace", "path": "/spec/triggers/0/metadata/value", "value": "88"})
+    _check("[keda] the patch applies cleanly",
+           _apply_jsonpatch(so, ops)["spec"]["triggers"][0]["metadata"]["value"], "88")
+    mixed = _scaled_obj(triggers=[
+        {"type": "kafka", "metadata": {"topic": "t", "value": "5"}},
+        {"type": "memory", "metricType": "Utilization", "metadata": {"value": "70"}},
+        {"type": "cpu", "metadata": {"type": "AverageValue", "value": "500m"}},
+        {"type": "cpu", "metadata": {"type": "Utilization", "value": "60", "containerName": "side"}},
+        {"type": "cpu", "metricType": "Utilization", "metadata": {"value": "70"}}])
+    _check("[keda] only the pod-level cpu Utilization trigger matches (not kafka, memory, AverageValue, "
+           "or a container-scoped one)",
+           [o["path"] for o in patches_to_jsonpatch(build_hpa_patches(mixed, so_cr, "acme/web"))][0],
+           "/spec/triggers/4/metadata/value")
+    so_cont = _parse(_cr_doc_with_hpa(kind="ScaledObject", metrics=[
+        {"resource": "cpu", "averageUtilization": 44, "container": "side"}])).hpa
+    _check("[keda] legacy metadata.type Utilization + containerName matches the container entry",
+           [o["path"] for o in patches_to_jsonpatch(build_hpa_patches(mixed, so_cont, "acme/web"))][0],
+           "/spec/triggers/3/metadata/value")
+    _check("[keda] already at the target: no patch",
+           build_hpa_patches(_scaled_obj(triggers=[
+               {"type": "cpu", "metricType": "Utilization", "metadata": {"value": "88"}}]),
+               so_cr, "acme/web"), [])
+    _check("[keda] the CR kind must match the object kind (an HPA CR never patches a ScaledObject)",
+           build_hpa_patches(so, hpa_cr, "acme/web"), [])
+
+    # ── admission handler ───────────────────────────────────────────────
+    def _review(obj, dry_run=False):
+        return {"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview",
+                "request": {"uid": "u1", "operation": "UPDATE", "dryRun": dry_run,
+                            "namespace": obj["metadata"]["namespace"], "object": obj}}
+
+    def _call(handler, review):
+        req = MagicMock()
+        req.json = AsyncMock(return_value=review)
+        body = _json.loads(asyncio.run(handler(req)).text)["response"]
+        patch_ops = _json.loads(__import__("base64").b64decode(body["patch"])) if "patch" in body else []
+        return body, patch_ops
+
+    def _handler(enabled=True, ready=True, ns_enabled=True, lookup=hpa_cr):
+        crc, nsc = MagicMock(), MagicMock()
+        crc.ready.return_value = ready
+        nsc.ready.return_value = ready
+        nsc.is_enabled.return_value = ns_enabled
+        crc.lookup_hpa.return_value = lookup
+        m = _Metrics()
+        return _make_mutate_hpa_handler(crc, nsc, m, enabled), crc, m
+
+    h, crc, m = _handler()
+    body, ops = _call(h, _review(_hpa_v2()))
+    _check("[handler] HPA admitted and patched", (body["allowed"], ops[0]["value"]), (True, 88))
+    _check("[handler] the lookup uses namespace + object kind + name",
+           crc.lookup_hpa.call_args.args, ("acme", "HorizontalPodAutoscaler", "web"))
+    _check("[handler] counted", (m.hpa_admissions_total, m.hpa_admissions_patched), (1, 1))
+    body, ops = _call(h, _review(_scaled_obj()))
+    _check("[handler] ScaledObject goes through the same handler (kind from the object)",
+           crc.lookup_hpa.call_args.args, ("acme", "ScaledObject", "web"))
+    h, crc, m = _handler(enabled=False)
+    body, ops = _call(h, _review(_hpa_v2()))
+    _check("[disabled] webhook.hpa.enabled=false: allowed, untouched, CR cache never consulted",
+           (body["allowed"], ops, crc.lookup_hpa.called), (True, [], False))
+    h, crc, m = _handler(lookup=None)
+    body, ops = _call(h, _review(_hpa_v2()))
+    _check("[no-cr] no CR (or no spec.hpa) for this object: allowed, no patch", (body["allowed"], ops), (True, []))
+    h, crc, m = _handler(ns_enabled=False)
+    body, ops = _call(h, _review(_hpa_v2()))
+    _check("[ns] a namespace that did not opt in is left alone", (ops, crc.lookup_hpa.called), ([], False))
+    h, crc, m = _handler(ready=False)
+    body, ops = _call(h, _review(_hpa_v2()))
+    _check("[unready] caches not ready: fail open (failurePolicy Ignore semantics)",
+           (body["allowed"], ops), (True, []))
+    h, crc, m = _handler()
+    body, ops = _call(h, _review(_hpa_v2(annotations={"kube-resource-updater.skip": "true"})))
+    _check("[skip] the skip annotation on the autoscaler bypasses the webhook", ops, [])
+    body, ops = _call(h, _review(_hpa_v2(), dry_run=True))
+    _check("[dry-run] still computed (the apiserver discards it)", len(ops) > 0, True)
+    ks = _hpa_v2(name="keda-hpa-web")
+    ks["metadata"]["ownerReferences"] = [{"kind": "ScaledObject", "name": "web"}]
+    body, ops = _call(h, _review(ks))
+    _check("[keda-owned] the HPA KEDA generated is not patched (its ScaledObject is)", ops, [])
+    crc2 = MagicMock()
+    crc2.ready.return_value = True
+    crc2.lookup_hpa.side_effect = RuntimeError("boom")
+    nsc2 = MagicMock()
+    nsc2.ready.return_value = True
+    nsc2.is_enabled.return_value = True
+    m2 = _Metrics()
+    body, ops = _call(_make_mutate_hpa_handler(crc2, nsc2, m2, True), _review(_hpa_v2()))
+    _check("[error] a lookup error admits with a warning and counts the error",
+           (body["allowed"], ops, m2.admission_errors, bool(body.get("warnings"))), (True, [], 1, True))
+    _check("[metrics] exposition lists the HPA counters",
+           "resource_updater_webhook_hpa_admissions_total" in m.render()
+           and "resource_updater_webhook_hpa_admissions_patched_total" in m.render(), True)
+
+
 def main() -> int:
     section_grow_shrink()
     section_floors()
@@ -14103,6 +14381,7 @@ def main() -> int:
     section_hpa_discovery()
     section_hpa_planning()
     section_hpa_writeback()
+    section_hpa_webhook()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 
