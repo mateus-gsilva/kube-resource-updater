@@ -47,6 +47,10 @@ RBAC cut dropped the write verbs while the sync ran live. Every chart branch on
 parses `1` / `true` / `yes` like the Python side. Also fixed: `config.oomFloorEnabled:
 false` was rendered as `OOM_FLOOR_ENABLED=true` (a `default true` swallowed the false).
 
+**Fixed — the webhook now rolls on a config change.** It reads the ConfigMap once, at
+start, and nothing restarted it when the ConfigMap changed. The webhook pod template
+now carries a `checksum/config` annotation (sha256 of the rendered ConfigMap).
+
 **Docs — install from Git.** README section "Install from Git": Argo CD
 (multi-source `Application` with a `$values` file ref), Flux (`GitRepository` +
 `HelmRelease`) and plain `helm install` from a checkout, all pinned to a release

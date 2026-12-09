@@ -39,10 +39,16 @@ spec:
         {{- if .Values.podLabels }}
         {{- toYaml .Values.podLabels | nindent 8 }}
         {{- end }}
-      {{- with .Values.podAnnotations }}
       annotations:
+        {{- /*
+        The webhook reads the ConfigMap once, at start (namespace policy, log level,
+        ...). A checksum of the rendered ConfigMap in the pod template rolls the
+        Deployment whenever that config changes.
+        */}}
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- end }}
     spec:
       serviceAccountName: {{ include "kube-resource-updater.webhook.fullname" . }}
       {{- with (include "kube-resource-updater.imagePullSecrets" . | trim) }}

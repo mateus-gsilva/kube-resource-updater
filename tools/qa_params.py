@@ -119,6 +119,7 @@ Run:
 #   section_dry_run_least_privilege_rbac           dryRun — least-privilege RBAC + code path never writes
 #   section_install_from_git                       install from git — vendored subchart + README paths
 #   section_chart_bool_strings                     chart — string booleans branch like the Python side
+#   section_webhook_rolls_on_config_change         webhook — Deployment rolls when the ConfigMap changes
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13412,6 +13413,46 @@ def section_chart_bool_strings() -> None:
            'name: OOM_FLOOR_ENABLED\n                  value: "true"' in _cron(), True)
 
 
+def section_webhook_rolls_on_config_change() -> None:
+    """The webhook reads the ConfigMap once at start, so the pod template must
+    carry a checksum of it: a config change then rolls the Deployment."""
+    _section("webhook — Deployment rolls when the ConfigMap changes")
+
+    import shutil
+    import subprocess
+    import yaml as _yaml
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI / chart dir unavailable")
+        return
+
+    def _tpl(*extra: str) -> dict:
+        r = subprocess.run([helm, "template", "kru", chart_dir, "--set", "config.prometheusUrl=http://p:9090",
+                            "--set", "config.writebackMode=direct", "--set", "webhook.enabled=true", *extra,
+                            "--show-only", "templates/webhook/deployment.yaml"],
+                           capture_output=True, text=True)
+        return _yaml.safe_load(r.stdout) if r.returncode == 0 else {}
+
+    def _sum(d: dict):
+        return (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get(
+            "annotations", {}).get("checksum/config")
+
+    a = _sum(_tpl())
+    b = _sum(_tpl("--set", "config.includeNamespaces={apps}"))
+    c = _sum(_tpl("--set", "config.includeNamespaces={apps}"))
+    _check("[checksum] the webhook pod template carries checksum/config", bool(a), True)
+    _check("[checksum] a ConfigMap change changes it (Deployment rolls)", a != b, True)
+    _check("[checksum] the same config renders the same checksum", b, c)
+    anns = ((_tpl("--set", "podAnnotations.team=x").get("spec") or {}).get("template") or {}).get(
+        "metadata", {}).get("annotations", {})
+    _check("[checksum] user podAnnotations are kept next to it",
+           (anns.get("team"), bool(anns.get("checksum/config"))), ("x", True))
+    doc = open(os.path.join(os.path.dirname(__file__), "..", "docs", "reference.md"), encoding="utf-8").read()
+    _check("[docs] reference no longer claims a roll without the checksum",
+           "checksum/config" in doc, True)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -13789,6 +13830,7 @@ def main() -> int:
     section_dry_run_least_privilege_rbac()
     section_install_from_git()
     section_chart_bool_strings()
+    section_webhook_rolls_on_config_change()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 
