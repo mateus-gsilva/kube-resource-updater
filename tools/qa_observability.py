@@ -1378,6 +1378,7 @@ def section_explain() -> None:
         with patch("src.explain.list_workloads", return_value=discovered), \
              patch("src.explain.fetch_oom_state", return_value=live), \
              patch("src.explain.detect_oom_events", return_value={}), \
+             patch("src.explain.probe_data_access", return_value=(True, "1 series", False)), \
              patch("src.writeback_webhook._query_prom_values", return_value=_prom()), \
              patch("src.writeback_webhook.assess_container", return_value=NOT_HELD), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
@@ -1395,8 +1396,8 @@ def section_explain() -> None:
     _check("[explain] prints raw Prometheus value and the margin",
            "20m" in text and "+10%" in text, True)
     _check("[explain] prints the live CR value", "400m" in text, True)
-    for stage in ("health_gate", "source", "bounds_initial", "oom_bump", "oom_floor", "grow_shrink",
-                  "max_change", "floors_final", "cpu_limit_policy"):
+    from src import decisions as _decisions_mod
+    for stage in _decisions_mod.STAGES:
         _check(f"[explain] stage {stage} shown", stage in text, True)
     _check("[explain] the guard that fired shows before -> after",
            "22m -> 50m" in text.replace("→", "->"), True)
@@ -2076,6 +2077,7 @@ def section_fix_explain() -> None:
         with patch("src.explain.list_workloads", side_effect=fake_list), \
              patch("src.explain.fetch_oom_state", side_effect=fake_state), \
              patch("src.explain.detect_oom_events", side_effect=fake_oom), \
+             patch("src.explain.probe_data_access", return_value=(True, "1 series", False)), \
              patch("src.writeback_webhook._query_prom_values", return_value=_prom()), \
              patch("src.writeback_webhook.assess_container", return_value=NOT_HELD):
             rc = explain.run_explain(target, cfg or _cfg(), apps_api=MagicMock(), batch_api=MagicMock(),
@@ -2170,6 +2172,408 @@ def section_fix_explain() -> None:
         explain_flags = (captured.get("oom_eligible"), captured.get("oom_floor_enabled"),
                          captured.get("oom_floor_reset"), captured.get("health_gate_enabled"))
         _check(f"[explain-policy] same oom/health flags as the sync: {label}", explain_flags, sync_flags)
+
+
+def _tpl_wl(ns="acme", name="api", template=None, containers=("web",)):
+    from src.workload import ContainerRecommendation, WorkloadRecommendation
+    return WorkloadRecommendation(
+        name=name, namespace=ns, target_kind="Deployment", target_name=name,
+        containers=[ContainerRecommendation(container_name=c, template_resources=template or {})
+                    for c in containers])
+
+
+def _cfg_from_dict(d):
+    """A Config whose ResourceConfig went through the real loader (goal presets resolved)."""
+    from src.config import ResourceConfig
+    cfg = _cfg()
+    cfg.resource = ResourceConfig.from_dict(d)
+    return cfg
+
+
+def section_integration_decision_stages() -> None:
+    _section("integration — decision records carry every stage of the unified clamp order")
+    from src import decisions
+
+    def _dec(cfg, **kw):
+        kw.setdefault("prom", _prom())
+        return _decide(cfg, **kw)
+
+    T = {"requests": {"cpu": "50m", "memory": "64Mi"}, "limits": {"cpu": "500m", "memory": "256Mi"}}
+    live_same = {"web": {"requests": {"cpu": "22m", "memory": "110Mi"},
+                         "limits": {"cpu": "88m", "memory": "220Mi"}}}
+    live_big = {"web": {"requests": {"cpu": "400m", "memory": "800Mi"},
+                        "limits": {"cpu": "800m", "memory": "900Mi"}}}
+    thr = dict(min_cpu_change_m=10, min_cpu_change_percent=10,
+               min_memory_change_mi=16, min_memory_change_percent=10)
+    scenarios = {
+        "defaults": (_cfg(), None),
+        "keepLimits": (_cfg(limit_policy="keepLimits"), None),
+        "raiseLimitsIfNeeded": (_cfg(limit_policy="raiseLimitsIfNeeded"), None),
+        "thresholds held": (_cfg(**thr), live_same),
+        "thresholds pass": (_cfg(**thr), live_big),
+        "lowered ceiling on kept live values": (_cfg(max_memory_limit_mi=600, grow_only=True), live_big),
+        "emitCpuLimits=false": (_cfg(emit_cpu_limits=False), None),
+        "goal preset": (_cfg_from_dict({"cpuGoal": "savings", "memGoal": "reliability"}), None),
+        "keepLimits + thresholds held": (_cfg(limit_policy="keepLimits", **thr),
+                                          {"web": {"requests": {"cpu": "22m", "memory": "110Mi"}}}),
+    }
+    for label, (cfg, live) in scenarios.items():
+        _payload, records = _dec(cfg, live=live, rec=_tpl_wl(template=T))
+        names = [[st["stage"] for st in r["stages"]] for r in records]
+        _check(f"[stages/{label}] every record lists the stages in the one clamp order",
+               names[0], list(decisions.STAGES))
+        _check(f"[stages/{label}] no post_pipeline catch-all (every guard has its own stage)",
+               any("post_pipeline" in n for n in names), False)
+
+    cfg, live = scenarios["keepLimits"]
+    _p, recs = _dec(cfg, live=live, rec=_tpl_wl(template=T))
+    mem = _rec(recs, "memory")
+    _check("[stages/keepLimits] the limit policy stage is evaluated and the passthrough stage records the omitted limit",
+           (_stage(mem, "limit_policy")["evaluated"], _stage(mem, "limit_passthrough")["evaluated"],
+            _stage(mem, "limit_passthrough")["after"]["limit"], mem["emitted"]["limit"]),
+           (True, True, None, None))
+    _check("[stages/keepLimits] the policy seed starts from the template limit",
+           _stage(mem, "limit_policy_seed")["after"]["limit"], 256 * 1024 * 1024)
+
+    cfg, live = scenarios["thresholds held"]
+    _p, recs = _dec(cfg, live=live, prom=_prom(cpu_req=23, mem_req=112 * 1024 * 1024),
+                       rec=_tpl_wl(template=T))
+    mem = _rec(recs, "memory")
+    st = _stage(mem, "apply_threshold")
+    _check("[stages/thresholds] held: the stage fired with its reason and the container is `held`",
+           (st["evaluated"], st["fired"], (st["detail"] or {}).get("held"), mem["outcome"], mem["reason"]),
+           (True, True, True, "held", "apply_threshold"))
+    _check("[stages/thresholds] held: the recommendation is the live value",
+           (mem["recommended_request"], mem["recommended_limit"]), (mem["current_request"], mem["current_limit"]))
+    cfg, live = scenarios["thresholds pass"]
+    _p, recs = _dec(cfg, live=live, rec=_tpl_wl(template=T))
+    st = _stage(_rec(recs, "memory"), "apply_threshold")
+    _check("[stages/thresholds] written: evaluated, not fired, with the reason it passed",
+           (st["evaluated"], st["fired"], bool((st["detail"] or {}).get("reason"))), (True, False, True))
+    _p, recs = _dec(_cfg(**thr), live=None, rec=_tpl_wl(template=T))
+    _check("[stages/thresholds] first write: not evaluated (nothing to compare with)",
+           _stage(_rec(recs, "memory"), "apply_threshold")["evaluated"], False)
+    _p, recs = _dec(_cfg(), live=live_big, rec=_tpl_wl(template=T))
+    _check("[stages/thresholds] off: not evaluated", _stage(_rec(recs, "memory"), "apply_threshold")["evaluated"], False)
+
+    cfg, live = scenarios["lowered ceiling on kept live values"]
+    _p, recs = _dec(cfg, live=live, rec=_tpl_wl(template=T))
+    mem = _rec(recs, "memory")
+    _check("[stages/ceiling] the ceiling re-apply is its own stage and fired on the kept live value",
+           (_stage(mem, "ceilings_final")["fired"], mem["recommended_limit"]), (True, 600 * 1024 * 1024))
+
+    cfg, live = scenarios["goal preset"]
+    _p, recs = _dec(cfg, live=live, rec=_tpl_wl(template=T))
+    cpu, mem = _rec(recs, "cpu"), _rec(recs, "memory")
+    _check("[stages/goal] the goal preset and what it resolved to are recorded as inputs",
+           (cpu["inputs"]["goal"], mem["inputs"]["goal"]),
+           ({"goal": "savings", "percentile": 0.8, "request_margin": 0.05},
+            {"goal": "reliability", "percentile": 0.99, "request_margin": 0.2}))
+    _p, recs = _dec(_cfg(), live=None, rec=_tpl_wl(template=T))
+    _check("[stages/goal] no goal: recorded as none, with the default percentile",
+           _rec(recs, "cpu")["inputs"]["goal"]["goal"], None)
+
+
+def section_integration_workload_outcomes() -> None:
+    _section("integration — threshold holds and workload errors are counted distinctly; telemetry never breaks isolation")
+    from src import decisions, runstats, telemetry
+    from src.health import NOT_HELD
+    from src.writeback_webhook import _build_entries
+    import src.writeback_webhook as _wb
+
+    T = {"requests": {"cpu": "50m", "memory": "64Mi"}, "limits": {"cpu": "500m", "memory": "256Mi"}}
+    thr = dict(min_cpu_change_m=10, min_cpu_change_percent=10,
+               min_memory_change_mi=16, min_memory_change_percent=10)
+    live_same = {"containers": {"web": {"requests": {"cpu": "22m", "memory": "110Mi"},
+                                        "limits": {"cpu": "88m", "memory": "220Mi"}}}}
+    live_lookup = {("acme", name): live_same for name in ("held", "same", "boom", "unresolved")}
+
+    real_payload = _wb._build_containers_payload
+
+    def flaky(rec, *a, **kw):
+        if rec.target_name == "boom":
+            # the decisions are begun, then the apply-threshold step fails mid-pipeline
+            with patch("src.writeback_webhook._apply_threshold_reason",
+                       side_effect=RuntimeError("synthetic failure with password=hunter2")):
+                return real_payload(rec, *a, **kw)
+        return real_payload(rec, *a, **kw)
+
+    def fake_prom(c, rec, url, rc):
+        return _prom() if rec.target_name == "same" else _prom(cpu_req=23, mem_req=112 * 1024 * 1024)
+
+    unresolved = _tpl_wl(name="unresolved", template=T)
+    unresolved.resolve_failed = True
+    pairs = [(_tpl_wl(name="held", template=T), _cfg(**thr)), (_tpl_wl(name="same", template=T), _cfg()),
+             (_tpl_wl(name="boom", template=T), _cfg(**thr)), (unresolved, _cfg())]
+
+    def sync_body() -> int:
+        with _log_module.phase_ctx("recommend"):
+            with patch("src.writeback_webhook._query_prom_values", side_effect=fake_prom), \
+                 patch("src.writeback_webhook.assess_container", return_value=NOT_HELD), \
+                 patch("src.writeback_webhook._build_containers_payload", side_effect=flaky):
+                _wb.reset_workload_build_errors()
+                with decisions.capture() as sink:
+                    entries, _held = _build_entries(pairs, oom_state_lookup=live_lookup)
+                sync_body.entries, sync_body.records = entries, list(sink)
+        return 0
+
+    m, exporter = _fresh_sync()
+    buf, restore = _capture_json_logs()
+    try:
+        with patch.dict(os.environ, {"OTEL_SDK_DISABLED": "true"}):
+            runstats.observed_sync(sync_body)
+    finally:
+        restore()
+    W = "resource_updater_sync_workloads"
+    _check("[outcomes] a deadband hold is `held` with reason apply_threshold",
+           _gauge(m, W, namespace="acme", outcome="held", reason="apply_threshold"), 1.0)
+    _check("[outcomes] a workload whose computation raised is `error` with reason workload_error",
+           _gauge(m, W, namespace="acme", outcome="error", reason="workload_error"), 2.0)
+    _check("[outcomes] ... and neither is counted as unchanged/skipped",
+           (_gauge(m, W, namespace="acme", outcome="unchanged", reason=""),
+            _gauge(m, W, namespace="acme", outcome="skipped", reason="workload_error")), (1.0, None))
+    _check("[outcomes] the hold shows up as a fired guard stage",
+           _gauge(m, "resource_updater_sync_clamps_fired", namespace="acme", stage="apply_threshold"), 1.0)
+    entries = {e.cr_name: e for e in sync_body.entries}
+    _check("[outcomes] a failed workload is a dry-run placeholder; the others are unaffected",
+           (entries["boom"].dry_run, entries["unresolved"].dry_run, entries["held"].dry_run), (True, True, False))
+    errs = [r for r in sync_body.records if r["outcome"] == "error"]
+    _check("[outcomes] the failed workload's decision record is emitted as outcome error, type only",
+           (len(errs), errs[0]["reason"], errs[0]["error"]) if errs else None, (2, "workload_error", "RuntimeError"))
+    _check("[outcomes] ... and its message (which may carry a secret) is in no decision record",
+           "hunter2" in json.dumps(sync_body.records, default=str), False)
+    telemetry.shutdown()
+    _reset_telemetry()
+
+    # Telemetry faults can never break the per-workload isolation.
+    for target in ("src.decisions.abort", "src.runstats.workload_failed"):
+        _reset_telemetry()
+        with patch("src.writeback_webhook._build_containers_payload", side_effect=RuntimeError("x")), \
+             patch(target, side_effect=RuntimeError("telemetry fault")):
+            _wb.reset_workload_build_errors()
+            entries, _h = _build_entries([(_tpl_wl(name="a"), _cfg()), (_tpl_wl(name="b"), _cfg())])
+        _check(f"[isolation] a fault in {target} does not turn the failure into a crash",
+               (len(entries), len(_wb.workload_build_errors())), (2, 2))
+    _reset_telemetry()
+
+
+def section_integration_prometheus_calls_and_secrets() -> None:
+    _section("integration — every Prometheus call goes through _get; no secret reaches a span, log, record or explain")
+    import inspect
+    import requests
+    from src import prometheus, runstats, telemetry
+    from src.prometheus import _safe_exc
+
+    src_text = inspect.getsource(prometheus)
+    direct = [ln.strip() for ln in src_text.splitlines()
+              if "requests.get(" in ln and "allow_redirects=False" not in ln and not ln.strip().startswith(("#", '"""'))]
+    _check("[get] no Prometheus call uses requests.get directly (only _get does, with allow_redirects=False)", direct, [])
+
+    BEARER, TENANT, BASIC_PW, URL_PW = "tok-SECRETBEARER-9", "tenant-SECRETID-7", "pw-SECRETBASIC-5", "urlpw-SECRET-3"
+
+    active: list[str] = []
+
+    def leaks(text: str) -> list[str]:
+        return [x for x in active if x in text]
+
+    calls: list[dict] = []
+
+    class Resp:
+        status_code = 200
+        headers: dict = {}
+
+        def __init__(self, result):
+            self._r = result
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"data": {"result": self._r}}
+
+    def fake_get(url, **kw):
+        calls.append({"url": url, **kw})
+        if "boom" in url:
+            raise requests.exceptions.ConnectionError(
+                f"HTTPConnectionPool: Max retries exceeded with url {url} "
+                + " ".join(x for x in active if x != URL_PW))
+        return Resp([{"value": [0, "0.25"]}])
+
+    for auth_label, auth in (("bearer", dict(bearer_token=BEARER)),
+                             ("basic", dict(basic_username="svc", basic_password=BASIC_PW))):
+        m, exporter = _fresh_sync()
+        prometheus.configure_request_auth(headers={"X-Tenant-Id": TENANT}, **auth)
+        active[:] = [TENANT, URL_PW] + ([BEARER] if auth_label == "bearer" else [BASIC_PW])
+        buf, restore = _capture_json_logs()
+        calls.clear()
+
+        def body() -> int:
+            with patch("src.prometheus.requests.get", side_effect=fake_get):
+                prometheus.query_cpu_request_m("http://prom:9090", "acme", "web", "api", 0.9, "3d")
+                prometheus.query_cpu_request_m(f"http://svc:{URL_PW}@boom:9090", "acme", "web", "b", 0.9, "3d")
+                prometheus.query_restart_count("http://prom:9090", "acme", "web", "api", "7d")
+            return 0
+        try:
+            runstats.observed_sync(body)
+        finally:
+            restore()
+            prometheus.configure_request_auth()
+        _check(f"[get/{auth_label}] the instrumented query path carries the configured headers and never follows redirects",
+               (len(calls) >= 2, all(c.get("allow_redirects") is False for c in calls),
+                all(c.get("headers", {}).get("X-Tenant-Id") == TENANT for c in calls)), (True, True, True))
+        _check(f"[secrets/{auth_label}] no span attribute, event or status carries a secret",
+               leaks(_span_blob(exporter)), [])
+        _check(f"[secrets/{auth_label}] no log line carries a secret", leaks(buf.getvalue()), [])
+        telemetry.shutdown()
+        _reset_telemetry()
+
+    # Redirects: counted as a failed query, the span never carries the Location.
+    m, exporter = _fresh_sync()
+    prometheus.configure_request_auth(headers={"X-Tenant-Id": TENANT})
+    redirect = Resp([])
+    redirect.status_code = 302
+    redirect.headers = {"Location": f"https://evil.example/{TENANT}"}
+    _clear_prom_caches()
+
+    def rbody() -> int:
+        with patch("src.prometheus.requests.get", return_value=redirect):
+            prometheus.query_cpu_request_m("http://prom:9090", "acme", "web", "api", 0.9, "3d")
+        return 0
+    try:
+        runstats.observed_sync(rbody)
+    finally:
+        prometheus.configure_request_auth()
+    _check("[get/redirect] a redirected query is an error result, not followed, and leaks nothing",
+           (_gauge(m, "resource_updater_sync_prometheus_queries", kind="cpu_request", result="error"),
+            leaks(_span_blob(exporter))), (1.0, []))
+    telemetry.shutdown()
+    _reset_telemetry()
+
+    # The workload-error log, the Prometheus URL line and the exception scrubber.
+    prometheus.configure_request_auth(headers={"X-Tenant-Id": TENANT}, bearer_token=BEARER)
+    active[:] = [BEARER, TENANT, URL_PW]
+    try:
+        _check("[secrets] _safe_exc scrubs the configured secrets and URL userinfo",
+               leaks(_safe_exc(RuntimeError(f"x {BEARER} {TENANT} http://svc:{URL_PW}@h/"))), [])
+        import src.writeback_webhook as _wb
+        buf, restore = _capture_json_logs()
+        try:
+            with patch("src.writeback_webhook._build_containers_payload",
+                       side_effect=RuntimeError(f"failed with {BEARER} and {TENANT}")):
+                _wb.reset_workload_build_errors()
+                _wb._build_entries([(_tpl_wl(), _cfg())])
+        finally:
+            restore()
+        _check("[secrets] the [workload-error] log line carries no Prometheus secret", leaks(buf.getvalue()), [])
+        import main as _main
+        buf, restore = _capture_json_logs()
+        try:
+            _main._resolve_prometheus_url(_cfg_with_url(f"http://svc:{URL_PW}@prom:9090"))
+        finally:
+            restore()
+        _check("[secrets] the `[prometheus] using` line never prints URL userinfo", leaks(buf.getvalue()), [])
+    finally:
+        prometheus.configure_request_auth()
+
+
+def _cfg_with_url(url):
+    cfg = _cfg()
+    cfg.prometheus_url = url
+    return cfg
+
+
+def section_integration_explain() -> None:
+    _section("integration — explain uses the sync's namespace policy, thresholds, limit policy and preflight (read-only)")
+    import main as _main
+    from src import explain, prometheus
+    from src.health import NOT_HELD
+
+    T = {"requests": {"cpu": "50m", "memory": "64Mi"}, "limits": {"cpu": "500m", "memory": "256Mi"}}
+    BEARER, TENANT = "tok-SECRETBEARER-9", "tenant-SECRETID-7"
+
+    def go(cfg, *, ns_annotations=None, ns_name="acme", live=None, preflight=(True, "1 series", False),
+           prom=None, workload=None, raise_in_build=None):
+        core = MagicMock()
+        core.read_namespace.return_value = MagicMock(metadata=MagicMock(annotations=dict(ns_annotations or {})))
+        out, err = io.StringIO(), io.StringIO()
+        wl = workload or _tpl_wl(ns=ns_name, template=T)
+        build = patch("src.explain._build_containers_payload", side_effect=raise_in_build) if raise_in_build else \
+            patch("src.writeback_webhook._query_prom_values", return_value=prom or _prom())
+        with patch("src.explain.list_workloads", return_value=[wl]), \
+             patch("src.explain.fetch_oom_state", return_value=live or {}), \
+             patch("src.explain.detect_oom_events", return_value={}), \
+             patch("src.explain.probe_data_access", return_value=preflight) as probe, \
+             patch("src.writeback_webhook.assess_container", return_value=NOT_HELD), build:
+            rc = explain.run_explain(f"{ns_name}/api", cfg, apps_api=MagicMock(), batch_api=MagicMock(),
+                                     core_api=core, custom_api=MagicMock(), as_json=False, out=out, err=err)
+        return rc, out.getvalue(), err.getvalue(), probe
+
+    on = {"kube-resource-updater.enabled": "true"}
+    # (b) namespace selection: the sync's policy, not a re-implementation
+    rc, out, err, _ = go(_cfg(), ns_annotations={})
+    _check("[explain-ns] an unselected namespace is called out", (rc, "NOTE" in out + err), (0, True))
+    cfg = _cfg()
+    cfg.include_namespaces = ["ac*"]
+    rc, out, err, _ = go(cfg, ns_annotations={})
+    _check("[explain-ns] a namespace selected by includeNamespaces is NOT called out",
+           ("not opted in" in out + err), False)
+    cfg = _cfg()
+    cfg.default_enabled = True
+    cfg.exclude_namespaces = ["acme"]
+    rc, out, err, _ = go(cfg, ns_annotations=on)
+    _check("[explain-ns] an excluded namespace is called out, with the policy's reason",
+           ("not opted in" in out + err and "exclude" in (out + err).lower()), True)
+    cfg = _cfg()
+    cfg.release_namespace = "acme"
+    rc, out, err, _ = go(cfg, ns_annotations=on)
+    _check("[explain-ns] the release namespace is never managed, like the sync",
+           ("not opted in" in out + err and "release" in (out + err).lower()), True)
+
+    # thresholds and limit policy come through the shared pipeline
+    thr = dict(min_cpu_change_m=10, min_cpu_change_percent=10, min_memory_change_mi=16, min_memory_change_percent=10)
+    live = {("acme", "api"): {"containers": {"web": {"requests": {"cpu": "22m", "memory": "110Mi"},
+                                                      "limits": {"cpu": "88m", "memory": "220Mi"}}}, "annotations": {}}}
+    rc, out, err, _ = go(_cfg(**thr), ns_annotations=on, live=live,
+                         prom=_prom(cpu_req=23, mem_req=112 * 1024 * 1024))
+    _check("[explain-thr] a deadband hold is explained, with the held verdict",
+           ("apply_threshold" in out, "held" in out), (True, True))
+    rc, out, err, _ = go(_cfg(limit_policy="keepLimits"), ns_annotations=on)
+    _check("[explain-lp] the limit policy stages are rendered",
+           ("limit_policy" in out, "limit_passthrough" in out), (True, True))
+
+    # preflight: reported, never aborts, read-only
+    rc, out, err, probe = go(_cfg(), ns_annotations=on, preflight=(False, "returned no series", True))
+    _check("[explain-pre] a failing preflight is reported but explain still answers",
+           (rc, "data-access check" in out + err, "Container web" in out), (0, True, True))
+    _check("[explain-pre] the preflight ran once (no retries/backoff in a read-only command)", probe.call_count, 1)
+    rc, out, err, probe = go(_cfg(), ns_annotations=on)
+    _check("[explain-pre] a passing preflight adds no noise", "data-access check" in out + err, False)
+
+    # a failing computation is a clean error, scrubbed
+    prometheus.configure_request_auth(headers={"X-Tenant-Id": TENANT}, bearer_token=BEARER)
+    try:
+        rc, out, err, _ = go(_cfg(), ns_annotations=on,
+                             raise_in_build=RuntimeError(f"boom {BEARER} {TENANT}"))
+        _check("[explain-err] a workload computation error is a non-zero exit with the type, and no secret",
+               (rc != 0, "RuntimeError" in err, BEARER in out + err, TENANT in out + err), (True, True, False, False))
+    finally:
+        prometheus.configure_request_auth()
+
+    # cmd_explain applies the Prometheus headers / credentials like the sync does
+    seen = {}
+
+    def spy_run(target, cfg, **kw):
+        seen["headers"] = dict(prometheus._request_headers)
+        return 0
+    cfg = _cfg()
+    cfg.prometheus_headers = {"X-Tenant-Id": TENANT}
+    cfg.prometheus_bearer_token = BEARER
+    with patch.object(_main.Config, "load", return_value=cfg), patch.object(_main, "load_config"), \
+         patch("src.explain.run_explain", side_effect=spy_run), patch.object(_main, "client"):
+        _main.cmd_explain(MagicMock(target="acme/api", json=False))
+    prometheus.configure_request_auth()
+    _check("[explain-auth] cmd_explain configures the Prometheus headers and bearer token before querying",
+           (seen.get("headers") or {}).get("X-Tenant-Id"), TENANT)
 
 
 def argparse_ns():
@@ -2293,6 +2697,10 @@ def run() -> int:
     section_fix_chart_grouping_and_zero()
     section_fix_explain()
     section_fix_git_exit_codes_cap_and_zero_init()
+    section_integration_decision_stages()
+    section_integration_workload_outcomes()
+    section_integration_prometheus_calls_and_secrets()
+    section_integration_explain()
     return _failures
 
 

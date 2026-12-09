@@ -21,12 +21,14 @@ from typing import Any, TextIO
 from kubernetes.client.rest import ApiException
 
 from src import decisions as _decisions
+from src import log as _log_module
+from src.namespaces import NamespacePolicy
 from src.overrides import (
-    is_namespace_enabled,
     is_workload_skipped,
     resolve_for_workload,
     resolve_skip_containers,
 )
+from src.prometheus import _safe_exc, probe_data_access
 from src.workload import list_workloads
 from src.writeback_webhook import (
     CR_NAME_MAX,
@@ -39,6 +41,23 @@ from src.writeback_webhook import (
 )
 
 KINDS = ("deployment", "statefulset", "daemonset", "cronjob")
+
+
+class _ScrubbedStream:
+    """A text stream that removes registered secrets (Prometheus credentials, URL
+    userinfo) from everything written to it: explain prints values it computed
+    from cluster and Prometheus data, and must never echo a credential."""
+
+    def __init__(self, stream: TextIO) -> None:
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        return self._stream.write(_log_module.scrub_text(text))
+
+    def flush(self) -> None:
+        flush = getattr(self._stream, "flush", None)
+        if flush:
+            flush()
 
 
 def parse_target(target: str) -> tuple[str, str | None, str] | None:
@@ -63,8 +82,8 @@ def run_explain(target: str, cfg, *, apps_api, batch_api, core_api, custom_api,
     stdout stays machine-readable. A cluster read that fails is an error, never
     a guess: a baseline that could not be read is not "no CR yet".
     """
-    out = out or sys.stdout
-    err = err or sys.stderr
+    out = _ScrubbedStream(out or sys.stdout)
+    err = _ScrubbedStream(err or sys.stderr)
     parsed = parse_target(target)
     if parsed is None:
         print(f"explain: bad target {target!r}; use <namespace>/<workload> "
@@ -79,9 +98,11 @@ def run_explain(target: str, cfg, *, apps_api, batch_api, core_api, custom_api,
         return 1
     ns_annotations = dict(getattr(getattr(ns_obj, "metadata", None), "annotations", None) or {})
     notes: list[str] = []
-    if not is_namespace_enabled(ns_annotations):
-        notes.append(f"namespace {namespace} is not opted in "
-                     "(kube-resource-updater.enabled != \"true\"): a sync would skip it; "
+    # The sync's own namespace selection: annotation, includeNamespaces /
+    # excludeNamespaces / defaultEnabled, and the namespaces that are never managed.
+    selected, why = NamespacePolicy.from_config(cfg).decide(namespace, ns_annotations)
+    if not selected:
+        notes.append(f"namespace {namespace} is not opted in ({why}): a sync would skip it; "
                      "this is what it WOULD compute")
 
     failed: set[str] = set()
@@ -114,9 +135,14 @@ def run_explain(target: str, cfg, *, apps_api, batch_api, core_api, custom_api,
     if is_workload_skipped(rec.annotations):
         notes.append("the workload carries kube-resource-updater.skip=true: a sync skips it")
 
-    eff = resolve_for_workload(cfg, ns_annotations, rec.annotations,
-                               namespace_name=namespace, workload_name=rec.target_name)
-    rec.skip_containers = resolve_skip_containers(cfg.skip_containers, ns_annotations, rec.annotations)
+    try:
+        eff = resolve_for_workload(cfg, ns_annotations, rec.annotations,
+                                   namespace_name=namespace, workload_name=rec.target_name)
+        rec.skip_containers = resolve_skip_containers(cfg.skip_containers, ns_annotations, rec.annotations)
+    except Exception as exc:  # noqa: BLE001 — the sync isolates this too
+        print(f"explain: could not resolve the overrides of {namespace}/{name} "
+              f"({type(exc).__name__}: {_safe_exc(exc)}); the sync would skip it", file=err)
+        return 1
 
     live_failed: set[str] = set()
     state = fetch_oom_state(custom_api, [namespace], failed_namespaces=live_failed)
@@ -139,15 +165,30 @@ def run_explain(target: str, cfg, *, apps_api, batch_api, core_api, custom_api,
         events = {c: ev for (ns, wl, c), ev in found_events.items()
                   if (ns, wl) == (namespace, rec.target_name)}
 
+    # The sync aborts here when Prometheus holds no data for this caller (empty
+    # tenant, rejected credentials). A read-only command reports it and still
+    # answers: one attempt, no retries, nothing aborted.
+    if cfg.prometheus_url and getattr(cfg, "prometheus_sanity_query", ""):
+        ok, detail, _retryable = probe_data_access(cfg.prometheus_url, cfg.prometheus_sanity_query)
+        if not ok:
+            notes.append(f"the Prometheus data-access check FAILED ({detail}); a sync would abort "
+                         "before writing anything, and the values below may be empty or wrong")
+
     for note in notes:
         print(f"NOTE: {note}", file=err if as_json else out)
-    with _decisions.capture() as records:
-        _build_containers_payload(
-            rec, eff,
-            oom_state=oom_state, oom_events=events, oom_eligible=policy.oom_eligible,
-            oom_floor_enabled=policy.oom_floor_enabled, oom_floor_reset=policy.oom_floor_reset,
-            health_gate_enabled=policy.health_gate_enabled,
-        )
+    try:
+        with _decisions.capture() as records:
+            _build_containers_payload(
+                rec, eff,
+                oom_state=oom_state, oom_events=events, oom_eligible=policy.oom_eligible,
+                oom_floor_enabled=policy.oom_floor_enabled, oom_floor_reset=policy.oom_floor_reset,
+                health_gate_enabled=policy.health_gate_enabled,
+            )
+    except Exception as exc:  # noqa: BLE001 — same isolation as the sync's per-workload build
+        _decisions.abort(type(exc).__name__)
+        print(f"explain: computing {namespace}/{name} failed ({type(exc).__name__}: {_safe_exc(exc)}); "
+              "the sync would log [workload-error] and skip it", file=err)
+        return 1
     records = list(records)
 
     if as_json:
@@ -179,7 +220,7 @@ def _pair(d: dict | None, resource: str) -> str:
 
 
 def _stage_line(st: dict, resource: str) -> str:
-    name = f"{st['stage']:<17}"
+    name = f"{st['stage']:<21}"
     if not st["evaluated"]:
         return f"      {name} not evaluated"
     detail = st.get("detail") or {}
@@ -187,6 +228,10 @@ def _stage_line(st: dict, resource: str) -> str:
         return f"      {name} {'HELD: ' + str(detail.get('reason')) if st['fired'] else 'passed'}"
     if st["stage"] == "source":
         return f"      {name} {detail.get('source')}: {_pair(st.get('after'), resource)}"
+    if st["stage"] == "apply_threshold":
+        if st["fired"]:
+            return f"      {name} HELD (apply_threshold): {detail.get('reason')}; {_pair(st.get('after'), resource)}"
+        return f"      {name} written ({detail.get('reason')})"
     b, a = st.get("before") or {}, st.get("after") or {}
     if not st["fired"]:
         return f"      {name} no change"

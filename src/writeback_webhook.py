@@ -485,6 +485,33 @@ def resolve_workload_policy(cfg, ns_annotations, wl_annotations) -> WorkloadPoli
     )
 
 
+class _OverridesUnresolved(Exception):
+    """A workload whose overrides `cmd_sync` could not resolve (see `resolve_failed`)."""
+
+
+def _safe_exc_text(exc: BaseException) -> str:
+    """Exception text with the Prometheus credentials and header values scrubbed."""
+    from src.prometheus import _safe_exc
+    try:
+        return _safe_exc(exc)
+    except Exception:  # noqa: BLE001
+        return "(message withheld)"
+
+
+def _observe_workload_failure(exc: BaseException) -> None:
+    """Tell the decision records and the run's metrics a workload failed.
+
+    Best effort by contract: this runs inside the per-workload isolation, so it
+    must not raise (a telemetry fault must never turn one workload's failure
+    into the whole run's).
+    """
+    try:
+        _decisions.abort(type(exc).__name__)
+        _runstats.workload_failed(exc)
+    except Exception as inner:  # noqa: BLE001
+        _log.debug("[workload-error] telemetry for the failure dropped: %s", inner)
+
+
 def _build_entries(
     workloads_with_configs: list[tuple[WorkloadRecommendation, Config]],
     *,
@@ -574,6 +601,10 @@ def _build_entries(
         floor_reset = floor_reset_lookup.get(wl_key, False)
 
         try:
+            if getattr(rec, "resolve_failed", False):
+                # `cmd_sync` could not resolve this workload's overrides (already
+                # logged there): do not compute it from the wrong configuration.
+                raise _OverridesUnresolved("overrides could not be resolved")
             containers_payload, oom_annotations, held = _build_containers_payload(
                 rec, cfg,
                 oom_state=oom_state,
@@ -584,12 +615,15 @@ def _build_entries(
                 health_gate_enabled=gate_lookup.get(wl_key, True),
             )
         except Exception as exc:  # noqa: BLE001 — isolate one workload from the run
-            _log.error(
-                "[workload-error] %s/%s: could not compute its ResourceOverride (%s: %s) — "
-                "skipped this sync; its committed CR is left as it is",
-                rec.namespace, rec.target_name, type(exc).__name__, exc,
-                extra={"namespace": rec.namespace, "workload": rec.target_name, "status": "error"},
-            )
+            # Telemetry about the failure must never break the isolation itself.
+            _observe_workload_failure(exc)
+            if not isinstance(exc, _OverridesUnresolved):
+                _log.error(
+                    "[workload-error] %s/%s: could not compute its ResourceOverride (%s: %s) — "
+                    "skipped this sync; its committed CR is left as it is",
+                    rec.namespace, rec.target_name, type(exc).__name__, _safe_exc_text(exc),
+                    extra={"namespace": rec.namespace, "workload": rec.target_name, "status": "error"},
+                )
             _WORKLOAD_BUILD_ERRORS.append(wl_key)
             # A dry-run placeholder: carried forward as-is by the write-back
             # (gitops keeps the committed doc, direct mode applies nothing),
@@ -1393,6 +1427,8 @@ def _build_containers_payload(
                 raise_ratio=rc.limit_raise_ratio, live=lp_live, template=lp_template,
                 bounds=bounds, emit_cpu_limits=rc.emit_cpu_limits,
             )
+        dr.stage("limit_policy_seed", res, evaluated=lp_managed,
+                 cpu_policy=cpu_lp, memory_policy=mem_lp)
 
         # ── OPERATION ORDER ────────────────────────────────
         # 1. Initial floors/ceilings already applied inside _build_container_resources.
@@ -1664,6 +1700,11 @@ def _build_containers_payload(
                     _fmt_memory(str(final_lim_bytes)),
                 )
 
+        # What the CR actually carries: limits the limit policy only keeps from the
+        # pod template are not emitted (the webhook leaves the template's alone).
+        dr.stage("limit_passthrough",
+                 _emitted_resources(res, rc.emit_cpu_limits, lp_passthrough if lp_managed else None),
+                 evaluated=lp_managed)
         entry = _payload_entry(
             c.container_name, res, rc.emit_cpu_limits,
             lp_passthrough=lp_passthrough if lp_managed else None,
@@ -1701,7 +1742,9 @@ def _build_containers_payload(
     # Whole-workload decision: one container moving enough writes them all.
     # Exempt: no live CR yet (first write), a container or field added or
     # removed, OOM-driven memory growth.
-    if threshold_rows and prev_res_lookup:
+    dr_by_name = {d.container: d for d in drs}
+    thresholds_ran = bool(threshold_rows and prev_res_lookup)
+    if thresholds_ran:
         passing = _apply_threshold_reason(
             threshold_rows, prev_res_lookup, {p["name"] for p in payload}, rc)
         if passing is None:
@@ -1739,9 +1782,19 @@ def _build_containers_payload(
                 )
                 held_payload.append(kept_entry if kept_entry is not None else p)
             payload = held_payload
+            for p in payload:
+                if p["name"] in dr_by_name:
+                    dr_by_name[p["name"]].threshold(evaluated=True, held=True, entry=p,
+                                                    reason="no change reaches the apply thresholds")
         else:
             _log.debug("  [apply-threshold] %s/%s: written (%s)",
                        rec.namespace, rec.target_name, passing)
+            for p in payload:
+                if p["name"] in dr_by_name:
+                    dr_by_name[p["name"]].threshold(evaluated=True, held=False, reason=passing)
+    if not thresholds_ran:
+        for d in drs:
+            d.threshold(evaluated=False)
 
     # Build the per-container annotation map. Only emit annotations for
     # containers that have non-empty state. The rules are:
@@ -2031,7 +2084,9 @@ def _finalize_resources(res: dict, *, bounds, rc, cpu_lp: str, mem_lp: str,
         if on_stage is not None:
             on_stage(name, value, **kw)
 
-    res = _enforce_floors(_clamp_to_ceilings(res, bounds), bounds)
+    res = _clamp_to_ceilings(res, bounds)
+    _note("ceilings_final", res)
+    res = _enforce_floors(res, bounds)
     _note("floors_final", res)
     res_pre_lp = res
     passthrough: set[str] = set()
@@ -2048,7 +2103,10 @@ def _finalize_resources(res: dict, *, bounds, rc, cpu_lp: str, mem_lp: str,
             bounds=bounds, oom_limit_bytes=oom_limit_bytes if oom_survives else 0,
             emit_cpu_limits=rc.emit_cpu_limits,
         )
+    _note("limit_policy", res, evaluated=managed, cpu_policy=cpu_lp, memory_policy=mem_lp,
+          passthrough=sorted(passthrough) or None)
     res = ensure_limit_covers_request(res)
+    _note("limit_covers_request", res)
     if not rc.emit_cpu_limits:
         res = _drop_cpu_limit(res)
     _note("cpu_limit_policy", res, evaluated=not rc.emit_cpu_limits)

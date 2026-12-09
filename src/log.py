@@ -235,10 +235,59 @@ def is_json() -> bool:
     return _json_format
 
 
+# Secret scrubbers: each maps a text to the same text with its secrets removed.
+# Registered by the modules that hold credentials (Prometheus bearer / basic /
+# header values, URL userinfo). Applied to every log record (message, args and
+# string extras), every span attribute and the `explain` output, so a credential
+# cannot leave through a code path nobody thought to scrub by hand.
+_scrubbers: "list" = []
+
+
+def add_scrubber(fn) -> None:
+    """`fn(text) -> text` with secrets removed (idempotent; must never raise)."""
+    if fn not in _scrubbers:
+        _scrubbers.append(fn)
+
+
+def scrub_text(text: str) -> str:
+    for fn in list(_scrubbers):
+        try:
+            text = fn(text)
+        except Exception:   # noqa: BLE001 — scrubbing must not break logging
+            pass
+    return text
+
+
+def scrub_value(value):
+    """`scrub_text` through strings, lists, tuples and dict values."""
+    if isinstance(value, str):
+        return scrub_text(value)
+    if isinstance(value, (list, tuple)):
+        return type(value)(scrub_value(v) for v in value)
+    if isinstance(value, dict):
+        return {k: scrub_value(v) for k, v in value.items()}
+    return value
+
+
+_STD_RECORD_ATTRS = frozenset(logging.LogRecord("", 0, "", 0, "", (), None).__dict__) | {"message", "asctime"}
+
+
 class _ContextFilter(logging.Filter):
-    """Adds run_id / trace_id / span_id to a record unless the caller set them."""
+    """Adds run_id / trace_id / span_id to a record unless the caller set them,
+    and scrubs registered secrets from the message, its args and string extras."""
 
     def filter(self, record: logging.LogRecord) -> bool:
+        if _scrubbers:
+            try:
+                record.msg = scrub_text(record.getMessage())
+                record.args = None
+                for key, val in list(record.__dict__.items()):
+                    if key not in _STD_RECORD_ATTRS and isinstance(val, (str, list, tuple, dict)):
+                        setattr(record, key, scrub_value(val))
+                if record.exc_text:
+                    record.exc_text = scrub_text(record.exc_text)
+            except Exception:   # noqa: BLE001
+                pass
         if _run_id and not hasattr(record, "run_id"):
             record.run_id = _run_id
         for provider in _context_providers:

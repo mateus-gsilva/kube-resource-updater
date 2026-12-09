@@ -67,6 +67,38 @@ def _invalid_header_names() -> list[str]:
     return bad
 
 
+_SENSITIVE_HEADER_RE = re.compile(r"auth|token|key|secret|cookie|password|credential", re.I)
+
+
+def _secret_values(*, all_headers: bool) -> list[str]:
+    """The configured credential values, longest first.
+
+    `all_headers=False` (the global log / span / output scrubber) keeps to what is
+    a credential by name or by length: a short non-secret header value (a tenant
+    id such as `acme`) would otherwise blank every occurrence of that word in
+    every log line. An exception text (`all_headers=True`) is scrubbed of every
+    configured header value, as before.
+    """
+    secrets: list[str] = []
+    for name, value in _request_headers.items():
+        if len(value) < 4:
+            continue
+        if all_headers or _SENSITIVE_HEADER_RE.search(name) or len(value) >= 12:
+            secrets.append(value)
+    if _request_auth:
+        secrets.extend(part for part in _request_auth if len(part) >= 4)
+    bearer = _request_headers.get("Authorization", "")
+    if bearer.startswith("Bearer "):
+        secrets.append(bearer[7:])
+    return sorted({x for x in secrets if x}, key=len, reverse=True)
+
+
+def _scrub(text: str, *, all_headers: bool = False) -> str:
+    for secret in _secret_values(all_headers=all_headers):
+        text = text.replace(secret, "[redacted]")
+    return _URL_USERINFO_RE.sub(r"\1[redacted]@", text)
+
+
 def _safe_exc(exc: BaseException) -> str:
     """Text of `exc` that is safe to log: never includes a header or credential value.
 
@@ -79,17 +111,12 @@ def _safe_exc(exc: BaseException) -> str:
         return ("a configured request header is invalid"
                 + (f" (header: {', '.join(names)})" if names else "")
                 + " — fix config.prometheusHeaders / the Prometheus credentials Secret")
-    text = str(exc)
-    secrets = [v for v in _request_headers.values() if len(v) >= 4]
-    if _request_auth:
-        secrets.extend(part for part in _request_auth if part)
-    bearer = _request_headers.get("Authorization", "")
-    if bearer.startswith("Bearer "):
-        secrets.append(bearer[7:])
-    for secret in sorted(set(secrets), key=len, reverse=True):
-        if secret:
-            text = text.replace(secret, "[redacted]")
-    return _URL_USERINFO_RE.sub(r"\1[redacted]@", text)
+    return _scrub(str(exc), all_headers=True)
+
+
+# Every log record, span attribute and `explain` line is scrubbed of the Prometheus
+# credentials and of URL userinfo, wherever it was formatted.
+_log_module.add_scrubber(_scrub)
 
 
 class PrometheusRedirect(Exception):

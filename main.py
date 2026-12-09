@@ -42,7 +42,7 @@ from src.discovery import list_enabled_namespaces
 from src.k8s import load_config
 from src.namespaces import NamespacePolicy
 from src.overrides import is_workload_skipped, resolve_for_workload, resolve_skip_containers
-from src.prometheus import check_connectivity, configure_request_auth, probe_data_access
+from src.prometheus import _safe_exc, check_connectivity, configure_request_auth, probe_data_access
 from src.workload import WorkloadRecommendation, list_workloads
 from src.writeback import log_git_credentials_state
 from src.writeback_webhook import GitPushError, write_back_webhook_all
@@ -297,6 +297,9 @@ def cmd_explain(args: argparse.Namespace) -> int:
     if not cfg.prometheus_url:
         _log.error("explain needs config.prometheusUrl (CONFIG_FILE, or the chart's ConfigMap).")
         return 1
+    # Same Prometheus access as the sync: headers, bearer / basic credentials.
+    cfg.validate_prometheus_access()
+    _configure_prometheus_access(cfg)
     load_config()
     return run_explain(
         args.target, cfg,
@@ -481,11 +484,12 @@ def _cmd_sync(args: argparse.Namespace) -> int:
                     _log.error(
                         "[workload-error] %s/%s: could not resolve its overrides (%s: %s) — "
                         "skipped this sync; its committed CR is left as it is",
-                        rec.namespace, rec.target_name, type(exc).__name__, exc,
+                        rec.namespace, rec.target_name, type(exc).__name__, _safe_exc(exc),
                         extra={"namespace": rec.namespace, "workload": rec.target_name,
                                "status": "error"},
                     )
                     resolve_errors.append((rec.namespace, rec.target_name))
+                    rec.resolve_failed = True
                     pairs.append((rec, dataclasses.replace(cfg, dry_run=True)))
 
         if not pairs:
@@ -658,7 +662,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             return 1
 
     from src.writeback_webhook import workload_build_errors
-    n_errors = len(workload_build_errors()) + len(resolve_errors)
+    n_errors = len({*workload_build_errors(), *resolve_errors})
     if n_errors:
         _log.error("[sync] %d workload(s) failed to compute and were skipped this sync "
                    "(see the [workload-error] lines); exiting non-zero", n_errors)

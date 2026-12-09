@@ -14,16 +14,19 @@ human, and always collects them.
 Schema `kru.decision/v1` (documented in docs/reference.md):
 
   schema, namespace, workload, kind, container, resource, unit
-  outcome        emitted | held | omitted
-  reason         held: restarts|insufficient-data|no-restart-signal;
+  outcome        emitted | held | omitted | error
+  reason         held: restarts|insufficient-data|no-restart-signal|apply_threshold;
                  omitted: no_prometheus_data|prometheus_query_failed|
-                          health_hold_no_committed_cr
+                          health_hold_no_committed_cr|empty_resources;
+                 error: workload_error (the workload's computation raised; see `error`)
   changed        true when this resource's emitted values differ from the live CR (or none exists)
   current_*, prometheus_*_raw, recommended_*, *_delta_ratio, oom_bump_applied
   config         effective settings this decision used (this resource only)
   flags          policy switches (growOnly, shrinkOnly, dryRun, ...)
-  inputs         prometheus raw + after-margin, sample coverage, restarts, live CR,
+  inputs         prometheus raw + after-margin, the goal preset and the percentile /
+                 margin it resolved to, sample coverage, restarts, live CR,
                  pod-template values, OOM state, the queries that ran
+  error          the exception TYPE when outcome is error (never its message), else null
   stages[]       STAGES in order; each {stage, evaluated, fired, before, after, detail}
   emitted        the strings written to the CR, or null
 
@@ -48,20 +51,30 @@ SCHEMA = "kru.decision/v1"
 RESOURCES = ("cpu", "memory")
 UNITS = {"cpu": "m", "memory": "By"}
 
-# Execution order of the pipeline in `_build_containers_payload`. A decision
-# always lists all of them; one that did not run is `evaluated: false`. A stage a
-# later feature adds (anything not named here) is appended after these, in call order.
+# Execution order of the pipeline in `_build_containers_payload` (the one clamp
+# order documented in docs/reference.md, steps 1-7). A decision always lists all
+# of them; one that did not run is `evaluated: false`. A stage a later feature adds
+# (anything not named here) is appended after these, in call order.
 STAGES = (
-    "health_gate",       # sample-quality gate: crash-loop / too few samples
-    "source",            # where the starting values came from (detail.source)
-    "bounds_initial",    # floors / ceilings / rounding applied to the Prometheus values
-    "oom_bump",          # fresh OOMKilled event raises the memory limit
-    "oom_floor",         # sticky floor from earlier bumps
-    "grow_shrink",       # growOnly / shrinkOnly against the live CR
-    "max_change",        # maxChangePercent per-sync cap
-    "floors_final",      # floors / ceilings re-applied; hard invariants win
-    "cpu_limit_policy",  # emitCpuLimits=false drops limits.cpu
+    "health_gate",          # 0   sample-quality gate: crash-loop / too few samples
+    "source",               # 1   where the starting values came from (detail.source)
+    "bounds_initial",       # 1   floors / ceilings / rounding applied to the Prometheus values
+    "limit_policy_seed",    # 1b  keepLimits / raiseLimitsIfNeeded start from the template limit
+    "oom_bump",             # 2   fresh OOMKilled event raises the memory limit
+    "oom_floor",            # 3   sticky floor from earlier bumps
+    "grow_shrink",          # 4   growOnly / shrinkOnly against the live CR
+    "max_change",           # 4b  maxChangePercent per-sync cap
+    "ceilings_final",       # 5   max* ceilings re-applied (also to values kept from the live CR)
+    "floors_final",         # 5   min* floors re-applied; hard invariants win
+    "limit_policy",         # 5a  the limit policy's last word on the limit
+    "limit_covers_request", # 5a' limit >= request
+    "cpu_limit_policy",     # 5b  emitCpuLimits=false drops limits.cpu
+    "limit_passthrough",    #     limits the policy keeps from the template are not emitted
+    "apply_threshold",      # 7   workload-wide deadband: held (kept live values) or written
 )
+
+# Stages whose `fired` is a verdict, not "the value changed".
+_VERDICT_STAGES = ("health_gate", "source", "apply_threshold")
 
 _TRUE = ("1", "true", "yes", "on")
 
@@ -139,12 +152,14 @@ class ContainerDecision:
         self.queries: list[dict] = []
         self.oom_event: dict | None = None
         self.oom_bump: dict | None = None
+        self.error: str | None = None
         self._stages: dict[str, dict] = {}
         self._order: list[str] = []
         self._res: dict | None = None            # flat snapshot after the last stage
         self.final: dict | None = None
         self.emitted: dict | None = None
         _set_active(self)
+        _open.append(self)
         _runstats.register_decision(self)
 
     # ── hooks (one per call site) ───────────────────────────────────────────
@@ -200,6 +215,31 @@ class ContainerDecision:
               fired: bool | None = None, **detail: Any) -> None:
         """Record the values after guard `name` (`res` is the pipeline's dict)."""
         self._record(name, flatten(res), evaluated=evaluated, fired=fired, detail=detail or None)
+
+    def threshold(self, *, evaluated: bool, held: bool = False, entry: dict | None = None,
+                  reason: str | None = None) -> None:
+        """The workload-wide apply-threshold verdict for this container.
+
+        `held`: no container moved enough, so this container keeps its live
+        values (`entry` is what the CR then carries) and the outcome is
+        `held` / `apply_threshold`. Otherwise the written value stands and
+        `reason` says why the workload was written.
+        """
+        if not evaluated:
+            self._record("apply_threshold", None, evaluated=False)
+            return
+        after = flatten({"requests": (entry or {}).get("requests"),
+                         "limits": (entry or {}).get("limits")}) if held and entry else None
+        self._record("apply_threshold", after, evaluated=True, fired=held,
+                     detail={"held": held, "reason": reason})
+        if held:
+            self.outcome, self.reason = "held", "apply_threshold"
+
+    def fail(self, error_type: str) -> None:
+        """The workload's computation raised: nothing was emitted for this container."""
+        self.final, self.emitted, self.changed = None, None, False
+        self.outcome, self.reason = "error", "workload_error"
+        self.error = error_type
 
     def omit(self, reason: str) -> None:
         """The container produced nothing this run."""
@@ -271,7 +311,7 @@ class ContainerDecision:
     def summaries(self) -> list:
         out = []
         for r in RESOURCES:
-            if self.final is None and self.outcome == "omitted":
+            if self.final is None and self.outcome in ("omitted", "error"):
                 continue
             div = 1000.0 if r == "cpu" else 1.0
             fin = (self.final or {}).get(r) or {}
@@ -298,6 +338,13 @@ class ContainerDecision:
         rc = {k: v for k, v in full.items() if other not in k}
         return rc
 
+    def _goal_for(self, resource: str) -> dict:
+        """The goal preset in force and the percentile / request margin it resolved to."""
+        rc, key = self.cfg.resource, ("cpu" if resource == "cpu" else "mem")
+        return {"goal": getattr(rc, f"{key}_goal", "") or None,
+                "percentile": getattr(rc, f"{key}_percentile", None),
+                "request_margin": getattr(rc, f"effective_{key}_request_margin", None)}
+
     def _flags(self) -> dict:
         c = self.cfg
         return {"grow_only": c.grow_only, "shrink_only": c.shrink_only, "dry_run": c.dry_run,
@@ -317,7 +364,7 @@ class ContainerDecision:
                 continue
             b = (st["_before"] or {}).get(resource) if st["_before"] else None
             a = (st["_after"] or {}).get(resource) if st["_after"] else None
-            fired = bool(st["fired"]) if name in ("health_gate", "source") else (b != a)
+            fired = bool(st["fired"]) if name in _VERDICT_STAGES else (b != a)
             stages.append({"stage": name, "evaluated": True, "fired": fired,
                            "before": b, "after": a, "detail": st.get("detail")})
         rec = {
@@ -333,9 +380,11 @@ class ContainerDecision:
             "request_delta_ratio": _ratio(fin.get("request"), cur.get("request")),
             "limit_delta_ratio": _ratio(fin.get("limit"), cur.get("limit")),
             "oom_bump_applied": self.oom_bump is not None if resource == "memory" else None,
+            "error": self.error,
             "config": self._config_for(resource),
             "flags": self._flags(),
             "inputs": {
+                "goal": self._goal_for(resource),
                 "prometheus": {"raw": raw or None, "after_margin": am or None,
                                "margins": (self.prom.get("margins") or {}).get(resource)},
                 "health": self.health or None,
@@ -368,6 +417,11 @@ def note_query(kind: str, result: str, seconds: float, series: int | None) -> No
 
 # ── emission ─────────────────────────────────────────────────────────────────
 
+# Decisions begun and not yet closed. `finalize` closes them; `abort` closes the
+# ones a failed workload left behind, so its records are still emitted.
+_open: list = []
+
+
 def begin(rec, container, cfg, *, live: dict | None = None,
           oom_state: dict | None = None) -> ContainerDecision:
     return ContainerDecision(rec, container, cfg, live=live, oom_state=oom_state)
@@ -379,6 +433,31 @@ def finalize(decisions: list[ContainerDecision], payload: list[dict]) -> None:
     for d in decisions:
         d.finalize(by_name.get(d.container))
         _emit(d)
+        _discard(d)
+    _set_active(None)
+
+
+def _discard(d) -> None:
+    try:
+        _open.remove(d)
+    except ValueError:
+        pass
+
+
+def abort(error_type: str) -> None:
+    """Close every decision still open after a workload's computation raised.
+
+    Each one is emitted as `outcome: error` with the stages it got through, so a
+    failing workload is visible in the decision stream instead of silently
+    absent. Only the exception TYPE is recorded: a message can carry a secret.
+    """
+    for d in list(_open):
+        try:
+            d.fail(error_type)
+            _emit(d)
+        except Exception as exc:   # noqa: BLE001 — never mask the original error
+            _log.debug("[decision] abort record dropped: %s", exc)
+        _discard(d)
     _set_active(None)
 
 

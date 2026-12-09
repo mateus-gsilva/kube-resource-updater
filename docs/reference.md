@@ -1959,12 +1959,15 @@ Alert on staleness, not on a single failed run:
 | `resource_updater_sync_apply_results` | gauge | `result` | Direct-mode ResourceOverride results in the last run (applied \| unchanged \| failed \| deleted). |
 
 Workload outcomes: `updated` (the recommendation differs from the live
-ResourceOverride, or none exists yet), `unchanged`, `held` (a sample-quality
-gate preserved the committed values; the reason is `restarts`,
-`insufficient-data` or `no-restart-signal`), `skipped` (reasons
+ResourceOverride, or none exists yet), `unchanged`, `held` (the committed values
+were kept: by a sample-quality gate, reason `restarts`, `insufficient-data` or
+`no-restart-signal`, or by the apply-threshold deadband, reason `apply_threshold`),
+`skipped` (reasons
 `annotation_skip`, `cr_name_too_long`, `bounds_conflict`,
 `all_containers_skipped`, `no_prometheus_data`, `empty_resources`, `no_containers`) and `error`
-(`prometheus_query_failed`: every container's queries failed). `skipped` also
+(`prometheus_query_failed`: every container's queries failed; `workload_error`: the
+workload's overrides could not be resolved or its computation raised, so it was
+skipped and kept as a dry-run placeholder). `skipped` also
 covers `empty_resources` (the pipeline left a container with neither requests nor
 limits). Guard stages
 counted by `clamps_fired` are the stage names of the decision record below.
@@ -2042,8 +2045,9 @@ for `cpu`, `By` (bytes) for `memory`.
 | Field | Meaning |
 |---|---|
 | `schema`, `namespace`, `workload`, `kind`, `container`, `resource`, `unit` | Identity |
-| `outcome` | `emitted` (a value was produced), `held` (a sample-quality gate kept the committed values), `omitted` (nothing produced) |
-| `reason` | For `held`: `restarts`, `insufficient-data`, `no-restart-signal`. For `omitted`: `no_prometheus_data`, `prometheus_query_failed`, `health_hold_no_committed_cr`, `empty_resources` |
+| `outcome` | `emitted` (a value was produced), `held` (a sample-quality gate or the apply-threshold deadband kept the committed values), `omitted` (nothing produced), `error` (the workload's computation raised) |
+| `reason` | For `held`: `restarts`, `insufficient-data`, `no-restart-signal`, `apply_threshold`. For `omitted`: `no_prometheus_data`, `prometheus_query_failed`, `health_hold_no_committed_cr`, `empty_resources`. For `error`: `workload_error` |
+| `error` | The exception type when `outcome` is `error` (never its message, which can carry a secret), else `null` |
 | `changed` | This resource's emitted values differ from the live CR (or none exists) |
 | `current_request`, `current_limit` | What pods are admitted with now (live ResourceOverride) |
 | `prometheus_request_raw`, `prometheus_limit_raw` | The percentile / maximum from Prometheus before margin, bounds and guards |
@@ -2052,6 +2056,7 @@ for `cpu`, `By` (bytes) for `memory`.
 | `oom_bump_applied` | `true` when an OOM bump raised the memory limit this run (memory records only) |
 | `config` | The effective settings this decision used for this resource (percentile, windows, margins, bounds, multiplier, `oom_*`, `cooldown_hours`, `max_change_percent`, ...), after the helm < namespace < workload merge; it follows the config, so settings added later appear here without a schema change |
 | `flags` | `grow_only`, `shrink_only`, `dry_run`, `create_mr`, `writeback_mode` |
+| `inputs.goal` | The goal preset in force for this resource (`savings`, `balanced`, `reliability` or `null`) and the `percentile` and `request_margin` it resolved to |
 | `inputs.prometheus` | `raw`, `after_margin` and the `margins` applied |
 | `inputs.health` | The sample-quality gate's facts: `restarts`, `max_restarts`, `restart_window`, `restart_signal`, `cpu_samples`/`cpu_expected`, `mem_samples`/`mem_expected`, `min_sample_coverage` (sample coverage), and whether it `held` |
 | `inputs.current`, `inputs.template` | Live CR values; the pod template's values at discovery |
@@ -2060,15 +2065,24 @@ for `cpu`, `By` (bytes) for `memory`.
 | `stages[]` | Every pipeline stage **in execution order**: `{stage, evaluated, fired, before, after, detail}`. `before`/`after` are `{request, limit}`. `evaluated: false` means the stage did not apply (feature off, or the path skipped it) |
 | `emitted` | The `{request, limit}` strings written to the CR, or `null` |
 
-Stages, always listed in this order: `health_gate` (sample-quality gate),
-`source` (where the starting values came from: `prometheus`, `cooldown`,
-`health_hold`, `cold_start_oom` or `target`), `bounds_initial` (floors, ceilings
-and rounding applied to the Prometheus value), `oom_bump`, `oom_floor` (sticky
-floor), `grow_shrink` (`growOnly` / `shrinkOnly` against the live CR),
-`max_change` (`maxChangePercent`), `floors_final` (floors re-applied; hard
-invariants win over policy), `cpu_limit_policy` (`emitCpuLimits: false`). A
-stage added by a later feature appears after these, in call order; a value that
-moves after the last recorded stage is reported as `post_pipeline`.
+Stages, always listed in this order (the numbers are the steps of the
+[operation order](#step-6--grow-only--shrink-only-modes)): `health_gate` (0,
+sample-quality gate), `source` (1, where the starting values came from:
+`prometheus`, `cooldown`, `health_hold`, `cold_start_oom` or `target`),
+`bounds_initial` (1, floors, ceilings and rounding applied to the Prometheus
+value), `limit_policy_seed` (1b, `keepLimits` / `raiseLimitsIfNeeded` start the
+limit from the pod template), `oom_bump` (2), `oom_floor` (3, sticky floor),
+`grow_shrink` (4, `growOnly` / `shrinkOnly` against the live CR), `max_change`
+(4b, `maxChangePercent`), `ceilings_final` and `floors_final` (5, ceilings then
+floors re-applied, also to values kept from the live CR; hard invariants win over
+policy), `limit_policy` (5a, the limit policy's last word on the limit),
+`limit_covers_request` (5a', `limit >= request`), `cpu_limit_policy` (5b,
+`emitCpuLimits: false`), `limit_passthrough` (limits the policy keeps from the
+pod template are not emitted) and `apply_threshold` (7, the workload-wide
+deadband: `fired` means the live values were kept, `detail.reason` says why; the
+container is then `held` / `apply_threshold`). A stage added by a later feature
+appears after these, in call order; a value that moves after the last recorded
+stage is reported as `post_pipeline`, which none of the stages above ever needs.
 
 Example (cpu, trimmed): Prometheus asks for 1000m (909m raw plus the 10%
 margin) but `maxChangePercent: 50` holds the move to 600m:
@@ -2134,6 +2148,7 @@ Container web
       ...
       max_change        FIRED  request 1000m -> 600m; limit 4000m -> 1200m   (percent=50.0)
       floors_final      no change
+      ...
     result           request 600m  limit 1200m  [emitted, changed vs live CR]  written: request/limit = 600m / 1200m
 ```
 

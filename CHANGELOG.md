@@ -187,6 +187,18 @@ the end of a run by a bounded few seconds at most. Reference:
   `sync --explain`): runs the sync's own computation for one workload,
   read-only, and prints the inputs, every guard that fired with before/after
   and the final value; `--json` prints the decision records.
+- **Decision records and metrics follow the whole pipeline.** Records list every
+  guard in the one clamp order (the limit policy's seed, assert and
+  `limit >= request`, the ceilings re-applied to kept values, the apply-threshold
+  verdict), carry the resolved goal preset under `inputs.goal`, and a workload
+  whose computation raised is an `error` record. `sync_workloads` counts a
+  deadband hold as `held` / `apply_threshold` and a failed workload as
+  `error` / `workload_error`, apart from `unchanged` and `skipped`.
+- **`explain` uses the sync's own code for the rest too**: the namespace
+  selection policy (includeNamespaces / excludeNamespaces / defaultEnabled, the
+  release namespace), the Prometheus headers and credentials, thresholds and the
+  limit policy. It runs the data-access check once, reports a failure as a note
+  and still answers (it never aborts and never writes).
 - **Chart**: `observability.*` values (standard `OTEL_*` variables including
   OTLP headers from a value or a Secret, Pushgateway, per-container gauges,
   decision records); a PodMonitor toggle; configurable `labels` and
@@ -295,6 +307,12 @@ exporter (pinned in `requirements.lock`).
   config.createMr=yes` (or `1`) skipped the "no git credentials" render error
   that the sync would later hit as a 401. It now goes through the same helper as
   every other config boolean.
+- **Prometheus credentials are scrubbed from every log line, span attribute and
+  `explain` line.** The bearer token, the basic-auth credentials, header values
+  that are credentials by name or long enough to be one, and URL userinfo are
+  removed wherever they were formatted, not only in the exceptions the query
+  code logs itself. The instrumented query path goes through the same
+  header / credential / no-redirect request function as every other call.
 
 ---
 

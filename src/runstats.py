@@ -93,6 +93,7 @@ class RunStats:
     _wl_ns: str = ""
     _wl_name: str = ""
     _wl_skip: str = ""
+    _wl_error: str = ""
     _wl_decisions: list = field(default_factory=list)
     _phase_spans: list = field(default_factory=list)
 
@@ -276,6 +277,7 @@ def begin_workload(rec) -> None:
         stats._ns_name = rec.namespace
         stats._ns_span = _telemetry.span("kru.sync.namespace", k8s__namespace__name=rec.namespace)
     stats._wl_ns, stats._wl_name, stats._wl_skip = rec.namespace, rec.target_name, ""
+    stats._wl_error = ""
     stats._wl_decisions = []
     stats._wl_span = _telemetry.span(
         "kru.sync.workload", k8s__namespace__name=rec.namespace,
@@ -291,6 +293,21 @@ def skip_workload(reason: str) -> None:
 
 
 @_safe
+def workload_failed(exc: BaseException | None = None, reason: str = "workload_error") -> None:
+    """The current workload's computation raised (outcome `error`, reason `workload_error`).
+
+    Counted apart from `skipped` and from a failed Prometheus query. The span is
+    marked with the exception TYPE only (the message may carry a secret).
+    """
+    stats = _current
+    if stats is None:
+        return
+    stats._wl_error = reason
+    if exc is not None and stats._wl_span is not None:
+        stats._wl_span.error(exc)
+
+
+@_safe
 def register_decision(decision) -> None:
     if _current is not None:
         _current._wl_decisions.append(decision)
@@ -302,10 +319,12 @@ def end_workload() -> None:
     stats = _current
     if stats is None or stats._wl_span is None:
         return
-    outcome, reason = classify_workload(stats._wl_decisions, stats._wl_skip)
+    outcome, reason = classify_workload(stats._wl_decisions, stats._wl_skip, stats._wl_error)
     ns = stats._wl_ns
     stats.workloads[(ns, outcome, reason)] += 1
     for d in stats._wl_decisions:
+        if d.outcome == "error":
+            continue   # an aborted decision describes no applied guard
         for stage in d.fired_stages():
             stats.clamps[(ns, stage)] += 1
         stats.containers.extend(d.summaries())
@@ -314,6 +333,7 @@ def end_workload() -> None:
     stats._wl_span = None
     stats._wl_decisions = []
     stats._wl_skip = ""
+    stats._wl_error = ""
 
 
 @_safe
@@ -332,13 +352,18 @@ def _end_namespace(stats: RunStats) -> None:
         stats._ns_span = None
 
 
-def classify_workload(decisions: list, forced_skip: str = "") -> tuple[str, str]:
+def classify_workload(decisions: list, forced_skip: str = "",
+                      forced_error: str = "") -> tuple[str, str]:
     """Workload outcome from its container decisions (see module docstring of `decisions`).
 
-    Priority: an explicit skip reason > emitted-and-changed (updated) > held >
+    Priority: a workload-level error > an explicit skip reason > emitted-and-changed
+    (updated) > held (a sample-quality hold, or `apply_threshold` when the deadband
+    kept the live values) >
     emitted-and-equal (unchanged) > every container omitted (error when a
     Prometheus query failed, else skipped).
     """
+    if forced_error:
+        return ERROR, forced_error
     if forced_skip and not decisions:
         return SKIPPED, forced_skip
     if not decisions:

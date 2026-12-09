@@ -434,11 +434,13 @@ _NOOP = SpanHandle()
 
 
 def _attr(value: Any) -> Any:
-    if isinstance(value, (bool, int, float, str)):
+    if isinstance(value, (bool, int, float)):
         return value
+    if isinstance(value, str):
+        return _log_module.scrub_text(value)
     if isinstance(value, (list, tuple, set)):
-        return [str(v) for v in value]
-    return str(value)
+        return [_log_module.scrub_text(str(v)) for v in value]
+    return _log_module.scrub_text(str(value))
 
 
 def start_span(name: str, **attributes: Any) -> SpanHandle:
