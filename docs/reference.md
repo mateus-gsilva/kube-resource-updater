@@ -496,6 +496,45 @@ config:
 Adjust the Service name / namespace if Prometheus lives elsewhere (e.g. a
 non-`monitoring` namespace, or behind an ingress for cross-cluster reads).
 
+### Authentication and multi-tenant headers
+
+Every Prometheus call (the per-container queries, scrape-interval detection,
+`check-prometheus` and the data-access check below) carries the same
+configured headers and credentials:
+
+```yaml
+config:
+  prometheusUrl: https://mimir.example.com/prometheus
+  prometheusHeaders:            # plain values only, e.g. a tenant id
+    X-Scope-OrgID: acme
+
+prometheus:                     # credentials: an EXISTING Secret, never inline
+  existingSecret: prom-creds
+  bearerTokenKey: token         # -> PROMETHEUS_BEARER_TOKEN ("Authorization: Bearer ...")
+  # basicAuthUsernameKey: user  # -> PROMETHEUS_BASIC_AUTH_USERNAME   (instead of bearer)
+  # basicAuthPasswordKey: pass  # -> PROMETHEUS_BASIC_AUTH_PASSWORD
+  # headersKey: headers         # -> PROMETHEUS_HEADERS: JSON object for headers whose VALUE is secret
+```
+
+The chart only renders `secretKeyRef` env vars for credentials, so no secret
+value reaches a ConfigMap or release values; the logs show header names and
+the auth scheme, never values. Bearer and basic auth are mutually exclusive,
+and an `Authorization` header in `prometheusHeaders` next to either is
+rejected as ambiguous (`Config.validate` exits 2; the chart fails the render
+for the Secret-reference mistakes). Headers from `PROMETHEUS_HEADERS` win
+over `prometheusHeaders` entries of the same (case-insensitive) name.
+
+#### Empty-tenant guard
+
+Multi-tenant backends (Mimir, Cortex, Thanos) answer **HTTP 200 with an empty
+result** for a missing or wrong tenant, which would look exactly like "no
+history yet". Before a sync does any work it runs a sanity query
+(`config.prometheusSanityQuery`, default `count(up)`) and **aborts with exit
+code 1, writing nothing**, when it returns no series, is rejected with
+401/403, or cannot be reached. `check-prometheus` runs the same query and
+reports `NO DATA: ...`. Set `prometheusSanityQuery: ""` only for a backend
+with no `up` series.
+
 ### Fallback when no data
 
 When the URL is reachable but a query returns no data or errors, a
@@ -940,6 +979,11 @@ One install serves one cluster; per-namespace / per-workload tuning goes through
 | Config key | Env var (deprecated) | Default | Description |
 |---|---|---|---|
 | `prometheusUrl` | `PROMETHEUS_URL` | `""` | Prometheus base URL (required). |
+| `prometheusHeaders` | — | `{}` | Plain HTTP headers sent on every Prometheus call, e.g. `X-Scope-OrgID`. See [Authentication and multi-tenant headers](#authentication-and-multi-tenant-headers). |
+| — | `PROMETHEUS_HEADERS` | unset | JSON object of extra headers whose value is secret (from a Secret via `prometheus.headersKey`); merged over `prometheusHeaders`. |
+| — | `PROMETHEUS_BEARER_TOKEN` | unset | Bearer token (from a Secret via `prometheus.bearerTokenKey`). Exclusive with basic auth. |
+| — | `PROMETHEUS_BASIC_AUTH_USERNAME` / `_PASSWORD` | unset | Basic auth (from a Secret via `prometheus.basicAuth*Key`). |
+| `prometheusSanityQuery` | `PROMETHEUS_SANITY_QUERY` | `count(up)` | Must return at least one series before a sync runs, else the sync aborts (empty-tenant guard). `""` disables. |
 | `resourceSource` | `RESOURCE_SOURCE` | `prometheus` | Resource source. Only `prometheus` is supported. |
 
 ### Query parameters
@@ -1218,8 +1262,10 @@ python main.py sync [--mr | --no-mr]
 
 ### `check-prometheus`
 
-Probes all discovered and configured Prometheus URLs and reports their status.
-Exits with code `1` if any URL is unreachable.
+Probes the configured Prometheus URL with its headers/credentials and reports
+its status: `/api/v1/status/buildinfo`, then the data-access sanity query.
+Exits with code `1` if the URL is unreachable, rejects the credentials, or
+answers with no data (`NO DATA`, typical of a wrong tenant header).
 
 ```bash
 python main.py check-prometheus
@@ -1230,6 +1276,7 @@ Output example:
 INFO [check] ops-cluster: OK (version: 2.45.0)
 INFO [check] staging-cluster: OK (version: 2.45.0)
 WARNING [check] prod-cluster: UNREACHABLE: ...
+WARNING [check] tenant-cluster: NO DATA: 'count(up)' returned no series - ...
 ```
 
 ---

@@ -4,6 +4,30 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## Unreleased
+
+**Added — Prometheus request headers and authentication.** Static headers
+(`config.prometheusHeaders`, e.g. a multi-tenant `X-Scope-OrgID`) and an
+optional bearer token or basic auth (`prometheus.existingSecret` +
+`bearerTokenKey` / `basicAuthUsernameKey` / `basicAuthPasswordKey` /
+`headersKey`) are sent on every Prometheus call, including the connectivity
+check and scrape-interval detection. Credentials are read from an existing
+Secret via `secretKeyRef` env vars only; they are never rendered into the
+ConfigMap and never logged. Invalid combinations (bearer + basic, an
+`Authorization` header next to either, a malformed header) fail at
+`helm template` or at config load.
+
+**Added — empty-tenant guard.** Multi-tenant backends answer HTTP 200 with an
+empty result for a missing or wrong tenant. The sync now runs a sanity query
+(`config.prometheusSanityQuery`, default `count(up)`) before any work and
+aborts with exit code 1 — writing nothing — when it returns no series, is
+rejected with 401/403 or is unreachable; `check-prometheus` reports
+`NO DATA`. Set the query to `""` to disable it for a backend without `up`.
+Behaviour change: a sync against an unreachable Prometheus now fails up front
+instead of warning per container.
+
+---
+
 ## 0.2.0 — Direct write-back and change guardrails (2026-10-15)
 
 **Added — `config.writebackMode: direct`.** The sync can server-side apply the
