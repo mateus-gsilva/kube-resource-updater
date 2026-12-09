@@ -27,7 +27,7 @@ VPA's auto-applying recommendations are reviewable only after the fact (pod was 
 | **Sync CronJob** | Lists opted-in namespaces, computes recommendations from Prometheus, writes `ResourceOverride` CRs to a Git repo (direct push OR Merge Request). Detects `OOMKilled` events and bumps memory directly. |
 | **Mutation admission webhook** | On every pod admission in opted-in namespaces, looks up matching `ResourceOverride` CRs by label selector + container name, and patches `pod.spec.containers[*].resources`. |
 | **Validating admission webhook** | Rejects new CRs whose selector overlaps an existing CR + shares a container name (would result in non-deterministic admission patches). |
-| **In-process cert reconciler** | Generates and rotates a self-signed CA + serving cert; patches the `MutatingWebhookConfiguration` / `ValidatingWebhookConfiguration` `caBundle`. No cert-manager dependency. |
+| **In-process cert reconciler** | Generates and rotates a self-signed CA + serving cert; patches the `MutatingWebhookConfiguration` / `ValidatingWebhookConfiguration` `caBundle`. No cert-manager dependency. With `webhook.tls.mode: existingSecret` it instead only watches an operator-provided `kubernetes.io/tls` Secret (cert-manager, external-secrets) and hot-reloads it — no Secret or caBundle writes, no Secret RBAC. |
 | **Auto-rollout watcher** | When a CR's resources change and `autoRollout` is enabled, stamps `kubectl.kubernetes.io/restartedAt` on the workload's PodTemplate, triggering a rolling restart. |
 | **`ResourceOverride` CRD** | `kube-resource-updater.io/v1`. Holds `selector.matchLabels` + per-container `requests` / `limits` + audit annotations (`oom-floor.<c>`, `oom-last-event.<c>`, `oom-boost-history.<c>`, `managed-by`). |
 

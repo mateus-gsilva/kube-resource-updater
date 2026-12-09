@@ -316,7 +316,11 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`. Every
 | `webhook.sideEffects` | Standard k8s admission field; `None` documents that the webhook does not affect external state | `None` |
 | `webhook.resources.requests` | CPU/memory requests for the webhook pod | `{"cpu":"50m","memory":"96Mi"}` |
 | `webhook.resources.limits` | CPU/memory limits for the webhook pod | `{"cpu":"200m","memory":"256Mi"}` |
-| `webhook.caBundle` | Optional base64-encoded CA bundle for the webhook TLS cert (default empty → in-process reconciler owns it) | `""` |
+| `webhook.tls.mode` | Serving-cert source: "self" (in-process reconciler) \| "existingSecret" (operator-provided kubernetes.io/tls Secret) | `self` |
+| `webhook.tls.secretName` | existingSecret mode: name of the kubernetes.io/tls Secret (tls.crt + tls.key) to mount | `""` |
+| `webhook.tls.caBundle` | existingSecret mode: base64-encoded PEM of the CA that signed the serving cert (rendered into the webhook configurations) | `""` |
+| `webhook.tls.reloadIntervalSeconds` | existingSecret mode: how often the webhook checks the mounted cert for rotation | `30` |
+| `webhook.caBundle` | Legacy; only honoured in tls.mode "self" (default empty → the in-process reconciler owns the field, which also overwrites any value set here). For an externally managed cert use webhook.tls.mode=existingSecret + webhook.tls.caBundle. | `""` |
 | `webhook.validating.enabled` | Reject CR creates/updates whose selector + container set overlaps an existing CR in the same namespace. | `true` |
 | `webhook.autoRollout.enabled` | Cluster-wide default for the auto-rollout hierarchy. Per-workload / per-namespace annotations override this. | `false` |
 | `webhook.autoRollout.debounceSeconds` | How long to wait after the last CR change before patching the workload's PodTemplate. | `30` |

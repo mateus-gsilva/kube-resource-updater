@@ -26,6 +26,21 @@ rejected with 401/403 or is unreachable; `check-prometheus` reports
 Behaviour change: a sync against an unreachable Prometheus now fails up front
 instead of warning per container.
 
+**Added — externally managed webhook TLS (`webhook.tls.mode: existingSecret`).**
+Default stays `self` (the in-process reconciler, unchanged). In
+`existingSecret` mode the chart mounts an operator-provided `kubernetes.io/tls`
+Secret (`webhook.tls.secretName`, e.g. produced by cert-manager or an
+external-secrets operator) and renders `webhook.tls.caBundle` into the
+MutatingWebhookConfiguration and, when enabled, the
+ValidatingWebhookConfiguration. The reconciler then makes no API call at all —
+it never creates the Secret nor patches a caBundle — and the chart drops the
+webhook's Secret `Role` and its write access to the webhook configurations.
+Rotation needs no reloader or restart: the webhook reloads the mounted
+cert/key into its live TLS context (`webhook.tls.reloadIntervalSeconds`,
+default 30) and refuses a pair that does not load. The render fails on a
+missing Secret name or caBundle, a caBundle that is not a base64 PEM, an
+unknown mode, or existingSecret-only values set in `self` mode.
+
 ---
 
 ## 0.2.0 — Direct write-back and change guardrails (2026-10-15)

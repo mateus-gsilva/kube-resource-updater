@@ -188,8 +188,10 @@ Key choices:
   OPA Gatekeeper for cluster-wide admission infrastructure.
 - **`objectSelector` opt-out** — pods labelled `kube-resource-updater.skip: "true"` bypass
   the webhook entirely (per-pod debug escape hatch, complements the namespace-level opt-in).
-- **TLS via cert-manager** — `Certificate` resource generates a serving cert; `caBundle` is
-  injected via cert-manager's `inject-ca-from` annotation.
+- **TLS** — by default an in-process reconciler generates and rotates a self-signed serving cert
+  and patches the `caBundle`; with `webhook.tls.mode: existingSecret` the cert comes from an
+  operator-provided `kubernetes.io/tls` Secret (e.g. cert-manager) and the chart renders the
+  `caBundle`. See [Webhook TLS](reference.md#webhook-tls).
 
 ### Opt-in flow per Application
 
