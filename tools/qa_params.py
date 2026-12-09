@@ -13119,6 +13119,526 @@ def section_github_app_auth() -> None:
            _r_mr.returncode, 0)
 
 
+# --------------------------------------------------------------------------- #
+# HPA-aware rightsizing                                                        #
+# --------------------------------------------------------------------------- #
+
+class _LogCapture:
+    """Capture WARNING+ records of one logger for the duration of a `with`."""
+
+    def __init__(self, name: str):
+        import logging as _logging
+        import io as _io
+        self._logging = _logging
+        self.buf = _io.StringIO()
+        self.handler = _logging.StreamHandler(self.buf)
+        self.handler.setLevel(_logging.DEBUG)
+        self.logger = _logging.getLogger(name)
+        self._old_level = self.logger.level
+
+    def __enter__(self):
+        self.logger.addHandler(self.handler)
+        self.logger.setLevel(self._logging.DEBUG)
+        return self
+
+    def __exit__(self, *exc):
+        self.logger.removeHandler(self.handler)
+        self.logger.setLevel(self._old_level)
+
+    @property
+    def text(self) -> str:
+        return self.buf.getvalue()
+
+
+def section_hpa_config() -> None:
+    """HPA-aware knobs — defaults, ConfigMap/env parsing, annotation hierarchy,
+    validation. The resolver treats them like every other value-bearing key."""
+    _section("HPA-aware — config, env, annotations, validation")
+
+    from src.overrides import KNOWN_KEYS, parse_annotations
+    P = "kube-resource-updater."
+    rc = ResourceConfig()
+    _check("[default] hpaMode = adjust", rc.hpa_mode, "adjust")
+    _check("[default] hpaTargetMin = 50", rc.hpa_target_min, 50)
+    _check("[default] hpaTargetMax = 90", rc.hpa_target_max, 90)
+    _check("[default] hpaSkipScaledResources = false", rc.hpa_skip_scaled_resources, False)
+    _check("[default] hpaScalePointHeadroom = 0.2", rc.hpa_scale_point_headroom, 0.2)
+
+    parsed = ResourceConfig.from_dict({
+        "hpaMode": "preserve", "hpaTargetMin": "40", "hpaTargetMax": 85,
+        "hpaSkipScaledResources": "true", "hpaScalePointHeadroom": "0.35"})
+    _check("[config] hpaMode from the ConfigMap", parsed.hpa_mode, "preserve")
+    _check("[config] hpaTargetMin from the ConfigMap", parsed.hpa_target_min, 40)
+    _check("[config] hpaTargetMax from the ConfigMap", parsed.hpa_target_max, 85)
+    _check("[config] hpaSkipScaledResources from the ConfigMap", parsed.hpa_skip_scaled_resources, True)
+    _check("[config] hpaScalePointHeadroom from the ConfigMap", parsed.hpa_scale_point_headroom, 0.35)
+    _check("[config] mode is matched case-insensitively and normalised",
+           ResourceConfig.from_dict({"hpaMode": "PreserveUnlessUnderProvisioned"}).hpa_mode,
+           "preserveUnlessUnderProvisioned")
+
+    env = {"HPA_MODE": "ignore", "HPA_TARGET_MIN": "30", "HPA_TARGET_MAX": "95",
+           "HPA_SKIP_SCALED_RESOURCES": "yes", "HPA_SCALE_POINT_HEADROOM": "0.5"}
+    with patch.dict(os.environ, env):
+        e = ResourceConfig.from_env()
+    _check("[env] HPA_MODE", e.hpa_mode, "ignore")
+    _check("[env] HPA_TARGET_MIN / MAX", (e.hpa_target_min, e.hpa_target_max), (30, 95))
+    _check("[env] HPA_SKIP_SCALED_RESOURCES", e.hpa_skip_scaled_resources, True)
+    _check("[env] HPA_SCALE_POINT_HEADROOM", e.hpa_scale_point_headroom, 0.5)
+
+    for key in ("hpaMode", "hpaTargetMin", "hpaTargetMax", "hpaSkipScaledResources",
+                "hpaScalePointHeadroom"):
+        _check(f"[known] {key} is a known annotation key", key in KNOWN_KEYS, True)
+
+    eff = resolve_for_workload(
+        _base_config(),
+        {P + "hpaMode": "preserve", P + "hpaTargetMax": "80"},
+        {P + "hpaMode": "adjust", P + "hpaSkipScaledResources": "true"})
+    _check("[hier] workload annotation beats namespace for hpaMode", eff.resource.hpa_mode, "adjust")
+    _check("[hier] namespace annotation applies when the workload is silent",
+           eff.resource.hpa_target_max, 80)
+    _check("[hier] workload annotation turns hpaSkipScaledResources on",
+           eff.resource.hpa_skip_scaled_resources, True)
+
+    # Annotation parse errors: dropped with a warning, never raised.
+    with _LogCapture("src.overrides") as cap:
+        got = parse_annotations({
+            P + "hpaMode": "sideways",
+            P + "hpaTargetMin": "abc",
+            P + "hpaTargetMax": "0",
+            P + "hpaScalePointHeadroom": "-0.1",
+            P + "hpaSkipScaledResources": "maybe",
+        }, scope="workload", source="ns/wl")
+    _check("[annotation] every malformed HPA annotation is dropped", got, {})
+    for needle in ("hpaMode", "hpaTargetMin", "hpaTargetMax", "hpaScalePointHeadroom",
+                   "hpaSkipScaledResources"):
+        _check(f"[annotation] warning names {needle}", needle in cap.text, True)
+    _check("[annotation] hpaMode warning lists the allowed modes",
+           "preserveUnlessUnderProvisioned" in cap.text, True)
+    eff = resolve_for_workload(_base_config(), {P + "hpaMode": "preserve"},
+                               {P + "hpaMode": "sideways"})
+    _check("[annotation] a bad workload value falls back to the namespace layer",
+           eff.resource.hpa_mode, "preserve")
+
+    # Startup validation.
+    def _rejected(**fields) -> bool:
+        cfg = _base_config()
+        cfg.prometheus_url = "http://prom:9090"
+        cfg.create_mr = False
+        for k, v in fields.items():
+            setattr(cfg.resource, k, v)
+        try:
+            cfg.validate()
+            return False
+        except SystemExit:
+            return True
+
+    _check("[validate] defaults pass", _rejected(), False)
+    _check("[validate] unknown hpaMode rejected", _rejected(hpa_mode="sideways"), True)
+    _check("[validate] hpaTargetMin > hpaTargetMax rejected",
+           _rejected(hpa_target_min=95, hpa_target_max=60), True)
+    _check("[validate] hpaTargetMin < 1 rejected", _rejected(hpa_target_min=0), True)
+    _check("[validate] hpaTargetMax > 100 rejected", _rejected(hpa_target_max=150), True)
+    _check("[validate] negative hpaScalePointHeadroom rejected",
+           _rejected(hpa_scale_point_headroom=-0.5), True)
+    _check("[validate] hpaMode ignore with odd bounds is fine (bounds unused)",
+           _rejected(hpa_mode="ignore"), False)
+
+
+def _hpa_cfg(**kw):
+    """ResourceConfig with HPA fields overridden — the planner's `rc`."""
+    rc = ResourceConfig()
+    for k, v in kw.items():
+        setattr(rc, "hpa_" + k, v)
+    return rc
+
+
+def _hpa_obj(name="web", target="web", target_kind="Deployment", metrics=None,
+             min_r=2, max_r=10, current=3, owner=None):
+    obj = {
+        "metadata": {"name": name, "namespace": "acme"},
+        "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": target_kind, "name": target},
+                 "minReplicas": min_r, "maxReplicas": max_r,
+                 "metrics": metrics if metrics is not None else [
+                     {"type": "Resource", "resource": {"name": "cpu", "target": {
+                         "type": "Utilization", "averageUtilization": 70}}}]},
+        "status": {"currentReplicas": current},
+    }
+    if owner:
+        obj["metadata"]["ownerReferences"] = [{"kind": "ScaledObject", "name": owner}]
+    return obj
+
+
+def _scaled_object(name="web", target="web", triggers=None):
+    return {
+        "metadata": {"name": name, "namespace": "acme"},
+        "spec": {"scaleTargetRef": {"name": target}, "maxReplicaCount": 10,
+                 "triggers": triggers if triggers is not None else [
+                     {"type": "cpu", "metricType": "Utilization", "metadata": {"value": "70"}}]},
+    }
+
+
+def _hpa_api(hpas=None, scaled=None, keda_status=None, hpa_error=None):
+    """CustomObjectsApi double: lists by plural, optionally failing."""
+    from kubernetes.client.rest import ApiException
+    api = MagicMock()
+    calls = []
+
+    def _list(group, version, namespace, plural, **kw):
+        calls.append((plural, namespace))
+        if plural == "horizontalpodautoscalers":
+            if hpa_error is not None:
+                raise ApiException(status=hpa_error)
+            return {"items": (hpas or {}).get(namespace, [])}
+        if plural == "scaledobjects":
+            if keda_status is not None:
+                raise ApiException(status=keda_status)
+            return {"items": (scaled or {}).get(namespace, [])}
+        raise AssertionError(plural)
+    api.list_namespaced_custom_object.side_effect = _list
+    api.calls = calls
+    return api
+
+
+def section_hpa_discovery() -> None:
+    """Autoscaler discovery — HPA v2, KEDA ScaledObject, absent KEDA CRD."""
+    _section("HPA-aware — discovery (HPA, KEDA ScaledObject, absent CRD)")
+
+    from src import hpa as H
+
+    # ── metric kinds ────────────────────────────────────────────────────
+    a = H.parse_hpa(_hpa_obj(metrics=[
+        {"type": "Resource", "resource": {"name": "cpu", "target": {
+            "type": "Utilization", "averageUtilization": 80}}},
+        {"type": "Resource", "resource": {"name": "memory", "target": {
+            "type": "AverageValue", "averageValue": "500Mi"}}},
+        {"type": "ContainerResource", "containerResource": {
+            "name": "cpu", "container": "app", "target": {
+                "type": "Utilization", "averageUtilization": 60}}},
+        {"type": "External", "external": {"metric": {"name": "q"}, "target": {
+            "type": "AverageValue", "averageValue": "5"}}},
+    ]))
+    _check("[hpa] target ref parsed", (a.kind, a.name, a.target_kind, a.target_name),
+           ("HorizontalPodAutoscaler", "web", "Deployment", "web"))
+    _check("[hpa] Resource/Utilization parsed with its percentage",
+           (a.metrics[0].resource, a.metrics[0].kind, a.metrics[0].target), ("cpu", "Utilization", 80))
+    _check("[hpa] Resource/AverageValue is absolute (no target)",
+           (a.metrics[1].resource, a.metrics[1].kind, a.metrics[1].target),
+           ("memory", "AverageValue", None))
+    _check("[hpa] ContainerResource keeps its container",
+           (a.metrics[2].container, a.metrics[2].target), ("app", 60))
+    _check("[hpa] external metric is not a cpu/memory metric but is noted",
+           (len(a.metrics), a.has_other_metrics), (3, True))
+    _check("[hpa] only the Utilization metrics need a target",
+           [m.resource for m in a.utilization_metrics()], ["cpu", "cpu"])
+    ext = H.parse_hpa(_hpa_obj(metrics=[{"type": "External", "external": {}}]))
+    _check("[hpa] external-only HPA has no cpu/memory metrics", (ext.metrics, ext.has_other_metrics),
+           ([], True))
+
+    sat = H.parse_hpa(_hpa_obj(max_r=5, current=5))
+    _check("[hpa] currentReplicas == maxReplicas is saturated", sat.saturated, True)
+    _check("[hpa] below maxReplicas is not saturated",
+           H.parse_hpa(_hpa_obj(max_r=5, current=3)).saturated, False)
+    nostatus = _hpa_obj()
+    nostatus["status"] = {}
+    _check("[hpa] unknown currentReplicas is not saturated", H.parse_hpa(nostatus).saturated, False)
+
+    # ── KEDA ────────────────────────────────────────────────────────────
+    so = H.parse_scaled_object(_scaled_object(triggers=[
+        {"type": "cpu", "metricType": "Utilization", "metadata": {"value": "65", "containerName": "app"}},
+        {"type": "memory", "metadata": {"type": "AverageValue", "value": "300Mi"}},
+        {"type": "kafka", "metadata": {"topic": "t"}},
+    ]))
+    _check("[keda] cpu trigger -> Utilization metric with container scope",
+           (so.metrics[0].resource, so.metrics[0].kind, so.metrics[0].target, so.metrics[0].container),
+           ("cpu", "Utilization", 65, "app"))
+    _check("[keda] legacy metadata.type AverageValue is absolute",
+           (so.metrics[1].resource, so.metrics[1].kind), ("memory", "AverageValue"))
+    _check("[keda] non-resource trigger is noted, not a metric",
+           (len(so.metrics), so.has_other_metrics, so.kind, so.target_kind),
+           (2, True, "ScaledObject", "Deployment"))
+    gen = _hpa_obj(name="keda-hpa-web", max_r=10, current=10, owner="web")
+    so2 = H.parse_scaled_object(_scaled_object(), gen)
+    _check("[keda] generated HPA supplies replica counts for saturation", so2.saturated, True)
+    _check("[keda] ref points at the ScaledObject",
+           so2.ref, {"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject", "name": "web"})
+
+    # ── discover_autoscalers ────────────────────────────────────────────
+    api = _hpa_api(hpas={"acme": [_hpa_obj(name="web"),
+                                  _hpa_obj(name="keda-hpa-job", target="job", owner="job"),
+                                  _hpa_obj(name="other", target="db", target_kind="StatefulSet")]},
+                   scaled={"acme": [_scaled_object(name="job", target="job")]})
+    failed: set = set()
+    found = H.discover_autoscalers(api, ["acme"], failed)
+    _check("[discover] HPA indexed by (ns, kind, name) of its target",
+           [x.name for x in found[("acme", "Deployment", "web")]], ["web"])
+    _check("[discover] StatefulSet target indexed under its kind",
+           [x.name for x in found[("acme", "StatefulSet", "db")]], ["other"])
+    _check("[discover] KEDA ScaledObject indexed under its target",
+           [(x.kind, x.name) for x in found[("acme", "Deployment", "job")]],
+           [("ScaledObject", "job")])
+    _check("[discover] the HPA KEDA generated is not listed twice", len(found), 3)
+    _check("[discover] clean run reports no failed namespace", failed, set())
+
+    api = _hpa_api(hpas={"acme": [_hpa_obj()], "globex": [_hpa_obj(name="g", target="g")]},
+                   keda_status=404)
+    failed = set()
+    found = H.discover_autoscalers(api, ["acme", "globex"], failed)
+    _check("[keda-absent] 404 on the ScaledObject CRD is not a failure", failed, set())
+    _check("[keda-absent] HPAs are still discovered", sorted(k[2] for k in found), ["g", "web"])
+    _check("[keda-absent] the missing CRD is asked about only once",
+           sum(1 for c in api.calls if c[0] == "scaledobjects"), 1)
+
+    api = _hpa_api(keda_status=403)
+    failed = set()
+    H.discover_autoscalers(api, ["acme"], failed)
+    _check("[keda-denied] a 403 on ScaledObjects marks the namespace unknown", failed, {"acme"})
+
+    api = _hpa_api(hpa_error=500)
+    failed = set()
+    found = H.discover_autoscalers(api, ["acme", "globex"], failed)
+    _check("[hpa-error] a failed HPA list marks the namespace unknown, not empty",
+           (found, failed), ({}, {"acme", "globex"}))
+
+
+def _hc(name, base=None, new=None, usage=None):
+    """ContainerState shorthand: cpu values in millicores."""
+    from src.hpa import ContainerState
+    return ContainerState(name, baseline={"cpu": base} if base is not None else {},
+                          new={"cpu": new} if new is not None else {},
+                          usage={"cpu": usage} if usage is not None else {})
+
+
+def _hpa_plan(mode="adjust", containers=None, metrics=None, saturated=False, rc=None,
+              cr_hpa=None, oom_memory_up=False, **cfg):
+    from src import hpa as H
+    metrics = metrics if metrics is not None else [H.HpaMetric("cpu", "Utilization", 70)]
+    a = H.Autoscaler(kind="HorizontalPodAutoscaler", name="web", namespace="acme",
+                     target_kind="Deployment", target_name="web", metrics=metrics,
+                     min_replicas=2, max_replicas=10, current_replicas=10 if saturated else 3)
+    rc = rc or _hpa_cfg(mode=mode, **cfg)
+    return H.plan_autoscaler(a, containers, rc, cr_hpa=cr_hpa, oom_memory_up=oom_memory_up), rc
+
+
+def section_hpa_planning() -> None:
+    """The scale-point math: adjust / preserve / preserveUnlessUnderProvisioned,
+    bounds, the idle-HPA headroom rule, multi-container sums, skip."""
+    _section("HPA-aware — planning math (modes, bounds, idle rule, multi-container)")
+
+    from src import hpa as H
+
+    # ── adjust: in bounds ───────────────────────────────────────────────
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 800, 500)])
+    m = plan.metrics[0]
+    _check("[adjust] new target = round(1000m x 70% / 800m) = 88", m.new_target, 88)
+    _check("[adjust] the old target is the HPA's", (m.old_target, m.live_target), (70, 70))
+    _check("[adjust] request sums are pod-level", (m.old_request, m.new_request), (1000, 800))
+    _check("[adjust] scale point 700m -> 704m (round-off only)",
+           (m.old_scale_point, m.new_scale_point), (700.0, 704.0))
+    _check("[adjust] branch adjusted, request untouched", (m.branch, m.request_action, plan.requests),
+           ("adjusted", "", {}))
+    _check("[adjust] the CR section carries the ref and the new target",
+           plan.section(),
+           {"ref": {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "name": "web"},
+            "metrics": [{"resource": "cpu", "averageUtilization": 88}]})
+    _check("[adjust] the log text shows the math",
+           "round(1000m x 70% / 800m)" in m.detail and "scale point 700m -> 704m" in m.detail, True)
+    _check("[adjust] a changed target needs the autoscaler object changed", m.needs_autoscaler_change, True)
+
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 1000, 500)])
+    m = plan.metrics[0]
+    _check("[adjust] unchanged request keeps the target and says so",
+           (m.new_target, m.branch, m.needs_autoscaler_change), (70, "unchanged", False))
+    _check("[adjust] unchanged target is still carried (the webhook keeps applying it)",
+           plan.section()["metrics"][0]["averageUtilization"], 70)
+
+    # ── adjust: out of bounds, headroom rule ────────────────────────────
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 500, 300)])
+    m = plan.metrics[0]
+    _check("[adjust-oob] needed 140% > 90%: target set to the bound", (m.new_target, m.branch), (90, "bounded"))
+    _check("[adjust-oob] usage 300m: 500m x 90% = 450m >= 300m x 1.2 -> request kept",
+           (m.new_request, m.request_action, plan.requests), (500, "", {}))
+    _check("[adjust-oob] the log says which branch fired",
+           "nearest bound 90%" in m.detail and "headroom checked" in m.detail, True)
+
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 500, 450)])
+    m = plan.metrics[0]
+    _check("[adjust-oob] usage 450m: scale point would sit below usage + 20% -> request raised",
+           (m.new_request, m.request_action, plan.requests), (600, "raised-for-headroom", {"app": {"cpu": 600}}))
+    _check("[adjust-oob] ...and the target stays at the bound", (m.new_target, m.branch), (90, "bounded"))
+    _check("[adjust-oob] raised scale point is >= usage x 1.2", m.new_scale_point >= 450 * 1.2, True)
+
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 100, 900)])
+    _check("[adjust-oob] the raise never goes above the current request",
+           plan.metrics[0].new_request, 1000)
+
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 33, 30)],
+                        metrics=[H.HpaMetric("cpu", "Utilization", 90)])
+    m = plan.metrics[0]
+    _check("[idle] 90% target, 3% usage: request rises just enough for the headroom (33m -> 40m)",
+           m.new_request, 40)
+    _check("[idle] the HPA target is not touched (no GitOps drift)",
+           (m.new_target, m.live_target, m.needs_autoscaler_change), (90, 90, False))
+
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 500, None)])
+    m = plan.metrics[0]
+    _check("[adjust-oob] unknown usage: bound accepted unchecked, request untouched",
+           (m.new_target, m.new_request, "headroom not checked" in m.detail), (90, 500, True))
+
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 500, 450)], scale_point_headroom=0.0)
+    _check("[adjust-oob] headroom is configurable (0 -> 450m x 100 / 90 = 500m, no raise)",
+           plan.metrics[0].new_request, 500)
+
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 2000, 900)])
+    m = plan.metrics[0]
+    _check("[adjust-oob] request grows past the low bound: target 50%, scale point rises, no raise needed",
+           (m.new_target, m.new_request, m.branch), (50, 2000, "bounded"))
+
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 1000, 300)],
+                        metrics=[H.HpaMetric("cpu", "Utilization", 95)])
+    _check("[adjust] a target already above the max is not pulled in",
+           (plan.metrics[0].new_target, plan.metrics[0].branch), (95, "unchanged"))
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 900, 300)],
+                        metrics=[H.HpaMetric("cpu", "Utilization", 95)])
+    _check("[adjust] ...even when the needed target (106%) is out of range: kept at 95",
+           plan.metrics[0].new_target, 95)
+
+    # ── preserve ────────────────────────────────────────────────────────
+    plan, _ = _hpa_plan("preserve", [_hc("app", 1000, 500, 300)])
+    m = plan.metrics[0]
+    _check("[preserve] a request cut that would need >90% is clamped (500m -> 774m)",
+           (m.new_request, m.request_action, plan.requests), (774, "clamped", {"app": {"cpu": 774}}))
+    _check("[preserve] the target lands inside the bounds and the scale point is kept",
+           (m.new_target, abs(m.new_scale_point - m.old_scale_point) < 7), (90, True))
+    plan, _ = _hpa_plan("preserve", [_hc("app", 1000, 2000, 300)])
+    _check("[preserve] a request increase that would need <50% is clamped (2000m -> 1414m)",
+           (plan.metrics[0].new_request, plan.metrics[0].new_target), (1414, 50))
+    plan, _ = _hpa_plan("preserve", [_hc("app", 1000, 800, 300)])
+    _check("[preserve] in bounds: request untouched, target adjusts",
+           (plan.metrics[0].new_request, plan.metrics[0].new_target, plan.requests), (800, 88, {}))
+    plan, _ = _hpa_plan("preserve", [_hc("app", 1000, 33, 30)],
+                        metrics=[H.HpaMetric("cpu", "Utilization", 90)])
+    _check("[preserve] idle 90% HPA: the request cannot drop (33m -> 995m); this is the documented cost",
+           (plan.metrics[0].new_request, plan.metrics[0].new_target), (995, 90))
+    plan, _ = _hpa_plan("preserve", [_hc("app", 1000, 2000, 300)], oom_memory_up=True)
+    _check("[preserve] OOM exemption only covers memory: cpu is still clamped",
+           plan.metrics[0].new_request, 1414)
+    from src.hpa import ContainerState
+    mem = ContainerState("app", baseline={"memory": 1024 << 20}, new={"memory": 2048 << 20},
+                         usage={"memory": 900 << 20})
+    plan, _ = _hpa_plan("preserve", [mem], metrics=[H.HpaMetric("memory", "Utilization", 70)],
+                        oom_memory_up=True)
+    _check("[preserve] OOM-driven memory growth is not clamped",
+           (plan.metrics[0].new_request, plan.requests), (2048 << 20, {}))
+    plan, _ = _hpa_plan("preserve", [mem], metrics=[H.HpaMetric("memory", "Utilization", 70)])
+    _check("[preserve] ...but a plain memory increase is, to a whole MiB",
+           plan.metrics[0].new_request % (1 << 20), 0)
+
+    # ── preserveUnlessUnderProvisioned ──────────────────────────────────
+    plan, _ = _hpa_plan("preserveUnlessUnderProvisioned", [_hc("app", 1000, 1500, 900)], saturated=True)
+    m = plan.metrics[0]
+    _check("[unless] saturated at maxReplicas + request increase: request allowed",
+           (m.new_request, plan.requests), (1500, {}))
+    _check("[unless] ...target kept, the scale point rises 700m -> 1050m",
+           (m.new_target, m.branch, m.new_scale_point), (70, "saturated-increase", 1050.0))
+    plan, _ = _hpa_plan("preserveUnlessUnderProvisioned", [_hc("app", 1000, 1500, 900)], saturated=False)
+    _check("[unless] not saturated: behaves like preserve (1500m needs 47%, clamped to 1414m)",
+           plan.metrics[0].new_request, 1414)
+    plan, _ = _hpa_plan("preserveUnlessUnderProvisioned", [_hc("app", 1000, 500, 300)], saturated=True)
+    _check("[unless] saturated but a decrease: still clamped like preserve",
+           plan.metrics[0].new_request, 774)
+
+    # ── ignore / non-utilization ────────────────────────────────────────
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 800, 500)],
+                        metrics=[H.HpaMetric("cpu", "AverageValue", None)])
+    _check("[averagevalue] absolute target: nothing to adjust, nothing carried",
+           (plan.metrics, plan.requests, plan.section()), ([], {}, None))
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 800, 500)], metrics=[])
+    _check("[external-only] no cpu/memory metric: nothing to adjust",
+           (plan.metrics, plan.section()), ([], None))
+
+    # ── multi-container: Utilization is on the pod sum ──────────────────
+    two = [_hc("app", 600, 500, 200), _hc("side", 400, 400, 100)]
+    plan, _ = _hpa_plan(containers=two)
+    m = plan.metrics[0]
+    _check("[multi] old/new request are the pod sums (1000m -> 900m)", (m.old_request, m.new_request), (1000, 900))
+    _check("[multi] target uses the sum: round(1000 x 70% / 900) = 78 (per-container math would give 84)",
+           m.new_target, 78)
+    two = [_hc("app", 600, 300, 200), _hc("side", 400, 400, 100)]
+    plan, _ = _hpa_plan("preserve", two)
+    m = plan.metrics[0]
+    got = plan.requests
+    _check("[multi] preserve clamps the SUM (700m -> >=774m) and spreads it over both containers",
+           (m.new_request >= 774, got["app"]["cpu"] > 300, got["side"]["cpu"] > 400), (True, True, True))
+    _check("[multi] spread keeps the ratio (within rounding)",
+           abs(got["app"]["cpu"] / got["side"]["cpu"] - 300 / 400) < 0.01, True)
+    _check("[multi] clamped sum lands the target in bounds", 50 <= m.new_target <= 90, True)
+    fixed = [_hc("app", 600, 300, 200), _hc("side", 400, None, None)]
+    plan, _ = _hpa_plan("preserve", fixed)
+    _check("[multi] a container the tool does not manage keeps its request; the managed one absorbs the clamp",
+           (plan.requests, plan.metrics[0].new_request), ({"app": {"cpu": 374}}, 774))
+    scoped = [_hc("app", 600, 300, 200), _hc("side", 400, 400, 100)]
+    plan, _ = _hpa_plan(containers=scoped, metrics=[H.HpaMetric("cpu", "Utilization", 70, "app")])
+    m = plan.metrics[0]
+    _check("[container-scoped] a container metric (ContainerResource / KEDA containerName) uses that container only",
+           (m.old_request, m.new_request, m.new_target, m.scope), (600, 300, 90, ("app",)))
+    _check("[container-scoped] the CR entry names the container",
+           plan.section()["metrics"][0].get("container"), "app")
+    plan, _ = _hpa_plan(containers=scoped, metrics=[H.HpaMetric("cpu", "Utilization", 70, "nope")])
+    _check("[container-scoped] a container the workload does not have: no change, a note",
+           (plan.metrics, len(plan.notes)), ([], 1))
+    plan, _ = _hpa_plan(containers=[_hc("app", None, 300, 200)])
+    _check("[no-baseline] a container with no request to preserve: target not adjusted, a note",
+           (plan.metrics, len(plan.notes)), ([], 1))
+
+    # ── hpaSkipScaledResources ──────────────────────────────────────────
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 300, 200)], skip_scaled_resources=True)
+    m = plan.metrics[0]
+    _check("[skip] the scaled resource is held at what pods run with (300m -> 1000m)",
+           plan.requests, {"app": {"cpu": 1000}})
+    _check("[skip] target untouched, nothing carried onto the CR",
+           (m.new_target, m.branch, m.emit, plan.section()), (70, "skipped", False, None))
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 300, 200)], skip_scaled_resources=True,
+                        cr_hpa={"ref": {"kind": "HorizontalPodAutoscaler", "name": "web"},
+                                "metrics": [{"resource": "cpu", "averageUtilization": 88}]})
+    _check("[skip] a target the CR already carries keeps being carried (no silent revert)",
+           (plan.metrics[0].new_target, plan.section()["metrics"][0]["averageUtilization"]), (88, 88))
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 300, 200)], skip_scaled_resources=True,
+                        metrics=[H.HpaMetric("cpu", "AverageValue", None)])
+    _check("[skip] AverageValue resources are held too", plan.requests, {"app": {"cpu": 1000}})
+
+    # ── CR baseline ─────────────────────────────────────────────────────
+    plan, _ = _hpa_plan(containers=[_hc("app", 800, 800, 500)],
+                        cr_hpa={"ref": {"kind": "HorizontalPodAutoscaler", "name": "web"},
+                                "metrics": [{"resource": "cpu", "averageUtilization": 88}]})
+    m = plan.metrics[0]
+    _check("[cr-baseline] the CR's target (not the possibly un-reapplied live one) is the baseline",
+           (m.old_target, m.new_target, m.live_target, m.branch), (88, 88, 70, "unchanged"))
+    _check("[cr-baseline] ...and the autoscaler object is flagged as needing the change",
+           m.needs_autoscaler_change, True)
+    plan, _ = _hpa_plan(containers=[_hc("app", 800, 800, 500)],
+                        cr_hpa={"ref": {"kind": "HorizontalPodAutoscaler", "name": "someone-else"},
+                                "metrics": [{"resource": "cpu", "averageUtilization": 88}]})
+    _check("[cr-baseline] a CR section for another autoscaler is ignored", plan.metrics[0].old_target, 70)
+
+    # ── finalize: hard invariants move the request ──────────────────────
+    cs = [_hc("app", 1000, 800, 500)]
+    plan, rc = _hpa_plan(containers=cs)
+    H.finalize_plan(plan, cs, {"app": {"cpu": 1000}}, rc)
+    m = plan.metrics[0]
+    _check("[finalize] target is re-derived from the request that ends up in the CR",
+           (m.new_request, m.new_target), (1000, 70))
+    cs = [_hc("app", 1000, 500, 450)]
+    plan, rc = _hpa_plan("preserve", cs)
+    H.finalize_plan(plan, cs, {"app": {"cpu": 500}}, rc)
+    m = plan.metrics[0]
+    _check("[finalize] a max bound that undoes a preserve clamp: target falls back to the bound",
+           (m.new_request, m.new_target, m.branch), (500, 90, "bounded"))
+
+    # ── pure helpers ────────────────────────────────────────────────────
+    _check("[math] needed_target rounds half up (87.5 -> 88)", H.needed_target(1000, 70, 800), 88)
+    _check("[math] needed_target (1000, 70, 1000) is the same target", H.needed_target(1000, 70, 1000), 70)
+
+
 def main() -> int:
     section_grow_shrink()
     section_floors()
@@ -13208,6 +13728,9 @@ def main() -> int:
     section_restart_query_retry()
     section_direct_delete_paths()
     section_gitops_unreadable_live_state()
+    section_hpa_config()
+    section_hpa_discovery()
+    section_hpa_planning()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

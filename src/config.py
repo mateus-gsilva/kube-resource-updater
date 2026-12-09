@@ -52,6 +52,16 @@ def _opt_float(val) -> "float | None":
         return None
 
 
+def _hpa_mode(val) -> str:
+    """Normalise an `hpaMode` value to its canonical spelling.
+
+    An unrecognised value is returned unchanged so `Config.validate()` can
+    reject it with the allowed list instead of the loader guessing.
+    """
+    from src.hpa import normalize_mode
+    return normalize_mode(str(val if val is not None else "adjust")) or str(val)
+
+
 def _int_bound(val, default: int = 0, *, field: str = "") -> int:
     """Convert a ConfigMap value to an int, guarding against YAML bool coercion.
 
@@ -158,6 +168,22 @@ class ResourceConfig:
     # Minimum hours between two non-OOM changes of one workload's CR,
     # measured from the CR's `last-changed` annotation. 0 disables.
     cooldown_hours: float = 0.0
+    # ── HPA-aware rightsizing (see src/hpa.py) ───────────────────────────
+    # How to treat an HPA / KEDA ScaledObject that scales the workload on a
+    # `Utilization` target (a percentage of the pod's request): `adjust`
+    # (default) moves the target so the scale point request x target stays
+    # put; `preserve` clamps the request instead; `preserveUnlessUnder-
+    # Provisioned` is `preserve` except it lets requests grow when the HPA is
+    # saturated at maxReplicas; `ignore` rightsizes as if no HPA existed.
+    hpa_mode: str = "adjust"
+    # Bounds (percent) for a target the tool is willing to write.
+    hpa_target_min: int = 50
+    hpa_target_max: int = 90
+    # Never touch the requests of the resources an HPA scales on.
+    hpa_skip_scaled_resources: bool = False
+    # When the needed target is out of bounds, the scale point may drop only
+    # while it stays at least this fraction above observed usage.
+    hpa_scale_point_headroom: float = 0.2
 
     @property
     def effective_cpu_request_margin(self) -> float:
@@ -230,6 +256,12 @@ class ResourceConfig:
             emit_cpu_limits=_bool(d.get("emitCpuLimits", True), default=True),
             max_change_percent=float(d.get("maxChangePercent", 0) or 0),
             cooldown_hours=float(d.get("cooldownHours", 0) or 0),
+            # HPA-aware (grouped; see src/hpa.py)
+            hpa_mode=_hpa_mode(d.get("hpaMode", "adjust")),
+            hpa_target_min=_int_bound(d.get("hpaTargetMin", 50), default=50, field="hpaTargetMin"),
+            hpa_target_max=_int_bound(d.get("hpaTargetMax", 90), default=90, field="hpaTargetMax"),
+            hpa_skip_scaled_resources=_bool(d.get("hpaSkipScaledResources", False)),
+            hpa_scale_point_headroom=float(d.get("hpaScalePointHeadroom", 0.2)),
         )
 
     @classmethod
@@ -268,6 +300,12 @@ class ResourceConfig:
             emit_cpu_limits=os.environ.get("EMIT_CPU_LIMITS", "true").lower() in ("1", "true", "yes"),
             max_change_percent=float(os.environ.get("MAX_CHANGE_PERCENT", "0") or 0),
             cooldown_hours=float(os.environ.get("COOLDOWN_HOURS", "0") or 0),
+            # HPA-aware (grouped; see src/hpa.py)
+            hpa_mode=_hpa_mode(os.environ.get("HPA_MODE", "adjust")),
+            hpa_target_min=int(os.environ.get("HPA_TARGET_MIN", "50")),
+            hpa_target_max=int(os.environ.get("HPA_TARGET_MAX", "90")),
+            hpa_skip_scaled_resources=os.environ.get("HPA_SKIP_SCALED_RESOURCES", "false").lower() in ("1", "true", "yes"),
+            hpa_scale_point_headroom=float(os.environ.get("HPA_SCALE_POINT_HEADROOM", "0.2")),
         )
 
 
@@ -481,6 +519,9 @@ class Config:
                 f"config.cooldownHours = {rc.cooldown_hours} is negative — "
                 f"use 0 to disable the cooldown"
             )
+
+        from src.hpa import config_errors as _hpa_config_errors
+        errors.extend(_hpa_config_errors(rc))
 
         # Per-type margins (optional fields; None = inherit marginFraction).
         for attr, label in [
