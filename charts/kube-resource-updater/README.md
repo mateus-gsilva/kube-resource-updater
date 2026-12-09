@@ -174,12 +174,13 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`. Every
 | `config.emitCpuLimits` | Write limits.cpu into the CR (false = requests-only CPU) | `true` |
 | `config.maxChangePercent` | Max % a value may move per sync vs its current value (0 = disabled) | `0` |
 | `config.cooldownHours` | Minimum hours between non-OOM changes of one workload (0 = disabled) | `0` |
-| `config.hpaMode` | How to treat an autoscaler on a Utilization target: adjust, preserve, preserveUnlessUnderProvisioned or ignore | `adjust` |
+| `config.hpaMode` | How to treat an autoscaler on a Utilization target: ignore, adjust, preserve or preserveUnlessUnderProvisioned. `ignore` changes nothing on upgrade and renders no autoscaler RBAC | `ignore` |
 | `config.hpaTargetMin` | Lowest target (percent) the tool will write to an autoscaler | `50` |
 | `config.hpaTargetMax` | Highest target (percent) the tool will write to an autoscaler | `90` |
 | `config.hpaSkipScaledResources` | Never rightsize the resources an autoscaler scales on | `false` |
 | `config.hpaScalePointHeadroom` | Fraction above observed usage the scale point must keep when the needed target is out of bounds | `0.2` |
 | `config.hpaTargetDeadband` | A recomputed target within this many points of the one in effect is not written (0 = always follow) | `2` |
+| `rbac.autoscalerRead` | Grant the sync read access to autoscalers under a global hpaMode ignore (per-workload opt-in by annotation) | `false` |
 | `config.hpaAdapters` | Scaler adapter ids to look for besides plain HPAs (e.g. `[keda]`); each enabled id adds a read grant and, with `webhook.hpa.enabled`, a webhook rule | `[]` |
 | `config.oomDetectionEnabled` | Detect OOMKilled and bump memory at sync time | `true` |
 | `config.oomBumpFactor` | Multiplier on the limit at OOM time (1.5 = +50% headroom). Bumped value also stamped as the CR's `oom-floor` annotation. | `1.5` |

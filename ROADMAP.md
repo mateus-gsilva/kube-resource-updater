@@ -47,9 +47,8 @@ None open.
 | | Item |
 |---|---|
 | 🟡 | **Re-admit an autoscaler when its CR changes** — the webhook applies `spec.hpa` when the HPA is created or updated, so a CR change alone does not reach it until the next write (a GitOps sync, `kubectl apply`, or a manual `annotate`). A touch from the webhook on CR change would close the gap, mirroring `autoRollout` for pods. |
-| 🟡 | **Target deadband** — small request wiggles move the target by a point or two each sync; a minimum delta before `spec.hpa` changes would quiet that. |
 | 🟡 | **More scaler adapters** — the adapter interface (`src/hpa_adapters.py`) is in place with one implementation; others that generate an HPA from their own object can be added the same way. |
-| 🟢 | **Usage for unmanaged containers** — the idle-HPA headroom check is skipped when a pod has a container the tool does not size (no usage figure for it); querying its usage would cover that case. |
+| 🟡 | **Apply a target only after the rollout of the new requests completes** — between an autoscaler change and the pod restart the scale point is off by the old/new request ratio; documented, not closed. |
 
 ### Workload coverage
 
