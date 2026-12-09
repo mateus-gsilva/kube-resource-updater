@@ -27,6 +27,7 @@ import argparse
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from kubernetes import client
@@ -36,7 +37,7 @@ from src.config import Config
 from src.discovery import list_enabled_namespaces
 from src.k8s import load_config
 from src.overrides import is_workload_skipped, resolve_for_workload, resolve_skip_containers
-from src.prometheus import check_connectivity, check_data_access, configure_request_auth
+from src.prometheus import check_connectivity, configure_request_auth, probe_data_access
 from src.workload import WorkloadRecommendation, list_workloads
 from src.writeback import log_git_credentials_state
 from src.writeback_webhook import GitPushError, write_back_webhook_all
@@ -113,16 +114,31 @@ def _configure_prometheus_access(cfg: Config) -> None:
                   ", ".join(sorted(cfg.prometheus_headers)) or "none", auth)
 
 
+# Pauses before each retry of the preflight: 1 attempt + 3 retries, so a blip
+# at CronJob start (Prometheus or a proxy restarting) does not fail the run.
+PREFLIGHT_BACKOFF_SECONDS = (2, 5, 10)
+
+
 def _prometheus_preflight(cfg: Config) -> int:
     """Fail loudly when the Prometheus URL answers but holds no data for us.
 
     A wrong or missing multi-tenant header yields HTTP 200 with an empty
     result, which the per-container queries would silently treat as "no
-    history". 0 = go, 1 = abort the sync (nothing is written).
+    history". Transient failures are retried with backoff; rejected
+    credentials and redirects are definitive. 0 = go, 1 = abort the sync
+    (nothing is written).
     """
-    ok, detail = check_data_access(cfg.prometheus_url, cfg.prometheus_sanity_query)
-    if ok:
-        return 0
+    attempts = len(PREFLIGHT_BACKOFF_SECONDS) + 1
+    for attempt in range(attempts):
+        ok, detail, retryable = probe_data_access(cfg.prometheus_url, cfg.prometheus_sanity_query)
+        if ok:
+            return 0
+        if not retryable or attempt == attempts - 1:
+            break
+        pause = PREFLIGHT_BACKOFF_SECONDS[attempt]
+        _log.warning("[prometheus] data-access check failed (%s) — retrying in %ds (%d/%d)",
+                     detail, pause, attempt + 1, attempts - 1)
+        time.sleep(pause)
     _log.error("[prometheus] data-access check failed for %s: %s — aborting the sync before "
                "anything is written", cfg.prometheus_url, detail)
     return 1

@@ -11,6 +11,7 @@ import re
 import requests
 
 from . import log as _log_module
+from .config import DEFAULT_SANITY_QUERY
 
 _log = _log_module.get(__name__)
 
@@ -818,45 +819,55 @@ def prefetch_prometheus_parallel(
             f.result()
 
 
-DEFAULT_SANITY_QUERY = "count(up)"
+def probe_data_access(url: str, query: str = DEFAULT_SANITY_QUERY) -> tuple[bool, str, bool]:
+    """Like `check_data_access` but also says whether a failure is worth retrying.
+
+    Returns `(ok, detail, retryable)`. Definitive failures — rejected
+    credentials (401/403) and a redirect — are not retryable; a connection
+    error, a 5xx, an unparseable body or an empty result may be a transient
+    blip (Prometheus restarting, a failing-over proxy) and are.
+    """
+    if not query:
+        return True, "disabled", False
+    try:
+        resp = _get(f"{url}/api/v1/query", params={"query": query}, timeout=30)
+    except PrometheusRedirect as exc:
+        return False, f"{query!r} could not be queried: {exc}", False
+    except Exception as exc:
+        return False, f"{query!r} could not be queried: {_safe_exc(exc)}", True
+    if resp.status_code in (401, 403):
+        return False, (f"{query!r} was rejected with HTTP {resp.status_code} — check the "
+                       f"Prometheus credentials (bearer token / basic auth / headers)"), False
+    if not resp.ok:
+        return False, f"{query!r} failed with HTTP {resp.status_code}", True
+    try:
+        result = resp.json().get("data", {}).get("result", [])
+    except Exception as exc:
+        return False, f"{query!r} returned an unparseable body: {_safe_exc(exc)}", True
+    if not result:
+        return False, (f"{query!r} returned no series — the backend answered but holds no "
+                       f"data for this caller. On a multi-tenant backend this is the wrong or "
+                       f"missing tenant header (config.prometheusHeaders); "
+                       f"otherwise the URL points at an empty Prometheus. Set "
+                       f"config.prometheusSanityQuery to '' only if this backend lacks the series"), True
+    return True, f"{len(result)} series", False
 
 
 def check_data_access(url: str, query: str = DEFAULT_SANITY_QUERY) -> tuple[bool, str]:
     """Prove the configured URL + credentials can actually READ data.
 
     Multi-tenant backends answer HTTP 200 with an EMPTY result when the tenant
-    header is missing or wrong, so a
-    reachable URL proves nothing: every per-container query would then
-    "succeed" with no series and the sync would run on nothing. A sanity query
-    that must return at least one series (`count(up)` by default — every
-    Prometheus-compatible backend scraping anything has `up`) turns that into
-    a loud failure.
+    header is missing or wrong, so a reachable URL proves nothing: every
+    per-container query would then "succeed" with no series and the sync would
+    run on nothing. The sanity query must return at least one series — by
+    default `count(container_memory_working_set_bytes)`, a series the tool
+    itself reads. An empty `query` disables the check: `(True, "disabled")`
+    without any request.
 
-    Returns `(ok, detail)`. An empty `query` disables the check (backends with
-    no `up` series): `(True, "disabled")` without any request.
+    Returns `(ok, detail)`.
     """
-    if not query:
-        return True, "disabled"
-    try:
-        resp = _get(f"{url}/api/v1/query", params={"query": query}, timeout=30)
-    except Exception as exc:
-        return False, f"{query!r} could not be queried: {_safe_exc(exc)}"
-    if resp.status_code in (401, 403):
-        return False, (f"{query!r} was rejected with HTTP {resp.status_code} — check the "
-                       f"Prometheus credentials (bearer token / basic auth / headers)")
-    if not resp.ok:
-        return False, f"{query!r} failed with HTTP {resp.status_code}"
-    try:
-        result = resp.json().get("data", {}).get("result", [])
-    except Exception as exc:
-        return False, f"{query!r} returned an unparseable body: {_safe_exc(exc)}"
-    if not result:
-        return False, (f"{query!r} returned no series — the backend answered but holds no "
-                       f"data for this caller. On a multi-tenant backend this is the wrong or "
-                       f"missing tenant header (config.prometheusHeaders); "
-                       f"otherwise the URL points at an empty Prometheus. Set "
-                       f"config.prometheusSanityQuery to '' only if this backend has no `up` series")
-    return True, f"{len(result)} series"
+    ok, detail, _retryable = probe_data_access(url, query)
+    return ok, detail
 
 
 def check_connectivity(url: str, sanity_query: str = DEFAULT_SANITY_QUERY) -> str:

@@ -123,6 +123,7 @@ Run:
 #   section_review_fix_4_6_prometheus_wire         Review fixes 4-6 — header schema, redirects, basic-auth strip, Authorization
 #   section_review_fix_7_tls_reload_atomicity      Review fix 7 — TLS hot reload atomicity + wiring behaviour
 #   section_review_wiring_behaviour                Wiring — cmd_sync / check-prometheus apply Prometheus access (behaviour)
+#   section_review_fix_8_sanity_query_and_retry    Review fix 8 — sanity query default + preflight retry/backoff
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -12969,7 +12970,7 @@ def section_prometheus_auth_headers() -> None:
     import main as _main
     cfg = _base_config()
     cfg.prometheus_url = "http://prom-pf:9090"
-    with patch("src.prometheus.requests.get", return_value=_resp([])):
+    with patch("src.prometheus.requests.get", return_value=_resp([])), patch("main.time.sleep"):
         _check("[tenant-guard] sync preflight returns 1 on empty data", _main._prometheus_preflight(cfg), 1)
     with patch("src.prometheus.requests.get", return_value=_resp([{"value": [0, "9"]}])):
         _check("[tenant-guard] sync preflight returns 0 with data", _main._prometheus_preflight(cfg), 0)
@@ -12993,7 +12994,8 @@ def section_prometheus_auth_headers() -> None:
         os.environ.pop(k, None)
     cfg = _load("  prometheusHeaders:\n    X-Tenant-Id: acme\n", {})
     _check("[config] prometheusHeaders map parsed", cfg.prometheus_headers, {"X-Tenant-Id": "acme"})
-    _check("[config] sanity query defaults to count(up)", cfg.prometheus_sanity_query, "count(up)")
+    _check("[config] sanity query defaults to a series the tool reads", cfg.prometheus_sanity_query,
+           "count(container_memory_working_set_bytes)")
     cfg = _load("  prometheusHeaders:\n    X-Tenant-Id: acme\n",
                 {"PROMETHEUS_HEADERS": _json.dumps({"x-tenant-id": "globex", "X-Api-Key": "k"}),
                  "PROMETHEUS_BEARER_TOKEN": "tok"})
@@ -14318,6 +14320,70 @@ def section_review_wiring_behaviour() -> None:
     _prom.configure_request_auth()
 
 
+def section_review_fix_8_sanity_query_and_retry() -> None:
+    """Review fix 8: the sanity query checks a series the tool actually reads, and
+    the sync preflight retries transient failures before aborting."""
+    _section("Review fix 8 — sanity query default + preflight retry/backoff")
+
+    import tempfile
+    import main as _main
+    import src.prometheus as _prom
+    from src.config import Config as _Config
+
+    want = "count(container_memory_working_set_bytes)"
+    _check("[default] module default is a series the tool reads", _prom.DEFAULT_SANITY_QUERY, want)
+    _check("[default] Config dataclass default", _base_config().prometheus_sanity_query, want)
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        f.write("config:\n  prometheusUrl: http://p:9090\n")
+        path = f.name
+    try:
+        _check("[default] ConfigMap without the key", _Config.from_file(path).prometheus_sanity_query, want)
+    finally:
+        os.unlink(path)
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if helm and os.path.isdir(chart_dir):
+        r = subprocess.run([helm, "template", "kru", chart_dir, "--set", "config.prometheusUrl=http://p:9090",
+                            "--set", "config.writebackMode=direct", "--show-only", "templates/configmap.yaml"],
+                           capture_output=True, text=True)
+        _check("[default] chart renders the same default", f"prometheusSanityQuery: {want}" in r.stdout, True)
+
+    def _resp(result=None, status=200):
+        m = MagicMock()
+        m.status_code = status
+        m.ok = 200 <= status < 300
+        m.json.return_value = {"data": {"result": result if result is not None else []}}
+        return m
+
+    cfg = _base_config()
+    cfg.prometheus_url = "http://prom-retry:9090"
+    ok_resp = _resp([{"value": [0, "9"]}])
+
+    def _run(side_effect):
+        with patch("src.prometheus.requests.get", side_effect=side_effect) as g, \
+             patch("main.time.sleep") as sl:
+            rc = _main._prometheus_preflight(cfg)
+        return rc, g.call_count, [c.args[0] for c in sl.call_args_list]
+
+    _check("[retry] first attempt succeeds: no sleep", _run([ok_resp]), (0, 1, []))
+    _check("[retry] transient blip then success: retried with 2s backoff",
+           _run([ConnectionError("blip"), ok_resp]), (0, 2, [2]))
+    _check("[retry] empty twice then data: backoff 2s, 5s",
+           _run([_resp([]), _resp([]), ok_resp]), (0, 3, [2, 5]))
+    _check("[retry] persistent failure: 1 + 3 retries with 2s/5s/10s, then abort",
+           _run([ConnectionError("down")] * 4), (1, 4, [2, 5, 10]))
+    _check("[retry] persistently empty (wrong tenant): aborts after the retries",
+           _run([_resp([])] * 4), (1, 4, [2, 5, 10]))
+    _check("[retry] 401/403 are definitive: no retry", _run([_resp(status=401)]), (1, 1, []))
+    redir = _resp(status=302)
+    redir.headers = {"Location": "https://other.example.com/"}
+    _check("[retry] a redirect is definitive: no retry", _run([redir]), (1, 1, []))
+    cfg.prometheus_sanity_query = ""
+    _check("[retry] disabled check never queries", _run([]), (0, 0, []))
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -14699,6 +14765,7 @@ def main() -> int:
     section_review_fix_4_6_prometheus_wire()
     section_review_fix_7_tls_reload_atomicity()
     section_review_wiring_behaviour()
+    section_review_fix_8_sanity_query_and_retry()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

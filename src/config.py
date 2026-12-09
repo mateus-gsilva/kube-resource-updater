@@ -16,6 +16,11 @@ from pathlib import Path
 
 _log = logging.getLogger(__name__)
 
+# PromQL the sync runs before any work; it must return at least one series.
+# A series the tool itself reads, so "answers but holds no data for this
+# caller" (e.g. a wrong tenant) is caught. "" disables the check.
+DEFAULT_SANITY_QUERY = "count(container_memory_working_set_bytes)"
+
 CONFIG_FILE = "/etc/kube-resource-updater/config.yaml"
 
 
@@ -167,7 +172,7 @@ def _prometheus_access_kwargs(cm_headers, sanity_query) -> dict:
         prometheus_basic_username=os.environ.get("PROMETHEUS_BASIC_AUTH_USERNAME", "").strip(),
         prometheus_basic_password=os.environ.get("PROMETHEUS_BASIC_AUTH_PASSWORD", "").strip(),
         # None (key absent) keeps the default; an explicit "" disables the guard.
-        prometheus_sanity_query=("count(up)" if sanity_query is None else str(sanity_query).strip()),
+        prometheus_sanity_query=(DEFAULT_SANITY_QUERY if sanity_query is None else str(sanity_query).strip()),
         prometheus_auth_errors=errors,
     )
 
@@ -497,7 +502,7 @@ class Config:
     prometheus_bearer_token: str = ""
     prometheus_basic_username: str = ""
     prometheus_basic_password: str = ""
-    prometheus_sanity_query: str = "count(up)"
+    prometheus_sanity_query: str = DEFAULT_SANITY_QUERY
     prometheus_auth_errors: list = field(default_factory=list)
 
     @property
