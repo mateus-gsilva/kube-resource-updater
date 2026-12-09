@@ -48,6 +48,48 @@ def configure_request_auth(
     _request_headers = hdrs
 
 
+_URL_USERINFO_RE = re.compile(r"(://)[^/@\s]+@")
+
+
+def _invalid_header_names() -> list[str]:
+    """Names (never values) of configured headers `requests` would refuse."""
+    from .config import header_value_problem
+    bad = [name for name, value in _request_headers.items()
+           if name != "Authorization" and header_value_problem(value)]
+    auth = _request_headers.get("Authorization", "")
+    if auth.startswith("Bearer ") and (header_value_problem(auth[7:]) or any(c.isspace() for c in auth[7:])):
+        bad.append("Authorization")
+    elif _request_auth is not None and any(
+            header_value_problem(part) for part in _request_auth):
+        bad.append("Authorization (basic auth)")
+    return bad
+
+
+def _safe_exc(exc: BaseException) -> str:
+    """Text of `exc` that is safe to log: never includes a header or credential value.
+
+    `requests.InvalidHeader` quotes the offending value, so it is replaced by a
+    fixed message naming only the header. Any other exception text has the
+    configured secrets and URL userinfo scrubbed.
+    """
+    if isinstance(exc, requests.exceptions.InvalidHeader):
+        names = _invalid_header_names()
+        return ("a configured request header is invalid"
+                + (f" (header: {', '.join(names)})" if names else "")
+                + " — fix config.prometheusHeaders / the Prometheus credentials Secret")
+    text = str(exc)
+    secrets = [v for v in _request_headers.values() if len(v) >= 4]
+    if _request_auth:
+        secrets.extend(part for part in _request_auth if part)
+    bearer = _request_headers.get("Authorization", "")
+    if bearer.startswith("Bearer "):
+        secrets.append(bearer[7:])
+    for secret in sorted(set(secrets), key=len, reverse=True):
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    return _URL_USERINFO_RE.sub(r"\1[redacted]@", text)
+
+
 def _http_kwargs() -> dict:
     """Extra `requests.get` kwargs; empty when nothing is configured."""
     kw: dict = {}
@@ -270,7 +312,7 @@ def _detect_scrape_interval_uncached(prometheus_url: str) -> str:
                     )
                     return chosen
     except Exception as exc:
-        _log.debug("[prometheus] targets API failed during scrape interval detection: %s", exc)
+        _log.debug("[prometheus] targets API failed during scrape interval detection: %s", _safe_exc(exc))
 
     # --- Fallback: global.scrape_interval from /api/v1/status/config YAML ---
     try:
@@ -294,7 +336,7 @@ def _detect_scrape_interval_uncached(prometheus_url: str) -> str:
                         )
                         return val
     except Exception as exc:
-        _log.debug("[prometheus] status/config failed during scrape interval detection: %s", exc)
+        _log.debug("[prometheus] status/config failed during scrape interval detection: %s", _safe_exc(exc))
 
     _log.warning(
         "[prometheus] scrape interval detection failed (no cadvisor targets via "
@@ -361,7 +403,7 @@ def query_cpu_max_m(
         _cache[key] = result
         return result
     except Exception as exc:
-        _log.warning("Prometheus CPU limit query failed (%s/%s): %s", namespace, container, exc)
+        _log.warning("Prometheus CPU limit query failed (%s/%s): %s", namespace, container, _safe_exc(exc))
         _record_query_error(namespace)
         _cache[key] = None
         return None
@@ -407,7 +449,7 @@ def query_memory_max_bytes(
         _mem_cache[key] = result
         return result
     except Exception as exc:
-        _log.warning("Prometheus memory limit query failed (%s/%s): %s", namespace, container, exc)
+        _log.warning("Prometheus memory limit query failed (%s/%s): %s", namespace, container, _safe_exc(exc))
         _record_query_error(namespace)
         _mem_cache[key] = None
         return None
@@ -466,7 +508,7 @@ def query_cpu_request_m(
         _req_cpu_cache[key] = result
         return result
     except Exception as exc:
-        _log.warning("Prometheus CPU request query failed (%s/%s): %s", namespace, container, exc)
+        _log.warning("Prometheus CPU request query failed (%s/%s): %s", namespace, container, _safe_exc(exc))
         _record_query_error(namespace)
         _req_cpu_cache[key] = None
         return None
@@ -515,7 +557,7 @@ def query_mem_request_bytes(
         _req_mem_cache[key] = result
         return result
     except Exception as exc:
-        _log.warning("Prometheus memory request query failed (%s/%s): %s", namespace, container, exc)
+        _log.warning("Prometheus memory request query failed (%s/%s): %s", namespace, container, _safe_exc(exc))
         _record_query_error(namespace)
         _req_mem_cache[key] = None
         return None
@@ -582,7 +624,7 @@ def query_restart_count(
         _restart_cache[key] = result
         return result
     _log.warning("Prometheus restart-count query failed after one retry (%s/%s): %s",
-                 namespace, container, last_exc)
+                 namespace, container, _safe_exc(last_exc) if last_exc else last_exc)
     _record_query_error(namespace)
     _restart_status[key] = "query-error"
     _restart_cache[key] = None
@@ -693,7 +735,7 @@ def _run_sample_count_query(
         _sample_count_cache[cache_key] = result
         return result
     except Exception as exc:
-        _log.warning("Prometheus sample-count query failed (%s/%s): %s", namespace, container, exc)
+        _log.warning("Prometheus sample-count query failed (%s/%s): %s", namespace, container, _safe_exc(exc))
         _record_query_error(namespace)
         _sample_count_cache[cache_key] = None
         return None
@@ -772,7 +814,7 @@ def check_data_access(url: str, query: str = DEFAULT_SANITY_QUERY) -> tuple[bool
         resp = requests.get(f"{url}/api/v1/query", params={"query": query},
                             timeout=30, **_http_kwargs())
     except Exception as exc:
-        return False, f"{query!r} could not be queried: {exc}"
+        return False, f"{query!r} could not be queried: {_safe_exc(exc)}"
     if resp.status_code in (401, 403):
         return False, (f"{query!r} was rejected with HTTP {resp.status_code} — check the "
                        f"Prometheus credentials (bearer token / basic auth / headers)")
@@ -781,7 +823,7 @@ def check_data_access(url: str, query: str = DEFAULT_SANITY_QUERY) -> tuple[bool
     try:
         result = resp.json().get("data", {}).get("result", [])
     except Exception as exc:
-        return False, f"{query!r} returned an unparseable body: {exc}"
+        return False, f"{query!r} returned an unparseable body: {_safe_exc(exc)}"
     if not result:
         return False, (f"{query!r} returned no series — the backend answered but holds no "
                        f"data for this caller. On a multi-tenant backend this is the wrong or "
@@ -807,7 +849,7 @@ def check_connectivity(url: str, sanity_query: str = DEFAULT_SANITY_QUERY) -> st
             return f"HTTP {resp.status_code}"
         version = resp.json().get("data", {}).get("version", "?")
     except Exception as exc:
-        return f"UNREACHABLE: {exc}"
+        return f"UNREACHABLE: {_safe_exc(exc)}"
     ok, detail = check_data_access(url, sanity_query)
     if not ok:
         return f"NO DATA: {detail}"

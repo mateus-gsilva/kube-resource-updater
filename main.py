@@ -221,6 +221,7 @@ def cmd_check_prometheus(_args: argparse.Namespace) -> int:
         _log.warning("No Prometheus URL configured (set config.prometheusUrl in chart values).")
         return 1
     _resolve_prometheus_url(cfg)
+    cfg.validate_prometheus_access()
     _configure_prometheus_access(cfg)
     status = check_connectivity(cfg.prometheus_url, cfg.prometheus_sanity_query)
     level = _log.info if status.startswith("OK") else _log.warning

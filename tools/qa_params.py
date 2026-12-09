@@ -119,6 +119,7 @@ Run:
 #   section_limit_policy                           limitPolicy — compute | raiseLimitsIfNeeded | keepLimits
 #   section_review_fix_1_ratio_and_workload_isolation  Review fix 1 — limitRaiseRatio hardening + per-workload error isolation
 #   section_review_fix_2_oom_bump_alignment        Review fix 2 — OOM bump target rounded up to a whole Mi
+#   section_review_fix_3_secret_hygiene            Review fix 3 — Prometheus credential validation + exception sanitising
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13778,6 +13779,136 @@ def section_review_fix_2_oom_bump_alignment() -> None:
                     "kube-resource-updater.io/oom-floor.app" in ann), (True, True))
 
 
+def section_review_fix_3_secret_hygiene() -> None:
+    """Review fix 3: header/credential values are validated with requests' own
+    rules (incl. env/Secret-sourced ones) and never reach a log line."""
+    _section("Review fix 3 — Prometheus credential validation + exception sanitising")
+
+    import logging
+    import tempfile
+    import src.prometheus as _prom
+    from src.config import Config as _Config
+
+    def _exit(cfg):
+        try:
+            cfg.validate()
+            return None
+        except SystemExit as exc:
+            return exc.code
+
+    def _cfg(**kw):
+        c = _base_config()
+        c.prometheus_url = "http://p:9090"
+        c.create_mr = False
+        c.git_token = "t"
+        for k, v in kw.items():
+            setattr(c, k, v)
+        return c
+
+    SECRET = "s3cr3t-value-XYZ"
+    bad_values = {
+        "leading space": " " + SECRET,
+        "trailing space": SECRET + " ",
+        "embedded newline": SECRET + "\nX-Evil: 1",
+        "control char": SECRET + "\x00",
+        "non-latin1": SECRET + "☃",
+    }
+    for label, val in bad_values.items():
+        _check(f"[validate] header value with {label} rejected", _exit(_cfg(prometheus_headers={"X-Tenant-Id": val})), 2)
+        _check(f"[validate] bearer token with {label} rejected",
+               _exit(_cfg(prometheus_bearer_token=val)), 2)
+    _check("[validate] bearer token containing inner whitespace rejected",
+           _exit(_cfg(prometheus_bearer_token="a b")), 2)
+    _check("[validate] basic username/password with a control char rejected",
+           (_exit(_cfg(prometheus_basic_username="u\n", prometheus_basic_password="p")),
+            _exit(_cfg(prometheus_basic_username="u", prometheus_basic_password="p\x00"))), (2, 2))
+    _check("[validate] basic username containing ':' rejected",
+           _exit(_cfg(prometheus_basic_username="a:b", prometheus_basic_password="p")), 2)
+    _check("[validate] clean header + token accepted",
+           _exit(_cfg(prometheus_headers={"X-Tenant-Id": "acme"}, prometheus_bearer_token="tok")), None)
+
+    # validation errors name the header, never the value
+    class _Cap(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.lines = []
+
+        def emit(self, record):
+            self.lines.append(record.getMessage())
+    cap = _Cap()
+    root = logging.getLogger()
+    root.addHandler(cap)
+    old = root.level
+    root.setLevel(logging.DEBUG)
+    try:
+        _exit(_cfg(prometheus_headers={"X-Tenant-Id": " " + SECRET}))
+        _exit(_cfg(prometheus_bearer_token=SECRET + "\n"))
+        # a request with an invalid header value: requests raises InvalidHeader quoting the value
+        _prom.configure_request_auth(headers={"X-Tenant-Id": " " + SECRET})
+        for c in (_prom._cache, _prom._mem_cache, _prom._req_cpu_cache, _prom._req_mem_cache,
+                  _prom._restart_cache, _prom._sample_count_cache, _prom._scrape_interval_cache):
+            c.clear()
+        u = "http://127.0.0.1:9"
+        _prom.query_memory_max_bytes(u, "ns", "c", "w", "7d")
+        _prom.query_cpu_request_m(u, "ns", "c", "w", 0.9, "3d")
+        _prom.detect_scrape_interval(u)
+        st = _prom.check_connectivity(u)
+        ok, detail = _prom.check_data_access(u)
+        _prom.configure_request_auth(bearer_token=SECRET + "\nX: y")
+        st2 = _prom.check_connectivity(u)
+        ok2, detail2 = _prom.check_data_access(u)
+    finally:
+        root.removeHandler(cap)
+        root.setLevel(old)
+        _prom.configure_request_auth()
+    joined = "\n".join(cap.lines + [st, detail, st2, detail2])
+    _check("[no-leak] no log line / status string contains the secret value", SECRET in joined, False)
+    _check("[no-leak] InvalidHeader is mapped to a fixed message naming the header",
+           "X-Tenant-Id" in detail, True)
+
+    # direct unit: _safe_exc scrubs configured secrets + URL userinfo from arbitrary exceptions
+    _prom.configure_request_auth(bearer_token="tok-ABCDEFG", basic_username="", headers={"X-Api-Key": "key-123456"})
+    msg = _prom._safe_exc(RuntimeError("boom tok-ABCDEFG and key-123456 at http://user:pw@host:9090/x"))
+    _prom.configure_request_auth()
+    _check("[no-leak] _safe_exc scrubs bearer, header values and URL userinfo",
+           any(t in msg for t in ("tok-ABCDEFG", "key-123456", "user:pw")), False)
+
+    # env/Secret-sourced values go through the same rules (from_file path)
+    def _load(env):
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write("config:\n  prometheusUrl: http://p:9090\n")
+            path = f.name
+        try:
+            with patch.dict(os.environ, env, clear=False):
+                return _Config.from_file(path)
+        finally:
+            os.unlink(path)
+    import json as _json
+    c = _load({"PROMETHEUS_HEADERS": _json.dumps({"X-Api-Key": " lead"})})
+    c.create_mr = False
+    c.git_token = "t"
+    c.cr_writeback = CrWritebackConfig(repo_url="https://x", path="o")
+    _check("[validate] Secret-sourced header with leading space rejected", _exit(c), 2)
+    c = _load({"PROMETHEUS_BEARER_TOKEN": "tok\nX: y"})
+    c.create_mr = False
+    c.git_token = "t"
+    c.cr_writeback = CrWritebackConfig(repo_url="https://x", path="o")
+    _check("[validate] Secret-sourced bearer with a newline rejected", _exit(c), 2)
+
+    # check-prometheus validates the Prometheus access config before probing
+    import argparse as _ap
+    import main as _main
+    bad = _cfg(prometheus_headers={"X-Tenant-Id": " lead"})
+    with patch("main.Config") as mc, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("main.check_connectivity", return_value="OK (version: 1)") as cc:
+        mc.load.return_value = bad
+        try:
+            rc = _main.cmd_check_prometheus(_ap.Namespace())
+        except SystemExit as exc:
+            rc = ("exit", exc.code)
+    _check("[check-prometheus] invalid headers rejected before any request", (rc, cc.called), (("exit", 2), False))
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -14155,6 +14286,7 @@ def main() -> int:
     section_limit_policy()
     section_review_fix_1_ratio_and_workload_isolation()
     section_review_fix_2_oom_bump_alignment()
+    section_review_fix_3_secret_hygiene()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

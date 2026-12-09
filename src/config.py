@@ -105,6 +105,23 @@ _PROM_AUTH_ENV = (
 )
 
 
+def header_value_problem(value: str) -> str:
+    """Why `value` is unusable as an HTTP header value ("" when fine).
+
+    Mirrors what `requests` refuses (leading whitespace, CR/LF) plus what it
+    would mangle or fail on later (trailing whitespace, other control
+    characters, characters outside Latin-1). The message never contains the
+    value — callers put the header NAME next to it.
+    """
+    if value != value.strip():
+        return "has leading or trailing whitespace"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return "contains a control character (such as a line break)"
+    if any(ord(ch) > 255 for ch in value):
+        return "contains a character outside Latin-1"
+    return ""
+
+
 def _merge_prometheus_headers(cm_headers, env_json: str) -> "tuple[dict[str, str], list[str]]":
     """Merge ConfigMap headers with the Secret-sourced JSON object from env.
 
@@ -480,6 +497,55 @@ class Config:
     def is_direct(self) -> bool:
         return self.writeback_mode == "direct"
 
+    def prometheus_access_errors(self) -> list[str]:
+        """Problems with the Prometheus headers / credentials (empty = fine).
+
+        Messages name the offending header or credential, never its value.
+        """
+        errors: list[str] = list(self.prometheus_auth_errors)
+        for name, value in self.prometheus_headers.items():
+            if not _HEADER_NAME_RE.match(name):
+                errors.append(f"config.prometheusHeaders: {name!r} is not a valid HTTP header name")
+            problem = header_value_problem(str(value))
+            if problem:
+                errors.append(f"config.prometheusHeaders[{name}] {problem}")
+        for label, value in (("Prometheus bearer token", self.prometheus_bearer_token),
+                             ("Prometheus basic-auth username", self.prometheus_basic_username),
+                             ("Prometheus basic-auth password", self.prometheus_basic_password)):
+            problem = header_value_problem(value)
+            if not problem and label.endswith("token") and any(ch.isspace() for ch in value):
+                problem = "contains whitespace"
+            if problem:
+                errors.append(f"{label} {problem}")
+        if ":" in self.prometheus_basic_username:
+            errors.append("Prometheus basic-auth username contains ':' (not allowed by RFC 7617)")
+        has_bearer = bool(self.prometheus_bearer_token)
+        has_basic = bool(self.prometheus_basic_username or self.prometheus_basic_password)
+        if has_bearer and has_basic:
+            errors.append(
+                "Prometheus bearer token and basic auth are both set — pick one "
+                "(prometheus.bearerTokenKey OR prometheus.basicAuth*Key)"
+            )
+        if self.prometheus_basic_password and not self.prometheus_basic_username:
+            errors.append("Prometheus basic auth password is set without a username")
+        if (has_bearer or has_basic) and any(
+                k.lower() == "authorization" for k in self.prometheus_headers):
+            errors.append(
+                "config.prometheusHeaders sets Authorization while a bearer token / basic auth "
+                "is also configured — ambiguous; drop one of them"
+            )
+        return errors
+
+    def validate_prometheus_access(self) -> None:
+        """Exit 2 on a bad Prometheus header/credential (used by `check-prometheus`,
+        which has no business failing on unrelated git settings)."""
+        import sys
+        errors = self.prometheus_access_errors()
+        for msg in errors:
+            _log.error("[config] %s", msg)
+        if errors:
+            sys.exit(2)
+
     def validate(self) -> None:
         """Fail fast at runtime when configuration is missing or inconsistent.
 
@@ -544,27 +610,7 @@ class Config:
             )
 
         # ── (1b) Prometheus headers / auth ────────────────────────────────
-        errors.extend(self.prometheus_auth_errors)
-        for name, value in self.prometheus_headers.items():
-            if not _HEADER_NAME_RE.match(name):
-                errors.append(f"config.prometheusHeaders: {name!r} is not a valid HTTP header name")
-            if "\r" in value or "\n" in value:
-                errors.append(f"config.prometheusHeaders[{name}] contains a line break")
-        has_bearer = bool(self.prometheus_bearer_token)
-        has_basic = bool(self.prometheus_basic_username or self.prometheus_basic_password)
-        if has_bearer and has_basic:
-            errors.append(
-                "Prometheus bearer token and basic auth are both set — pick one "
-                "(prometheus.bearerTokenKey OR prometheus.basicAuth*Key)"
-            )
-        if self.prometheus_basic_password and not self.prometheus_basic_username:
-            errors.append("Prometheus basic auth password is set without a username")
-        if (has_bearer or has_basic) and any(
-                k.lower() == "authorization" for k in self.prometheus_headers):
-            errors.append(
-                "config.prometheusHeaders sets Authorization while a bearer token / basic auth "
-                "is also configured — ambiguous; drop one of them"
-            )
+        errors.extend(self.prometheus_access_errors())
 
         # ── (2) Inconsistent bounds ───────────────────────────────────────
         rc = self.resource
