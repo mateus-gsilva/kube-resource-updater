@@ -1356,7 +1356,12 @@ def _build_containers_payload(
                     )
                 else:
                     oom_bump_attempted = True
+                    # Round UP to a whole Mi: limits and the recorded floor are
+                    # formatted in Mi, and a target between two Mi values would
+                    # otherwise format below itself — the bump would then fail
+                    # the "did it take effect" comparison and be dropped.
                     oom_bump_target_bytes = int(ev.trap_limit_bytes * rc.oom_bump_factor)
+                    oom_bump_target_bytes = -(-oom_bump_target_bytes // _MIB) * _MIB
                     # Cap at maxMemoryLimitMi (if set; 0 = unbounded). Operator
                     # ceiling beats bump — workload that exceeds wants explicit raise.
                     if rc.max_memory_limit_mi:

@@ -118,6 +118,7 @@ Run:
 #   section_webhook_tls_existing_secret            Webhook TLS — existingSecret mode (chart render + reconciler no-op + reload)
 #   section_limit_policy                           limitPolicy — compute | raiseLimitsIfNeeded | keepLimits
 #   section_review_fix_1_ratio_and_workload_isolation  Review fix 1 — limitRaiseRatio hardening + per-workload error isolation
+#   section_review_fix_2_oom_bump_alignment        Review fix 2 — OOM bump target rounded up to a whole Mi
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13735,6 +13736,48 @@ def section_review_fix_1_ratio_and_workload_isolation() -> None:
     _check("[isolation] a clean run still exits 0", rc, 0)
 
 
+def section_review_fix_2_oom_bump_alignment() -> None:
+    """Review fix 2: an OOM bump target that is not a whole number of Mi must
+    still take effect under every limit policy (it was silently dropped)."""
+    _section("Review fix 2 — OOM bump target rounded up to a whole Mi")
+
+    from types import SimpleNamespace
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback import _parse_memory_bytes
+    from src.writeback_webhook import OomEvent, _build_containers_payload
+
+    M = 1024 * 1024
+    for tmpl_mem in ("512M", "2G"):
+        trap_b = _parse_memory_bytes(tmpl_mem)
+        raw_target = int(trap_b * 1.5)
+        rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                    containers=[_CRec(container_name="app",
+                                      template_resources={"limits": {"memory": tmpl_mem}})])
+        ev = OomEvent(namespace="ns", workload_name="api", container="app",
+                      finished_at="2026-01-01T00:00:00Z", trap_limit_bytes=trap_b)
+        prom = SimpleNamespace(cpu_request_m=100, memory_request_bytes=64 * M, cpu_limit_m=200,
+                               memory_limit_bytes=128 * M)
+        for pol in ("compute", "keepLimits", "raiseLimitsIfNeeded"):
+            cfg = _base_config()
+            cfg.prometheus_url = "http://prom:9090"
+            cfg.resource.limit_policy = pol
+            with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", return_value=prom):
+                payload, ann, _h = _build_containers_payload(
+                    rec, cfg, oom_state=None, oom_events={"app": ev}, oom_eligible=True,
+                    health_gate_enabled=False)
+            lim = payload[0].get("limits", {}).get("memory", "")
+            lim_b = _parse_memory_bytes(lim) if lim else 0
+            tag = f"[oom-align {tmpl_mem}/{pol}]"
+            _check(f"{tag} memory limit covers the bump target (no rounding loss)", lim_b >= raw_target, True)
+            _check(f"{tag} limit is a whole number of Mi", lim_b % M, 0)
+            _check(f"{tag} floor annotation recorded (bump took effect)",
+                   "kube-resource-updater.io/oom-floor.app" in ann, True)
+            _check(f"{tag} history recorded", "kube-resource-updater.io/oom-boost-history.app" in ann, True)
+            _check(f"{tag} event consumed AND floor present (not consumed silently)",
+                   ("kube-resource-updater.io/oom-last-event.app" in ann,
+                    "kube-resource-updater.io/oom-floor.app" in ann), (True, True))
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -14111,6 +14154,7 @@ def main() -> int:
     section_webhook_tls_existing_secret()
     section_limit_policy()
     section_review_fix_1_ratio_and_workload_isolation()
+    section_review_fix_2_oom_bump_alignment()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 
