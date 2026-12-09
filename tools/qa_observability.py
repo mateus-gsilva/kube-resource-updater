@@ -241,6 +241,43 @@ def section_telemetry_failure_isolation() -> None:
     _check("[otel-fail] unreachable collector: bounded (< 8s with a 2s flush budget)", elapsed < 8.0, True)
     _reset_telemetry()
 
+    # Real OTLP/HTTP wire: spans and metrics reach a collector, with the configured headers.
+    import http.server
+    import threading
+    got: list = []
+
+    class Collector(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", 0))
+            got.append((self.path, self.headers.get("X-Scope-OrgID"), self.headers.get("Content-Type"),
+                        len(self.rfile.read(n))))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Collector)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    _reset_telemetry()
+    env = {"OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{srv.server_port}",
+           "OTEL_EXPORTER_OTLP_HEADERS": "X-Scope-OrgID=acme", "OTEL_EXPORTER_OTLP_TIMEOUT": "2000"}
+    with patch.dict(os.environ, env):   # the exporters read their own OTEL_* variables
+        telemetry.init("sync", environ=env)
+        with telemetry.span("kru.sync.run"):
+            pass
+        metrics.get().set("resource_updater_sync_run_duration_seconds", 1.5)
+        telemetry.flush_metrics()
+        telemetry.shutdown()
+    srv.shutdown()
+    paths = sorted({g[0] for g in got})
+    _check("[otel-wire] traces and metrics both reach the collector over OTLP/HTTP",
+           paths, ["/v1/metrics", "/v1/traces"])
+    _check("[otel-wire] OTEL_EXPORTER_OTLP_HEADERS (tenant header) is sent", {g[1] for g in got}, {"acme"})
+    _check("[otel-wire] payload is protobuf", {g[2] for g in got}, {"application/x-protobuf"})
+    _reset_telemetry()
+
     # A failing span start (SDK raising) must not break the caller.
     _reset_telemetry()
     telemetry.init("sync", environ={}, span_exporter=MagicMock())
@@ -501,6 +538,22 @@ def section_webhook_metrics_and_spans() -> None:
                if sp.name == "kru.webhook.admission"), True)
 
     # Telemetry failure must never change the admission answer.
+    from opentelemetry.sdk.trace.export import SpanExporter
+
+    class Exploding(SpanExporter):
+        def export(self, spans):
+            raise RuntimeError("collector exploded")
+
+    logging.getLogger("opentelemetry").setLevel(logging.CRITICAL)   # expected exporter noise
+    telemetry.shutdown()
+    _reset_telemetry()
+    telemetry.init("webhook", environ={}, span_exporter=Exploding())
+    m = metrics.configure("webhook", strict=True)
+    body = _admit(handler, _review())
+    _check("[wh-fail] a span exporter raising on every export does not change the admission answer",
+           (body["response"]["allowed"], "patch" in body["response"]), (True, True))
+    _check("[wh-fail] ...and the request is still counted",
+           _counter(m, REQ, outcome="patched", reason=""), 1.0)
     broken = MagicMock()
     broken.labels.side_effect = RuntimeError("registry exploded")
     m2 = metrics.Metrics("webhook", strict=False)
@@ -1070,6 +1123,27 @@ def section_sync_run_metrics() -> None:
          patch("prometheus_client.pushadd_to_gateway", side_effect=OSError("refused")):
         rc = runstats.observed_sync(lambda: 0)
     _check("[sync-push] an unreachable Pushgateway does not fail the run", rc, 0)
+    # A span exporter that raises on every export and on shutdown: the sync still
+    # computes, publishes its metrics and returns the same exit code.
+    from opentelemetry.sdk.trace.export import SpanExporter
+
+    class Exploding(SpanExporter):
+        def export(self, spans):
+            raise RuntimeError("collector exploded")
+
+        def shutdown(self):
+            raise RuntimeError("collector exploded on shutdown")
+
+    logging.getLogger("opentelemetry").setLevel(logging.CRITICAL)   # expected exporter noise
+    _reset_telemetry()
+    _clear_prom_caches()
+    telemetry.init("sync", environ={}, span_exporter=Exploding())
+    from src import metrics
+    m = metrics.configure("sync", strict=True)
+    rc = runstats.observed_sync(sync_body)
+    _check("[sync-fail] exploding span exporter: the sync's exit code is unchanged", rc, 0)
+    _check("[sync-fail] ...and its metrics were still published",
+           _gauge(m, "resource_updater_sync_workloads", namespace="globex", outcome="updated", reason=""), 1.0)
     telemetry.shutdown()
     _reset_telemetry()
 
@@ -1561,6 +1635,41 @@ def section_dashboard() -> None:
            open(chart_copy).read() if os.path.isfile(chart_copy) else None, raw)
 
 
+def section_docs_cover_the_surface() -> None:
+    _section("docs — every metric, stage, switch and chart value is documented")
+    from src import decisions, metrics
+    ref = open(os.path.join(_REPO, "docs", "reference.md")).read()
+    readme = open(os.path.join(_CHART, "README.md")).read()
+    missing = [s.name for s in metrics.CATALOG if s.name not in ref]
+    _check("[docs] every catalog metric appears in docs/reference.md", missing, [])
+    _check("[docs] every decision stage is documented",
+           [st for st in decisions.STAGES if f"`{st}`" not in ref], [])
+    switches = ["KRU_DECISION_RECORDS", "KRU_METRICS_PER_CONTAINER", "KRU_METRICS_PER_CONTAINER_MAX",
+                "KRU_PUSHGATEWAY_URL", "KRU_TELEMETRY_FLUSH_TIMEOUT_SECONDS", "OTEL_EXPORTER_OTLP_ENDPOINT",
+                "OTEL_EXPORTER_OTLP_HEADERS", "OTEL_SDK_DISABLED", decisions.SCHEMA]
+    _check("[docs] every environment switch and the schema id are documented",
+           [s for s in switches if s not in ref], [])
+    import yaml
+    vals = yaml.safe_load(open(os.path.join(_CHART, "values.yaml")))
+
+    def leaves(prefix, node):
+        if isinstance(node, dict) and node and not prefix.endswith(("labels", "annotations", "grouping",
+                                                                      "resourceAttributes", "headers")):
+            for k, v in node.items():
+                yield from leaves(f"{prefix}.{k}" if prefix else k, v)
+        else:
+            yield prefix
+    keys = [k for k in leaves("observability", vals["observability"])]
+    keys += [f"webhook.metrics.podMonitor.{k}" for k in ("enabled", "namespace", "interval", "scrapeTimeout", "labels", "annotations")]
+    _check("[docs] every observability value is in the chart README",
+           [k for k in keys if f"`{k}`" not in readme], [])
+    _check("[docs] ROADMAP no longer lists the delivered observability items",
+           any(x in open(os.path.join(_REPO, "ROADMAP.md")).read()
+               for x in ("Prometheus metrics endpoint for the sync", "**Grafana dashboard**", "kru diff")), False)
+    _check("[docs] CHANGELOG has an Unreleased observability entry",
+           "## Unreleased" in open(os.path.join(_REPO, "CHANGELOG.md")).read(), True)
+
+
 def run() -> int:
     """Run every observability section; returns the failure count."""
     section_telemetry_settings()
@@ -1579,6 +1688,7 @@ def run() -> int:
     section_explain()
     section_chart_observability()
     section_dashboard()
+    section_docs_cover_the_surface()
     return _failures
 
 

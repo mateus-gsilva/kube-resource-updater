@@ -4,6 +4,66 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## Unreleased
+
+**Added — observability.** Metrics, traces and decision logs for troubleshooting
+and for tuning the recommendation algorithm. All optional and off by default;
+only open standards (OpenTelemetry/OTLP over HTTP and the standard `OTEL_*`
+variables, the Prometheus exposition format and Pushgateway protocol, JSON on
+stdout). A telemetry failure never fails a sync or an admission: errors are
+swallowed, exports time out after 5 s, and a dead collector or gateway delays
+the end of a run by a bounded few seconds at most. Reference:
+[docs/reference.md → Observability](docs/reference.md#observability).
+
+- **Webhook metrics** on the existing `/metrics`: admission requests by outcome
+  (`patched` / `noop` / `no_cr` / `error`) and reason, an admission latency
+  histogram, patch operations by kind, validation outcomes, cache size, age and
+  readiness, watch reconnects, certificate expiry seconds, and the autoRollout
+  queue depth, in-flight restarts, restarts, timeouts and errors. The original
+  `resource_updater_webhook_*` counters and the shipped `PrometheusRule` are
+  unchanged.
+- **Sync metrics, pushed once at the end of a run** to a Pushgateway
+  (`observability.pushgateway.url`, add semantics so a failed run keeps the
+  last-success timestamp) and/or over OTLP: run success, duration, phase
+  durations and last-success timestamp; workloads discovered and by outcome
+  (`updated` / `unchanged` / `held` / `skipped` / `error`) and reason per
+  namespace; which guard stages changed values; Prometheus query count, latency
+  and errors by kind; git, MR and direct-apply timing and results. They are
+  gauges describing the last run (a CronJob is a new process each time).
+  Opt-in per-container gauges (`observability.metrics.perContainer.enabled`,
+  capped) carry the current, raw Prometheus, recommended and delta values per
+  namespace/workload/container/resource.
+- **Decision records** (`observability.decisionRecords.enabled`): one JSON log
+  line per container per resource with every input (raw and after-margin
+  Prometheus values, sample coverage, restarts, live CR, OOM state), every guard
+  in pipeline order with before/after, and the final value. Schema
+  `kru.decision/v1`, documented in the reference. Every log line of a sync now
+  carries a `run_id`, and `trace_id`/`span_id` when tracing is on; the run ends
+  with a `[run-summary]` line.
+- **Traces** over OTLP/HTTP: `kru.sync.run` > phase > namespace > workload >
+  Prometheus query (PromQL, duration, series count), plus write-back and one
+  span per git subcommand (arguments are never recorded), and one
+  `kru.webhook.admission` root span per admission (nothing is propagated).
+- **`explain`** (`python main.py explain <namespace>/<workload>`, also
+  `sync --explain`): runs the sync's own computation for one workload,
+  read-only, and prints the inputs, every guard that fired with before/after
+  and the final value; `--json` prints the decision records.
+- **Chart**: `observability.*` values (standard `OTEL_*` variables including
+  OTLP headers from a value or a Secret, Pushgateway, per-container gauges,
+  decision records); a PodMonitor toggle; configurable `labels` and
+  `annotations` on the ServiceMonitor, PodMonitor and PrometheusRule (operators
+  select by label); a dashboard ConfigMap with configurable namespace, labels and
+  annotations, and the same dashboard JSON shipped as
+  `dashboards/kube-resource-updater.json` (datasource is a variable). A default
+  install renders identically to before.
+
+**Changed.** Prometheus instant queries go through one instrumented helper
+(`_instant_query`) instead of seven copies of the request code. New runtime
+dependencies: `prometheus-client` and the OpenTelemetry API, SDK and OTLP/HTTP
+exporter (pinned in `requirements.lock`).
+
+---
+
 ## 0.2.0 — Direct write-back and change guardrails (2026-10-15)
 
 **Added — `config.writebackMode: direct`.** The sync can server-side apply the

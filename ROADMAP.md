@@ -31,10 +31,7 @@ None open.
 
 | | Item |
 |---|---|
-| 🟡 | **Prometheus metrics endpoint for the sync** — push per-run counters (workloads updated/skipped/error per namespace, last-sync timestamp) to a Pushgateway. |
-| 🔴 | **Grafana dashboard** — provisionable JSON backed by the metrics endpoint: recommendations over time, skipped workloads, CPU/mem delta distribution, OOM boosts applied. |
 | 🟡 | **MR description: HPA hint** — when a request changes on a workload with an HPA, note how the target % shifts. |
-| 🟡 | **`kru diff <workload>` inspection command** — single-workload diff showing Prometheus values + margins + OOM history, answering "why this recommendation?" without manual queries. |
 
 ### Write-back modes
 
