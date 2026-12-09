@@ -564,7 +564,16 @@ def regressions(check) -> None:
                        (28102, "the autoscaler target moves only with the sizing"),
                        # the tool's own target move (90 over the autoscaler's 70) walked the anchor out of the
                        # sanity window and reset the target while the requests did not change
-                       (155731, "the anchor survives the tool's own target move")):
+                       (155731, "the anchor survives the tool's own target move"),
+                       # three containers, two capped by a ceiling: the clipped share went back to the
+                       # already-capped ones round after round and the pod request crept down for 9 syncs
+                       (239041, "a capped container does not take part in the handoff again"),
+                       # a request written in Mi / m is a rounding step below its share, not a cap: the
+                       # container was excluded from the handoff and the memory alternated 473Mi / 512Mi
+                       (316518, "a rounding step is not a cap (no 2-cycle)"),
+                       # shrinkOnly bounded two containers below their plan share and nobody took the
+                       # remainder: the pod request shrank for ten syncs
+                       (292661, "a bound-limited share is handed to the containers that can take it")):
         check(f"[repro seed {seed}] {what}", [f[0] for f in one(seed) if f[0] != "world"], [])
 
 

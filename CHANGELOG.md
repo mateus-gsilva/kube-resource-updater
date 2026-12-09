@@ -416,6 +416,12 @@ exporter (pinned in `requirements.lock`).
     share of the pod-level request every sync, and sub-percent moves were followed; the shortfall now goes
     to the uncapped containers and `config.hpaRequestDeadbandPercent` (default 2%, at least 5m CPU /
     8Mi memory) keeps the live request for moves that small. Enable the apply thresholds with `hpaMode`;
+  - the clipped-share handoff treated a request one rounding step below its share as capped (a
+    473Mi / 512Mi alternation) and ignored shares that `shrinkOnly` or `maxChangePercent` kept a
+    container from taking, so the pod-level request shrank for several syncs; a share a container cannot take
+    now goes to the containers that can;
+  - the clipped-share handoff between containers gave the share back to containers that had already
+    hit their cap, round after round, so the pod-level request crept down for several syncs before settling;
   - the scale-point anchor's sanity window was taken around the autoscaler's own target only, so after
     the tool moved the target on purpose (for example 90% over the autoscaler's 70%) and the request
     shrank, a sync with unchanged requests could reject its own anchor and reset the target; the window

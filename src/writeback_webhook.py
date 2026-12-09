@@ -839,17 +839,15 @@ def _hpa_apply_moves(payload: list[dict], moves: dict, settle,
                     cur = entry["requests"].get("memory")
                     if cur and (value is None or _parse_memory_bytes(cur) > value):
                         continue
+                planned = value       # the share the plan gives this container, before any bound
                 if value is not None and bound is not None and not (
                         resource == "memory" and entry["name"] in oom_containers):
                     value = bound(entry["name"], resource, value)
                 if value is None:
                     entry["requests"].pop(resource, None)
-                elif resource == "cpu":
-                    entry["requests"]["cpu"] = f"{value}m"
-                    intended.setdefault(entry["name"], {})["cpu"] = value
                 else:
-                    entry["requests"]["memory"] = _fmt_memory(str(value))
-                    intended.setdefault(entry["name"], {})["memory"] = value
+                    entry["requests"][resource] = f"{value}m" if resource == "cpu" else _fmt_memory(str(value))
+                    intended.setdefault(entry["name"], {})[resource] = planned
             pre[entry["name"]] = entry
             entry = settle(entry)
             if entry is None:
@@ -862,7 +860,8 @@ def _hpa_apply_moves(payload: list[dict], moves: dict, settle,
     # needs; otherwise the pod's request shrinks a little every sync (the next plan starts from
     # the smaller one) and the sizing never settles.
     pos = {e["name"]: i for i, e in enumerate(new_payload)}
-    for _round in range(3):
+    capped: set[tuple[str, str]] = set()   # a container that hit an invariant never receives again
+    for _round in range(len(intended) + 1):
         moved_any = False
         for resource, parse in (("cpu", _parse_cpu_m), ("memory", _parse_memory_bytes)):
             short, receivers = 0, []
@@ -870,10 +869,13 @@ def _hpa_apply_moves(payload: list[dict], moves: dict, settle,
                 if resource not in want or name not in pos:
                     continue
                 have = parse((new_payload[pos[name]].get("requests") or {}).get(resource) or "0") or 0
-                if have < want[resource]:
+                # (a bound or an invariant that keeps a container below its share; a rounding step
+                # (a request is written in Mi / m) or a deadband-sized difference is not a cap)
+                if have + max(_MIB if resource == "memory" else 1, want[resource] * 0.02) <= want[resource]:
                     short += want[resource] - have
                     want[resource] = have
-                else:
+                    capped.add((name, resource))
+                elif (name, resource) not in capped:
                     receivers.append(name)
             if short <= 0 or not receivers:
                 continue
