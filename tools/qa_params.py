@@ -116,6 +116,7 @@ Run:
 #   section_gitops_unreadable_live_state          gitops — unreadable live CRs leave that namespace's file untouched
 #   section_apply_thresholds                      Apply thresholds — unit AND percent deadband per resource
 #   section_apply_threshold_oom_and_policies      Apply thresholds — OOM floors, ceilings, cooldown, policies
+#   section_apply_threshold_validation            Apply thresholds — validation (nan/inf, >100%, one resource gated)
 #   section_goal_presets                          Goal presets — cpuGoal / memGoal precedence
 #   section_ceilings_on_kept_values               Ceilings re-applied to values kept from the live CR
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
@@ -12910,6 +12911,8 @@ def section_apply_thresholds() -> None:
                         ("min_memory_change_mi", "minMemoryChangeMi"),
                         ("min_memory_change_percent", "minMemoryChangePercent")):
         bad = _base_config()
+        bad.prometheus_url = "http://prom:9090"
+        bad.create_mr = False  # isolate the field under test from the token check
         setattr(bad.resource, attr, -1)
         try:
             bad.validate()
@@ -13267,6 +13270,102 @@ def section_apply_threshold_oom_and_policies() -> None:
            "101m")
 
 
+def section_apply_threshold_validation() -> None:
+    """Apply thresholds / guardrails — non-finite and out-of-range values.
+
+    nan/inf would hold a workload forever (no change ever reaches them) or
+    silently disable a guardrail. Percent thresholds are capped at 100: the
+    symmetric percent never exceeds it, so a larger value is a permanent hold.
+    A single gated resource leaves the other ungated — warned at startup.
+    """
+    _section("Apply thresholds — validation (nan/inf, >100%, one resource gated)")
+
+    import logging as _logging
+    import unittest as _ut
+    from src.config import ResourceConfig as _RC
+
+    P = "kube-resource-updater."
+    tc = _ut.TestCase()
+
+    for raw in ("nan", "inf", "-inf", "NaN", "150", "100.5"):
+        with tc.assertLogs("src.overrides", "WARNING"):
+            eff = resolve_for_workload(_base_config(), {}, {
+                P + "minCpuChangePercent": raw, P + "minMemoryChangePercent": raw}).resource
+        _check(f"[annotation] percent threshold {raw!r} ignored (warn), stays 0",
+               (eff.min_cpu_change_percent, eff.min_memory_change_percent), (0.0, 0.0))
+    eff = resolve_for_workload(_base_config(), {}, {P + "minCpuChangePercent": "100"}).resource
+    _check("[annotation] percent threshold 100 accepted (upper edge)",
+           eff.min_cpu_change_percent, 100.0)
+    for key, attr in (("marginFraction", "margin_fraction"),
+                      ("maxChangePercent", "max_change_percent"),
+                      ("cooldownHours", "cooldown_hours")):
+        with tc.assertLogs("src.overrides", "WARNING"):
+            eff = resolve_for_workload(_base_config(), {}, {P + key: "inf"}).resource
+        _check(f"[annotation] non-finite {key} ignored", getattr(eff, attr),
+               getattr(_RC(), attr))
+
+    def _rejected(cfg) -> bool:
+        try:
+            cfg.validate()
+            return False
+        except SystemExit:
+            return True
+
+    for attr in ("min_cpu_change_percent", "min_memory_change_percent",
+                 "max_change_percent", "cooldown_hours"):
+        for val in (float("nan"), float("inf")):
+            bad = _base_config()
+            bad.prometheus_url = "http://prom:9090"
+            bad.create_mr = False  # isolate the field under test from the token check
+            setattr(bad.resource, attr, val)
+            _check(f"[validate] {attr} = {val} rejected", _rejected(bad), True)
+    for attr in ("min_cpu_change_percent", "min_memory_change_percent"):
+        bad = _base_config()
+        bad.prometheus_url = "http://prom:9090"
+        bad.create_mr = False  # isolate the field under test from the token check
+        setattr(bad.resource, attr, 150.0)
+        _check(f"[validate] {attr} = 150 rejected (percent is at most 100)", _rejected(bad), True)
+
+    bad = _base_config()
+    bad.prometheus_url = "http://prom:9090"
+    bad.create_mr = False  # isolate the field under test from the token check
+    bad.resource = _RC.from_dict({"minCpuChangePercent": "nan"})
+    _check("[from_dict] 'nan' from the ConfigMap fails startup", _rejected(bad), True)
+    with patch.dict(os.environ, {"MIN_MEMORY_CHANGE_PERCENT": "inf"}):
+        bad = _base_config()
+        bad.prometheus_url = "http://prom:9090"
+        bad.create_mr = False  # isolate the field under test from the token check
+        bad.resource = _RC.from_env()
+    _check("[from_env] 'inf' from env fails startup", _rejected(bad), True)
+
+    good = _base_config()
+    good.prometheus_url = "http://prom:9090"
+    good.create_mr = False
+    _check("[control] a valid base config passes validate (rejections are the field's)",
+           _rejected(good), False)
+
+    def _warns(**attrs):
+        cfg = _base_config()
+        cfg.prometheus_url = "http://prom:9090"
+        cfg.create_mr = False
+        for k, v in attrs.items():
+            setattr(cfg.resource, k, v)
+        logger = _logging.getLogger("src.config")
+        with patch.object(logger, "warning") as w:
+            cfg.validate()
+        return " ".join(str(c.args[0]) % c.args[1:] for c in w.call_args_list)
+
+    msg = _warns(min_memory_change_mi=64, min_memory_change_percent=10)
+    _check("[ungated] only memory thresholds → startup warning names CPU as ungated",
+           "CPU" in msg and "ungated" in msg, True)
+    msg = _warns(min_cpu_change_m=10)
+    _check("[ungated] only CPU thresholds → startup warning names memory as ungated",
+           "memory" in msg and "ungated" in msg, True)
+    _check("[ungated] both resources gated → no warning",
+           "ungated" in _warns(min_cpu_change_m=10, min_memory_change_mi=64), False)
+    _check("[ungated] feature off → no warning", "ungated" in _warns(), False)
+
+
 def section_goal_presets() -> None:
     """`cpuGoal` / `memGoal` — savings | balanced | reliability presets.
 
@@ -13366,6 +13465,8 @@ def section_goal_presets() -> None:
     _check("[parse-error] unknown goal logs a warning naming the key",
            any("cpuGoal" in m and "aggressive" in m for m in cm.output), True)
     bad = _base_config()
+    bad.prometheus_url = "http://prom:9090"
+    bad.create_mr = False  # isolate the field under test from the token check
     bad.resource.mem_goal = "cheap"
     try:
         bad.validate()
@@ -13867,6 +13968,7 @@ def main() -> int:
     section_gitops_unreadable_live_state()
     section_apply_thresholds()
     section_apply_threshold_oom_and_policies()
+    section_apply_threshold_validation()
     section_goal_presets()
     section_ceilings_on_kept_values()
     section_overrides_unit_file()

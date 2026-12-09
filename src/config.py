@@ -9,8 +9,9 @@ deprecated env-var path stays around as a fallback for local development
 (`Config.from_env`) and emits a warning when used in production.
 """
 import logging
+import math
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 _log = logging.getLogger(__name__)
@@ -574,6 +575,35 @@ class Config:
             errors.append(
                 f"config.cooldownHours = {rc.cooldown_hours} is negative — "
                 f"use 0 to disable the cooldown"
+            )
+
+        # nan / inf pass every `<` / `>` check above and below; a nan
+        # threshold or cap would hold or unbound workloads forever.
+        for f in fields(rc):
+            val = getattr(rc, f.name)
+            if isinstance(val, float) and not math.isfinite(val):
+                errors.append(f"config resource field {f.name} = {val} is not a finite number")
+
+        for attr, label in [
+            ("min_cpu_change_percent",    "config.minCpuChangePercent"),
+            ("min_memory_change_percent", "config.minMemoryChangePercent"),
+        ]:
+            if getattr(rc, attr) > 100:
+                errors.append(
+                    f"{label} = {getattr(rc, attr):g} is above 100 — the change percent "
+                    f"(|new - live| / max(new, live)) never exceeds 100, so no change "
+                    f"would ever be written"
+                )
+
+        cpu_gated = bool(rc.min_cpu_change_m or rc.min_cpu_change_percent)
+        mem_gated = bool(rc.min_memory_change_mi or rc.min_memory_change_percent)
+        if cpu_gated != mem_gated:
+            ungated = "CPU" if mem_gated else "memory"
+            _log.warning(
+                "[config] apply thresholds are set for %s only — %s is ungated, so any "
+                "%s change (however small) still writes the whole workload. Set the "
+                "%s thresholds too to gate both.",
+                "memory" if mem_gated else "CPU", ungated, ungated, ungated,
             )
 
         for attr, label in [

@@ -47,6 +47,11 @@ unchanged; values files that set a percentile keep it.
   that cannot land (shrinkOnly, freeze, ceiling) no longer exempts the whole
   workload from the deadband every sync. The held path now applies
   growOnly/shrinkOnly like the written one.
+- `nan` / `inf` were accepted for float settings (an apply threshold of `nan`
+  held a workload forever, an `inf` change cap disabled it): they now fail
+  startup and are ignored with a warning in annotations. Percent thresholds
+  above 100 are rejected the same way. A startup warning names the resource
+  left ungated when only CPU or only memory thresholds are set.
 
 ---
 

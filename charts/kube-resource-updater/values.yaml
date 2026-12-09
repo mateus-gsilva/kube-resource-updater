@@ -259,8 +259,10 @@ config:
   ## current values. Always written: the first CR of a workload, a container
   ## or field added/removed, OOM-driven memory growth. Measured on the value
   ## the sync wants before maxChangePercent, so a smaller cap still moves in
-  ## capped steps. A resource whose two thresholds are 0 is not gated; all
-  ## four 0 = disabled. Suggested start: 10m / 10% and 64Mi / 10%.
+  ## capped steps. A resource whose two thresholds are 0 is NOT gated: set
+  ## both resources, or any change of the ungated one writes the workload
+  ## (warned at startup). All four 0 = disabled. Percents: 0-100.
+  ## Suggested start: 10m / 10% and 64Mi / 10%.
   ## Per-workload override: `kube-resource-updater.minCpuChangeM: "20"`.
   ## @param config.minCpuChangeM Minimum CPU change in millicores worth writing (0 = no unit threshold)
   minCpuChangeM: "0"

@@ -1100,9 +1100,18 @@ held, so values could go up but not come back down. It is always at most 100%.
 When no container passes, every container keeps its live values. One passing
 container writes the whole workload, small moves of its siblings included.
 
-- **Off by default.** All four at `0` keeps the previous behaviour. A resource
-  whose two thresholds are both `0` is not gated (any move of it writes); set
-  only the unit or only the percent to gate on one of them. A reasonable
+- **Gate both resources.** A resource whose two thresholds are both `0` is
+  **not gated**: any move of it, however small, writes the whole workload. So
+  setting only the memory thresholds still lets CPU noise through (and the
+  other way round). A startup WARNING names the ungated resource when only
+  one of them is set at the helm level. To gate on only the unit or only the
+  percent of a resource, set that one and leave the other `0`.
+- **Off by default.** All four at `0` keeps the previous behaviour.
+- **Valid values.** Each threshold is a finite number `>= 0`; the percents are
+  at most `100` (the change percent never exceeds it, so a larger value would
+  hold the workload forever). `nan` / `inf` or an out-of-range value fails
+  startup in helm values / env, and is ignored with a warning in an
+  annotation. Every other float setting rejects `nan` / `inf` the same way. A reasonable
   starting point: `10m` / `10%` and `64Mi` / `10%`.
 - **Always written:** the first CR of a workload (no live CR), a container or
   a field added or removed (including `limits.cpu` dropped by

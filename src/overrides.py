@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import math
 from typing import Any
 from collections.abc import Mapping
 
@@ -132,7 +133,10 @@ def _parse_bool(s: str) -> bool:
 
 
 def _parse_float(s: str) -> float:
-    return float(s)
+    v = float(s)
+    if not math.isfinite(v):
+        raise ValueError(f"must be a finite number, got {s!r}")
+    return v
 
 
 def _parse_int(s: str) -> int:
@@ -151,9 +155,16 @@ def _parse_nonneg_int(s: str) -> int:
 
 
 def _parse_nonneg_float(s: str) -> float:
-    v = float(s)
+    v = _parse_float(s)
     if v < 0:
         raise ValueError(f"must be >= 0 (0 disables), got {v}")
+    return v
+
+
+def _parse_percent_threshold(s: str) -> float:
+    v = _parse_nonneg_float(s)
+    if v > 100:
+        raise ValueError(f"must be within 0-100 (the change percent never exceeds 100), got {v:g}")
     return v
 
 
@@ -254,9 +265,9 @@ _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
     "memGoal":               ("resource", "mem_goal",                _parse_goal),
     # Apply thresholds (deadband). Negative values are rejected per key.
     "minCpuChangeM":         ("resource", "min_cpu_change_m",        _parse_nonneg_int),
-    "minCpuChangePercent":   ("resource", "min_cpu_change_percent",  _parse_nonneg_float),
+    "minCpuChangePercent":   ("resource", "min_cpu_change_percent",  _parse_percent_threshold),
     "minMemoryChangeMi":     ("resource", "min_memory_change_mi",    _parse_nonneg_int),
-    "minMemoryChangePercent": ("resource", "min_memory_change_percent", _parse_nonneg_float),
+    "minMemoryChangePercent": ("resource", "min_memory_change_percent", _parse_percent_threshold),
 }
 
 # Public set of key names callers can introspect (e.g. for a `--list-keys`
