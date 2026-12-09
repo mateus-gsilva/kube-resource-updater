@@ -387,11 +387,16 @@ def cmd_sync(args: argparse.Namespace) -> int:
         # Fetched unconditionally — gating it on OOM detection or the health
         # gate turned growOnly / shrinkOnly into a silent no-op whenever both
         # of those were disabled.
-        from src.writeback_webhook import fetch_oom_state
+        from src.writeback_webhook import ResourceOverrideCrdMissing, fetch_oom_state
         co_api = client.CustomObjectsApi()
         live_state_failed: set[str] = set()
-        oom_state_lookup = fetch_oom_state(co_api, opt_in_namespaces,
-                                           failed_namespaces=live_state_failed)
+        try:
+            oom_state_lookup = fetch_oom_state(co_api, opt_in_namespaces,
+                                               failed_namespaces=live_state_failed)
+        except ResourceOverrideCrdMissing as exc:
+            # One clear error and a failed Job, not a warning per namespace.
+            _log.error("[crd] %s", exc)
+            return 1
 
         if cfg.resource.oom_detection_enabled:
             from src.writeback_webhook import detect_oom_events

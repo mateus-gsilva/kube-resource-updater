@@ -23,6 +23,16 @@ or lists. Also readable from `INCLUDE_NAMESPACES`, `EXCLUDE_NAMESPACES` and
 `DEFAULT_ENABLED` for local runs; the chart injects `releaseNamespace` into the
 ConfigMap.
 
+**Added — `crds.install` (default `true`).** The `ResourceOverride` CRD now renders
+independently of `webhook.enabled`. The sync lists `resourceoverrides` in every mode
+(live-state baseline, OOM state, direct write-back, dry run), so a CronJob-only or
+dry-run install used to fail those reads with a 404 per namespace. The CRD keeps
+`helm.sh/resource-policy: keep`. Set `crds.install: false` when something else owns it.
+
+**Changed — a missing CRD is one clear error.** When listing `resourceoverrides`
+returns 404 the sync stops with a single `[crd]` error naming `crds.install` and exits
+non-zero, instead of a `live_state_failed` warning for every namespace.
+
 ---
 
 ## 0.2.0 — Direct write-back and change guardrails (2026-10-15)

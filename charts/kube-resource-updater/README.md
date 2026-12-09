@@ -20,7 +20,7 @@ This chart bootstraps a [kube-resource-updater](https://github.com/mateus-gsilva
 
 - A **CronJob** that runs the sync loop on a schedule (default every 6h): lists opted-in namespaces, queries Prometheus, computes CPU/memory recommendations, detects `OOMKilled` events, and writes `ResourceOverride` CRs to Git (direct push or Merge Request).
 - A **mutating + validating admission webhook** Deployment that patches pod resources from matching CRs at admission time and rejects conflicting CRs. It manages its own serving certificate in-process — no cert-manager dependency.
-- The **`ResourceOverride` CRD** (`kube-resource-updater.io/v1`).
+- The **`ResourceOverride` CRD** (`kube-resource-updater.io/v1`), with or without the webhook (`crds.install`, default `true`).
 - All cluster-scoped RBAC, bindings, and a ServiceAccount.
 - Optional `PodDisruptionBudget`, `ServiceMonitor`, `PrometheusRule`, `NetworkPolicy`, and `extraDeploy` resources.
 
@@ -291,6 +291,12 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `containerSecurityContext.readOnlyRootFilesystem` | Mount the container root filesystem as read-only | `true` |
 | `containerSecurityContext.capabilities.drop` | List of Linux capabilities to drop | `["ALL"]` |
 | `resources` | Container resource requests and limits | `{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"cpu":"500m","memory":"256Mi"}}` |
+
+### CustomResourceDefinition
+
+| Name | Description | Value |
+| ---- | ----------- | ----- |
+| `crds.install` | Render the `ResourceOverride` CRD. Independent of `webhook.enabled`: the sync CronJob reads `resourceoverrides` in every mode (including dry run), so a CronJob-only install needs the CRD too. Kept on `helm uninstall` (`helm.sh/resource-policy: keep`). Set `false` when another release or `kubectl apply` owns it. | `true` |
 
 ### Mutation Webhook
 

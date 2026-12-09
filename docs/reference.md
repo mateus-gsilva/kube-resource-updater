@@ -1386,6 +1386,12 @@ Auto-discovery (Service-DNS + Prometheus CR `externalUrl` fallback) was dropped
 in 1.20.0; see the [Prometheus URL](#prometheus-url) section above for the
 rationale.
 
+### CRD parameters
+
+| Parameter | Default | Description |
+|---|---|---|
+| `crds.install` | `true` | Render the `ResourceOverride` CRD, independent of `webhook.enabled` (the sync reads it in every mode, dry run included). Kept on `helm uninstall`. `false` when something else owns the CRD. A sync against a cluster without the CRD stops with one `[crd]` error. |
+
 ### CronJob parameters
 
 | Parameter | Default | Description |

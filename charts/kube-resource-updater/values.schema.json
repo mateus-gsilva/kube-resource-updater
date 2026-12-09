@@ -253,6 +253,13 @@
 
     "resources": { "type": "object" },
 
+    "crds": {
+      "type": "object",
+      "properties": {
+        "install": { "type": "boolean" }
+      }
+    },
+
     "webhook": {
       "type": "object",
       "properties": {

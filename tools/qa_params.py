@@ -115,6 +115,7 @@ Run:
 #   section_direct_delete_paths                   direct mode — every delete re-checks managed-by on the object
 #   section_gitops_unreadable_live_state          gitops — unreadable live CRs leave that namespace's file untouched
 #   section_namespace_selection                    namespace selection — includeNamespaces / excludeNamespaces / defaultEnabled
+#   section_crd_install_independent_of_webhook    crds.install — CRD independent of the webhook; absent CRD = one clear error
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13065,6 +13066,108 @@ def section_namespace_selection() -> None:
            any(e.get("operator") == "NotIn" and "kru-system" in e.get("values", []) for e in exprs), True)
 
 
+def section_crd_install_independent_of_webhook() -> None:
+    """`crds.install` renders the ResourceOverride CRD regardless of the webhook,
+    and a sync against a cluster without the CRD fails once, clearly.
+
+    The sync lists resourceoverrides unconditionally (live-state baseline,
+    direct mode), so a CronJob-only / dry-run install used to hit a 404 per
+    namespace.
+    """
+    _section("crds.install — CRD independent of the webhook; absent CRD = one clear error")
+
+    import argparse as _argparse
+    import shutil
+    import subprocess
+    from kubernetes.client.rest import ApiException
+    from src.config import Config as _Config, CrWritebackConfig as _CRW, ResourceConfig as _RC
+    from src.discovery import NamespaceTarget as _NsT
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback_webhook import ResourceOverrideCrdMissing, fetch_oom_state
+    import main as _main
+
+    # ── Sync: a 404 on the list means the CRD is absent ─────────────────
+    co = MagicMock()
+    co.list_namespaced_custom_object.side_effect = ApiException(status=404, reason="Not Found")
+    raised = None
+    try:
+        fetch_oom_state(co, ["ns-a", "ns-b", "ns-c"], failed_namespaces=set())
+    except ResourceOverrideCrdMissing as exc:
+        raised = exc
+    _check("[fetch] 404 raises ResourceOverrideCrdMissing", raised is not None, True)
+    _check("[fetch] only one list call before giving up (no per-namespace repeats)",
+           co.list_namespaced_custom_object.call_count, 1)
+    _check("[fetch] the error names the chart switch", "crds.install" in str(raised), True)
+
+    co = MagicMock()
+    co.list_namespaced_custom_object.side_effect = ApiException(status=403, reason="Forbidden")
+    failed: set = set()
+    try:
+        fetch_oom_state(co, ["ns-a", "ns-b"], failed_namespaces=failed)
+        got403 = "no-raise"
+    except ResourceOverrideCrdMissing:
+        got403 = "crd-missing"
+    _check("[fetch] 403 is not mistaken for a missing CRD (per-namespace skip kept)",
+           (got403, failed), ("no-raise", {"ns-a", "ns-b"}))
+
+    cfg = _Config(gitlab_url="", gitlab_token="", gitlab_username="", git_author_name="k",
+                  git_author_email="k@e", dry_run=True, create_mr=True, min_cpu_limit_m=0,
+                  min_memory_limit_mi=0, prometheus_url="http://prom:9090", resource=_RC(),
+                  cr_writeback=_CRW(), writeback_mode="direct")
+    rec = _WRec(name="a", namespace="ns-a", target_kind="Deployment", target_name="a",
+                containers=[_CRec(container_name="app")])
+    nss = [_NsT(name="ns-a", annotations={}), _NsT(name="ns-b", annotations={})]
+    writes = []
+    with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), \
+         patch("main.load_config"), patch("main._log") as mlog, \
+         patch("main.list_enabled_namespaces", return_value=nss), \
+         patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
+         patch("src.writeback_webhook.fetch_oom_state",
+               side_effect=ResourceOverrideCrdMissing("CRD absent — set crds.install=true")), \
+         patch("src.writeback_webhook.detect_oom_events", return_value={}), \
+         patch("main.write_back_webhook_all", side_effect=lambda **kw: writes.append(kw)):
+        mock_cfg_cls.load.return_value = cfg
+        rc = _main.cmd_sync(_argparse.Namespace(mr=None))
+    errs = [c for c in mlog.error.call_args_list]
+    _check("[sync] absent CRD fails the run (exit 1)", rc, 1)
+    _check("[sync] exactly one error line", len(errs), 1)
+    _check("[sync] the error points at crds.install",
+           "crds.install" in (errs[0].args[0] % errs[0].args[1:] if errs else ""), True)
+    _check("[sync] nothing is written", writes, [])
+
+    # ── Chart ───────────────────────────────────────────────────────────
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI / chart dir unavailable — skipping chart render checks")
+        return
+    base_set = ("config.crWriteback.repoUrl=https://x.git,config.crWriteback.path=overrides,"
+                "config.prometheusUrl=http://prom:9090,git.token=qa")
+
+    def _render(extra: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [helm, "template", "kru", chart_dir, "--set", base_set + ("," + extra if extra else "")],
+            capture_output=True, text=True)
+
+    def _has_crd(out: str) -> bool:
+        return "kind: CustomResourceDefinition" in out
+
+    r = _render("webhook.enabled=false")
+    _check("[chart] default render ok", r.returncode, 0)
+    _check("[chart] CronJob-only install (webhook off) still ships the CRD", _has_crd(r.stdout), True)
+    _check("[chart] CRD keeps helm.sh/resource-policy: keep",
+           'helm.sh/resource-policy": keep' in r.stdout, True)
+    r = _render("webhook.enabled=false,crds.install=false")
+    _check("[chart] crds.install=false renders no CRD", (r.returncode, _has_crd(r.stdout)), (0, False))
+    r = _render("webhook.enabled=true")
+    _check("[chart] webhook on: CRD still rendered (unchanged)", _has_crd(r.stdout), True)
+    r = _render("webhook.enabled=true,crds.install=false")
+    _check("[chart] webhook on + crds.install=false: CRD left to the operator",
+           (r.returncode, _has_crd(r.stdout)), (0, False))
+    r = _render("crds.install=maybe")
+    _check("[chart] schema rejects a non-boolean crds.install", r.returncode != 0, True)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -13438,6 +13541,7 @@ def main() -> int:
     section_direct_delete_paths()
     section_gitops_unreadable_live_state()
     section_namespace_selection()
+    section_crd_install_independent_of_webhook()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

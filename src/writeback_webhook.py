@@ -578,6 +578,15 @@ def fetch_oom_floors(
     return out
 
 
+class ResourceOverrideCrdMissing(RuntimeError):
+    """The `ResourceOverride` CRD is not installed: listing it returned 404.
+
+    A namespaced custom-resource list never 404s for a missing namespace, so
+    the only thing a 404 here can mean is "no such resource type". Reported
+    once instead of as a failed read per namespace.
+    """
+
+
 def fetch_oom_state(
     custom_objects_api,
     namespaces: list[str],
@@ -609,6 +618,13 @@ def fetch_oom_state(
                 plural="resourceoverrides",
             )
         except ApiException as exc:
+            if exc.status == 404:
+                raise ResourceOverrideCrdMissing(
+                    "the ResourceOverride CRD (resourceoverrides.kube-resource-updater.io) "
+                    "is not installed in this cluster — install it with the chart "
+                    "(crds.install: true, the default) or apply it yourself; the sync "
+                    "reads it in every mode, including dry run"
+                ) from exc
             _log.warning(
                 "[oom] failed to list ResourceOverrides in %s: %s — "
                 "skipping floor enforcement / dedupe / grow-shrink for this namespace.",

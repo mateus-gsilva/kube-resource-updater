@@ -619,6 +619,19 @@ resources:
     cpu: 500m
     memory: 256Mi
 
+## @section CustomResourceDefinition
+##
+## The `ResourceOverride` CRD is needed by BOTH components: the webhook reads the
+## CRs at admission, and the sync CronJob lists them in every mode (live-state
+## baseline for growOnly / shrinkOnly / cooldown / OOM floors, direct write-back,
+## dry run). It is therefore rendered independently of `webhook.enabled`.
+## Keeps `helm.sh/resource-policy: keep`, so `helm uninstall` never deletes it (and
+## with it every CR). The sync fails with one clear error when the CRD is absent.
+##
+## @param crds.install Render the ResourceOverride CRD (set false when another release or `kubectl apply` owns it)
+crds:
+  install: true
+
 ## @section Mutation Webhook
 ##
 ## When enabled, the chart deploys an additional Deployment that runs the in-cluster
