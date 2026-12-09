@@ -125,6 +125,7 @@ Run:
 #   section_webhook_validates_namespace_config     webhook — namespace selection validated at start
 #   section_rollout_respects_namespace_policy      autoRollout — gated on the shared namespace policy
 #   section_webhook_dry_run_rollout                dryRun — the webhook never restarts workloads
+#   section_webhook_wiring_uses_policy             webhook wiring — the policy reaches the cache, the rollout trigger and admission
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13664,6 +13665,99 @@ def section_webhook_dry_run_rollout() -> None:
            "still applied at admission" in doc, True)
 
 
+def section_webhook_wiring_uses_policy() -> None:
+    """Behavioural wiring tests: the real `run()` and `cmd_webhook` must hand the
+    namespace policy (and dryRun) to the cache and the rollout trigger, and the
+    admission handler must honour it. Dropping the policy argument anywhere on
+    the way keeps the pure-policy tests green, so this drives the real wiring."""
+    _section("webhook wiring — the policy reaches the cache, the rollout trigger and admission")
+
+    import argparse as _argparse
+    import asyncio
+    import tempfile
+    import main as _main
+    from src import webhook_server
+    from src.namespaces import NamespacePolicy
+    from src.webhook_cache import NamespaceCache as _RealNsCache
+
+    class _Stop(Exception):
+        pass
+
+    pol = NamespacePolicy(include=("apps",), exclude=("vault",), release_namespace="kru")
+    made: list = []
+    triggers: list = []
+
+    def _make_cache(*a, **k):
+        c = _RealNsCache(*a, **k)
+        made.append(c)
+        return c
+
+    with tempfile.TemporaryDirectory() as cert_dir:
+        for n in ("tls.crt", "tls.key"):
+            open(os.path.join(cert_dir, n), "w").close()
+        with patch("src.webhook_server.client"), \
+             patch("src.webhook_server.NamespaceCache", side_effect=_make_cache), \
+             patch.object(_RealNsCache, "start"), patch.object(_RealNsCache, "stop"), \
+             patch("src.webhook_server.ResourceOverrideCache"), \
+             patch("src.webhook_server.StatusUpdater"), \
+             patch("src.webhook_server.RolloutTrigger",
+                   side_effect=lambda **kw: triggers.append(kw) or MagicMock()), \
+             patch("src.webhook_server.ssl.create_default_context", side_effect=_Stop):
+            try:
+                webhook_server.run(8443, cert_dir, 8080, MagicMock(), auto_rollout_enabled=True,
+                                   namespace_policy=pol, dry_run=True)
+            except _Stop:
+                pass
+    cache = made[0] if made else None
+    _check("[wiring] run() builds the namespace cache with the policy it was given",
+           bool(cache) and (cache.is_enabled("apps"), cache.is_enabled("vault"), cache.is_enabled("other")),
+           (True, False, False))
+    _check("[wiring] run() hands the rollout trigger that cache and dryRun",
+           bool(triggers) and (triggers[0].get("ns_cache") is cache, triggers[0].get("dry_run")),
+           (True, True))
+
+    # cmd_webhook -> run(): the policy comes from the same Config the sync uses.
+    got: dict = {}
+    cfg = _base_config()
+    cfg.include_namespaces = ["apps"]
+    cfg.exclude_namespaces = ["vault"]
+    cfg.release_namespace = ""
+    args = _argparse.Namespace(port=8443, cert_dir="/x", metrics_port=8080)
+    with patch("main.Config") as mcfg, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("src.webhook_cert.CertReconciler"), patch("src.k8s.custom_objects_api"), \
+         patch.dict(os.environ, {"POD_NAMESPACE": "kru"}), \
+         patch("src.webhook_server.run", side_effect=lambda **kw: got.update(kw)):
+        mcfg.load.return_value = cfg
+        _main.cmd_webhook(args)
+    p = got.get("namespace_policy")
+    _check("[wiring] cmd_webhook passes the Config's policy to run()",
+           bool(p) and (p.include, p.exclude, p.release_namespace), (("apps",), ("vault",), "kru"))
+
+    # Admission: the handler consults the policy-backed cache.
+    def _admit(namespace: str, policy):
+        cr_cache = MagicMock()
+        cr_cache.ready.return_value = True
+        cr_cache.lookup.return_value = []
+        ns_cache = _RealNsCache(api=None, policy=policy)  # type: ignore[arg-type]
+        ns_cache._ready.set()
+        metrics = webhook_server._Metrics()
+        handler = webhook_server._make_mutate_handler(cr_cache, ns_cache, metrics, None)
+        req = MagicMock()
+        review = {"request": {"uid": "u", "object": {"metadata": {"namespace": namespace, "labels": {}}}}}
+
+        async def _json():
+            return review
+        req.json = _json
+        asyncio.run(handler(req))
+        return metrics.admissions_skipped_namespace_not_enabled, cr_cache.lookup.called
+    _check("[admission] included namespace (no annotation) reaches the CR lookup",
+           _admit("apps", pol), (0, True))
+    _check("[admission] excluded namespace is skipped before any lookup",
+           _admit("vault", pol), (1, False))
+    _check("[admission] without a policy an unannotated namespace is skipped",
+           _admit("apps", None), (1, False))
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -14047,6 +14141,7 @@ def main() -> int:
     section_webhook_validates_namespace_config()
     section_rollout_respects_namespace_policy()
     section_webhook_dry_run_rollout()
+    section_webhook_wiring_uses_policy()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 
