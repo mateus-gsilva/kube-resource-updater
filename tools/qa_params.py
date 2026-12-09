@@ -159,6 +159,13 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
+# Hermetic: the suite must never reach a real cluster. Point kubeconfig at a path
+# that does not exist and drop in-cluster hints, so a test that forgets to mock the
+# Kubernetes client fails the same way on a workstation as it does in CI.
+os.environ["KUBECONFIG"] = os.path.join(os.path.dirname(__file__), ".qa-no-kubeconfig")
+os.environ.pop("KUBERNETES_SERVICE_HOST", None)
+os.environ.pop("KUBERNETES_SERVICE_PORT", None)
+
 from src.config import Config, CrWritebackConfig, ResourceConfig
 # Note: `discover_prometheus_url` + `_get_local_apiserver_ips` were
 # removed along with the auto-discovery code path.
@@ -6078,7 +6085,7 @@ def section_config_validate() -> None:
             cr_writeback=_CRW(repo_url="https://x", path="overrides"),
         )
         args = _argparse.Namespace(mr=True)
-        with patch("main.Config") as mock_cfg_cls,              patch("main._log_module.setup"),              patch("main.load_config"), patch("main._prometheus_preflight", return_value=0),              patch("main.log_git_credentials_state"),              patch("main._log_global_config"),              patch("main._resolve_prometheus_url"),              patch("main.list_enabled_namespaces", return_value=[]):
+        with patch("main.Config") as mock_cfg_cls,              patch("main._log_module.setup"),              patch("main.load_config"), patch("main._prometheus_preflight", return_value=0),              patch("main.log_git_credentials_state"),              patch("main._log_global_config"),              patch("main._resolve_prometheus_url"),              patch("main.list_enabled_namespaces", return_value=[]),              patch("main._warn_if_managed_crs_remain"):
             mock_cfg_cls.load.return_value = cfg_with_token
             try:
                 _main.cmd_sync(args)
@@ -14655,6 +14662,8 @@ def section_empty_selection_warning() -> None:
     _check("[empty] no managed CRs left: no warning", (rc, warns), (0, []))
     rc, warns, _co = _sync(error=ApiException(status=404))
     _check("[empty] listing failure (e.g. no CRD) is not a warning", (rc, warns), (0, []))
+    rc, warns, _co = _sync(error=ConnectionRefusedError("apiserver unreachable"))
+    _check("[empty] transport failure while listing never fails the sync", (rc, warns), (0, []))
 
     root = os.path.join(os.path.dirname(__file__), "..")
     ref = open(os.path.join(root, "docs", "reference.md"), encoding="utf-8").read()

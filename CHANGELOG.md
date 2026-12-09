@@ -336,6 +336,10 @@ exporter (pinned in `requirements.lock`).
 
 ### Fixed
 
+- With an empty namespace selection, the "managed CRs remain" check let a
+  transport error (API server unreachable) escape and fail the sync. It is a
+  best-effort warning and now never fails the run. The QA suite is hermetic:
+  it points kubeconfig at a missing file so no test can reach a real cluster.
 - `max*` ceilings were not re-applied to values kept from the live CR. growOnly
   keeping an old value, a cooldown, or a sample-quality hold could write a
   request/limit above a `maxCpu*` / `maxMemory*` ceiling lowered since (e.g.

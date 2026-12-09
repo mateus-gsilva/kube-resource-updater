@@ -283,6 +283,10 @@ def _warn_if_managed_crs_remain() -> None:
     except ApiException as exc:
         _log.debug("[discovery] could not list managed ResourceOverrides: %s", exc)
         return
+    except Exception as exc:  # noqa: BLE001 — best-effort warning; never fail the sync
+        _log.debug("[discovery] could not list managed ResourceOverrides: %s",
+                   type(exc).__name__)
+        return
     if not items:
         return
     namespaces = {(i.get("metadata") or {}).get("namespace") for i in items}
