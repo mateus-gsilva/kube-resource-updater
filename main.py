@@ -562,6 +562,9 @@ def cmd_webhook(args: argparse.Namespace) -> int:
     """
     cfg = Config.load()
     _log_module.setup(level=cfg.log_level, fmt=cfg.log_format, color=cfg.log_color)
+    # Webhook-only installs have no git / Prometheus settings, so not the full
+    # `validate()`: just the namespace lists the webhook acts on.
+    cfg.validate_namespace_selection()
     load_config()
 
     from src.k8s import custom_objects_api

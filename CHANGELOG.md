@@ -62,6 +62,12 @@ sync and the webhook now agree: the release namespace is skipped even when annot
 (one INFO line). In `direct` mode the CRs of an already-annotated release namespace
 are pruned on the next sync.
 
+**Fixed — the webhook validates the namespace lists.** `includeNamespaces` /
+`excludeNamespaces` were only checked by the sync, so a webhook-only install accepted a
+bad entry. The webhook now exits at start on an invalid entry (only these lists are
+checked, since a webhook-only install has no git or Prometheus settings), and `[` / `]`
+are rejected explicitly: character classes are not supported.
+
 **Docs — install from Git.** README section "Install from Git": Argo CD
 (multi-source `Application` with a `$values` file ref), Flux (`GitRepository` +
 `HelmRelease`) and plain `helm install` from a checkout, all pinned to a release

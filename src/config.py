@@ -377,6 +377,55 @@ class Config:
     def is_direct(self) -> bool:
         return self.writeback_mode == "direct"
 
+    def _namespace_selection_errors(self) -> list[str]:
+        """Problems in the namespace selection lists (shared by the sync's full
+        `validate()` and the webhook's `validate_namespace_selection()`)."""
+        import re
+
+        errors: list[str] = []
+        # Entries are namespace names (DNS-1123 labels) with `*` / `?` as the
+        # only wildcards. `[` / `]` are rejected explicitly: the matcher is
+        # fnmatch, which would honour a character class and select more (or
+        # less) than the operator meant.
+        ns_entry_re = re.compile(r"^[a-z0-9*?]([a-z0-9*?-]*[a-z0-9*?])?$")
+        for label, entries in (("config.includeNamespaces", self.include_namespaces),
+                               ("config.excludeNamespaces", self.exclude_namespaces)):
+            for entry in entries:
+                if "[" in entry or "]" in entry:
+                    errors.append(
+                        f"{label} entry {entry!r} uses '[' / ']' — character classes are not "
+                        f"supported; '*' (any characters) and '?' (one character) are the only "
+                        f"wildcards."
+                    )
+                elif len(entry) > 63 or not ns_entry_re.match(entry):
+                    errors.append(
+                        f"{label} entry {entry!r} is not a valid namespace name or glob — "
+                        f"use lowercase letters, digits and '-' (max 63 characters), with "
+                        f"'*' / '?' as the only wildcards."
+                    )
+        _never = {"kube-system"} | ({self.release_namespace} if self.release_namespace else set())
+        for entry in self.include_namespaces:
+            if entry in _never:
+                _log.warning(
+                    "[config] config.includeNamespaces lists %r, which is never managed "
+                    "(system / release namespace) — the entry has no effect.", entry)
+        return errors
+
+    def validate_namespace_selection(self) -> None:
+        """Exit 2 on a bad includeNamespaces / excludeNamespaces entry.
+
+        The webhook calls this instead of `validate()`: a webhook-only install
+        (`cronjob.enabled: false`) has no git or Prometheus settings, which the
+        full validation requires.
+        """
+        import sys
+
+        errors = self._namespace_selection_errors()
+        if errors:
+            for msg in errors:
+                _log.error("[config] %s", msg)
+            sys.exit(2)
+
     def validate(self) -> None:
         """Fail fast at runtime when configuration is missing or inconsistent.
 
@@ -462,27 +511,7 @@ class Config:
                     f"any computed value would be clamped outside the stated bounds"
                 )
 
-        # ── (2b) Namespace selection lists ────────────────────────────────
-        # Entries are namespace names (DNS-1123 labels) with `*` / `?` as the
-        # only wildcards. Character classes (`[...]`) would be silently
-        # honoured by the matcher, so reject them rather than let a typo select
-        # more than intended.
-        ns_entry_re = re.compile(r"^[a-z0-9*?]([a-z0-9*?-]*[a-z0-9*?])?$")
-        for label, entries in (("config.includeNamespaces", self.include_namespaces),
-                               ("config.excludeNamespaces", self.exclude_namespaces)):
-            for entry in entries:
-                if len(entry) > 63 or not ns_entry_re.match(entry):
-                    errors.append(
-                        f"{label} entry {entry!r} is not a valid namespace name or glob — "
-                        f"use lowercase letters, digits and '-' (max 63 characters), with "
-                        f"'*' / '?' as the only wildcards."
-                    )
-        _never = {"kube-system"} | ({self.release_namespace} if self.release_namespace else set())
-        for entry in self.include_namespaces:
-            if entry in _never:
-                _log.warning(
-                    "[config] config.includeNamespaces lists %r, which is never managed "
-                    "(system / release namespace) — the entry has no effect.", entry)
+        errors.extend(self._namespace_selection_errors())
 
         # ── (3) Out-of-range numerics ─────────────────────────────────────
         for attr, label, low, high in [

@@ -122,6 +122,7 @@ Run:
 #   section_webhook_rolls_on_config_change         webhook — Deployment rolls when the ConfigMap changes
 #   section_namespace_policy_edges                 namespace policy — empty annotation is unset
 #   section_release_namespace_never_managed        release namespace — never managed, even when annotated
+#   section_webhook_validates_namespace_config     webhook — namespace selection validated at start
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13504,6 +13505,65 @@ def section_release_namespace_never_managed() -> None:
     _check("[sync] exactly one INFO line says why", sum("kru" in m and "release namespace" in m for m in infos), 1)
 
 
+def section_webhook_validates_namespace_config() -> None:
+    """cmd_webhook validates the namespace selection lists (webhook-only
+    installs never run the sync's full validate, which needs git settings),
+    and `[` / `]` are rejected explicitly so fnmatch classes never apply."""
+    _section("webhook — namespace selection validated at start")
+
+    import argparse as _argparse
+    import main as _main
+
+    def _cfg(**kw) -> Config:
+        c = _base_config()
+        c.prometheus_url = ""
+        c.cr_writeback = CrWritebackConfig()   # webhook-only: no git settings
+        for k, v in kw.items():
+            setattr(c, k, v)
+        return c
+
+    def _ok(c) -> bool:
+        try:
+            c.validate_namespace_selection()
+            return True
+        except SystemExit:
+            return False
+
+    _check("[webhook-validate] valid lists pass without any git / Prometheus settings",
+           _ok(_cfg(include_namespaces=["apps", "team-*"], exclude_namespaces=["a?"])), True)
+    _check("[webhook-validate] '[' rejected", _ok(_cfg(include_namespaces=["app[12]"])), False)
+    _check("[webhook-validate] ']' rejected", _ok(_cfg(exclude_namespaces=["app]"])), False)
+    _check("[webhook-validate] uppercase rejected", _ok(_cfg(include_namespaces=["Apps"])), False)
+
+    import logging
+    msgs: list[str] = []
+
+    class _H(logging.Handler):
+        def emit(self, record):
+            msgs.append(record.getMessage())
+    h = _H()
+    logging.getLogger("src.config").addHandler(h)
+    try:
+        _ok(_cfg(include_namespaces=["app[12]"]))
+    finally:
+        logging.getLogger("src.config").removeHandler(h)
+    _check("[webhook-validate] the error names the character-class rule",
+           any("[" in m and "character class" in m for m in msgs), True)
+
+    ran = []
+    args = _argparse.Namespace(port=8443, cert_dir="/x", metrics_port=8080)
+    with patch("main.Config") as mcfg, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("src.webhook_cert.CertReconciler"), patch("src.k8s.custom_objects_api"), \
+         patch("src.webhook_server.run", side_effect=lambda **kw: ran.append(kw)):
+        mcfg.load.return_value = _cfg(include_namespaces=["BAD"])
+        try:
+            _main.cmd_webhook(args)
+            exited = False
+        except SystemExit:
+            exited = True
+    _check("[webhook-validate] cmd_webhook exits before serving on a bad list", (exited, ran), (True, []))
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -13884,6 +13944,7 @@ def main() -> int:
     section_webhook_rolls_on_config_change()
     section_namespace_policy_edges()
     section_release_namespace_never_managed()
+    section_webhook_validates_namespace_config()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 
