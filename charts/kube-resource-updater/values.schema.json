@@ -109,6 +109,7 @@
         "hpaSkipScaledResources": { "type": ["boolean", "string"] },
         "hpaScalePointHeadroom": { "type": ["string", "number"] },
         "hpaTargetDeadband": { "type": ["string", "number"] },
+        "hpaAnchorRetentionHours": { "type": ["string", "number"] },
         "hpaAdapters": { "type": ["array", "string"], "items": { "type": "string" } },
         "oomDetectionEnabled": { "type": ["boolean", "string"] },
         "oomBumpFactor": { "type": ["string", "number"] },

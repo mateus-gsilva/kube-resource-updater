@@ -281,6 +281,11 @@ config:
   hpaScalePointHeadroom: "0.2"
   ## @param config.hpaTargetDeadband A recomputed target within this many points of the one in effect is not written (0 = always follow)
   hpaTargetDeadband: "2"
+  ## The scale-point anchor outlives its autoscaler (absent, no cpu/memory
+  ## metric, hpaMode ignore) for this many hours, so the same autoscaler
+  ## coming back keeps its scale point instead of being re-anchored.
+  ## @param config.hpaAnchorRetentionHours Hours the scale-point anchor is kept without its autoscaler (0 = no grace)
+  hpaAnchorRetentionHours: "168"
   ## Optional scaler adapters: scalers that generate an HPA from their own
   ## object, so the target must be adjusted on that object. Nothing is
   ## enabled by default; an enabled adapter whose CRD is absent is skipped.

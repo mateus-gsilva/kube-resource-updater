@@ -30,6 +30,12 @@ is rightsized as before.
   ratchet the scale point. An operator's edit of the autoscaler's own target
   re-anchors (the webhook records the pre-patch value in
   `kube-resource-updater.io/hpa-source`).
+- The anchor survives a sync without its autoscaler for `hpaAnchorRetentionHours`
+  (default 168), is re-derived when its autoscaler or the pod's composition
+  changes or when it fails a 0.2x-5x sanity check, and a target applied by hand
+  from the printed value is not mistaken for an operator edit (`set`). OOM
+  safety applies inside every hold. Known limitation: an edit equal to the last
+  value written is invisible.
 - The pod-level request sum comes from a running pod (injected sidecars
   included); the usage of unmanaged containers is read too. Unknown or
   ambiguous autoscaler state (list failed or 403, two autoscalers, an HPA

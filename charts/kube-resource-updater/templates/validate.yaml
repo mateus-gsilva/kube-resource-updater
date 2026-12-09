@@ -340,6 +340,9 @@ it for hand-edited ConfigMap drift.
 {{- if gt $hmin $hmax }}
 {{- fail (printf "config.hpaTargetMin (%v) > config.hpaTargetMax (%v) — no autoscaler target would ever be in bounds." .Values.config.hpaTargetMin .Values.config.hpaTargetMax) }}
 {{- end }}
+{{- if lt ((.Values.config.hpaAnchorRetentionHours | default 168) | float64) 0.0 }}
+{{- fail (printf "config.hpaAnchorRetentionHours = %v is negative — use 0 for no grace window." .Values.config.hpaAnchorRetentionHours) }}
+{{- end }}
 {{- if lt ((.Values.config.hpaTargetDeadband | default 2) | int) 0 }}
 {{- fail (printf "config.hpaTargetDeadband = %v is negative — use 0 to always follow the recomputed target." .Values.config.hpaTargetDeadband) }}
 {{- end }}
