@@ -116,6 +116,7 @@ Run:
 #   section_gitops_unreadable_live_state          gitops — unreadable live CRs leave that namespace's file untouched
 #   section_namespace_selection                    namespace selection — includeNamespaces / excludeNamespaces / defaultEnabled
 #   section_crd_install_independent_of_webhook    crds.install — CRD independent of the webhook; absent CRD = one clear error
+#   section_dry_run_least_privilege_rbac           dryRun — least-privilege RBAC + code path never writes
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13168,6 +13169,107 @@ def section_crd_install_independent_of_webhook() -> None:
     _check("[chart] schema rejects a non-boolean crds.install", r.returncode != 0, True)
 
 
+def section_dry_run_least_privilege_rbac() -> None:
+    """`config.dryRun: true` -> the sync ServiceAccount gets read verbs only.
+
+    The chart drops create/patch/delete on resourceoverrides and create/patch on
+    events in dry run; this section proves the code never calls those verbs
+    when dry run is on (so the RBAC cut cannot turn into a 403 at runtime).
+    """
+    _section("dryRun — least-privilege RBAC + code path never writes")
+
+    import shutil
+    import subprocess
+    from src.config import CrWritebackConfig as _CRW
+    from src.writeback_webhook import PruneScope, WebhookEntry, _apply_direct, write_back_webhook_all
+
+    READ_ONLY = {"list_namespaced_custom_object", "list_cluster_custom_object"}
+
+    def _entry(ns, name, dry=False):
+        return WebhookEntry(namespace=ns, cr_name=name, selector_labels={"app": name},
+                            containers=[{"name": "app", "requests": {"cpu": "200m"}}], dry_run=dry)
+
+    # A live CR that differs (would be applied), carries Argo CD tracking
+    # metadata (would be stripped) and a co-owned field (would be re-patched),
+    # plus an orphan the prune would delete: every write branch is reachable.
+    live = {"containers": {"app": {"requests": {"cpu": "100m"}}},
+            "annotations": {"argocd.argoproj.io/tracking-id": "x"}, "labels": {},
+            "managed_fields": [], "selector": {"app": "api"}, "uid": "u1", "resource_version": "3"}
+    orphan = {"metadata": {"namespace": "ns", "name": "gone",
+                           "labels": {"app.kubernetes.io/managed-by": "kube-resource-updater"}}}
+
+    def _apis():
+        co = MagicMock()
+        co.api_client.call_api.return_value = {"metadata": {}, "spec": {"containers": []}}
+        co.list_cluster_custom_object.return_value = {"items": [orphan]}
+        co.list_namespaced_custom_object.return_value = {"items": []}
+        return co, MagicMock()
+
+    def _verbs(co, core):
+        return sorted({c[0] for c in co.method_calls} | {c[0] for c in core.method_calls})
+
+    # 1. global dry run (the chart-level `config.dryRun`)
+    co, core = _apis()
+    _apply_direct([_entry("ns", "api")], state_lookup={("ns", "api"): live}, global_dry_run=True,
+                  custom_objects_api=co, core_v1_api=core, prune_scope=PruneScope())
+    _check("[code] global dry run: only list verbs reach the API", set(_verbs(co, core)) <= READ_ONLY, True)
+    _check("[code] global dry run: no Event written", core.method_calls, [])
+    _check("[code] global dry run: no server-side apply", co.api_client.call_api.called, False)
+
+    # 2. a per-workload dry-run entry alongside nothing global. (An unrelated
+    # orphan CR would still be pruned there — per-entry dryRun only freezes its
+    # own workload — so the orphan is left out of this case.)
+    co, core = _apis()
+    co.list_cluster_custom_object.return_value = {"items": []}
+    _apply_direct([_entry("ns", "api", dry=True)], state_lookup={("ns", "api"): live},
+                  global_dry_run=False, custom_objects_api=co, core_v1_api=core)
+    _check("[code] per-entry dry run: only list verbs reach the API", set(_verbs(co, core)) <= READ_ONLY, True)
+    _check("[code] per-entry dry run: no Event written", core.method_calls, [])
+
+    # 3. whole write-back path with the chart-level flag; an entry that is NOT
+    # dry itself (a namespace annotation `dryRun: "false"`) must still not write.
+    co, core = _apis()
+    with patch("src.writeback_webhook._build_entries",
+               return_value=([_entry("ns", "api", dry=False)], [])), \
+         patch("src.writeback_webhook._commit_repo") as commit:
+        write_back_webhook_all(
+            workloads_with_configs=[(None, None)], cr_writeback=_CRW(), provider=None,
+            git_author_name="", git_author_email="", dry_run=True, writeback_mode="direct",
+            oom_state_lookup={("ns", "api"): live}, custom_objects_api=co, core_v1_api=core,
+            prune_scope=PruneScope())
+    _check("[code] write_back_webhook_all(dry_run=True, direct): only list verbs",
+           set(_verbs(co, core)) <= READ_ONLY, True)
+    _check("[code] ... no Event, no git", (core.method_calls, commit.called), ([], False))
+
+    # ── Chart ───────────────────────────────────────────────────────────
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI / chart dir unavailable — skipping chart render checks")
+        return
+
+    def _role(*sets: str) -> subprocess.CompletedProcess:
+        cmd = [helm, "template", "kru", chart_dir, "--set", "config.prometheusUrl=http://p:9090",
+               "--show-only", "templates/clusterrole.yaml"]
+        for kv in sets:
+            cmd += ["--set", kv]
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    write_verbs = '["create", "patch", "delete"]'
+    r = _role("config.writebackMode=direct", "config.dryRun=true")
+    _check("[chart] direct + dryRun renders", r.returncode, 0)
+    _check("[chart] dryRun: no create/patch/delete on resourceoverrides", write_verbs in r.stdout, False)
+    _check("[chart] dryRun: no events grant", 'resources: ["events"]' in r.stdout, False)
+    _check("[chart] dryRun: read access to resourceoverrides kept",
+           'resources: ["resourceoverrides"]' in r.stdout and '["get", "list"]' in r.stdout, True)
+    r = _role("config.writebackMode=direct", "config.dryRun=false")
+    _check("[chart] direct, dryRun off: write verbs granted (unchanged)", write_verbs in r.stdout, True)
+    _check("[chart] direct, dryRun off: events granted (unchanged)", 'resources: ["events"]' in r.stdout, True)
+    r = _role("config.crWriteback.repoUrl=https://e/r.git", "config.crWriteback.path=o", "git.token=t",
+              "config.dryRun=true")
+    _check("[chart] gitops + dryRun: still no write verbs", write_verbs in r.stdout, False)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -13542,6 +13644,7 @@ def main() -> int:
     section_gitops_unreadable_live_state()
     section_namespace_selection()
     section_crd_install_independent_of_webhook()
+    section_dry_run_least_privilege_rbac()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

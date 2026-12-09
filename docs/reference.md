@@ -1286,12 +1286,14 @@ Gated on `config.oomDetectionEnabled` (default true):
 |---|---|---|
 | `pods` | `get`, `list` | Scan `containerStatuses[*].lastState.terminated.reason` at sync time |
 
-Gated on `config.writebackMode: direct`:
+Gated on `config.writebackMode: direct` and `config.dryRun: false`:
 
 | Resource | Verbs | Reason |
 |---|---|---|
 | `resourceoverrides.kube-resource-updater.io` | `create`, `patch`, `delete` | Server-side apply of each CR; deletion of tool-owned CRs no longer wanted |
 | `events` | `create`, `patch` | `ResourcesUpdated` audit Event per change |
+
+With `config.dryRun: true` the direct-mode rows above are not rendered: a dry run reads (`get`/`list` on `resourceoverrides`, namespaces, workloads, pods) and logs the would-be applies and deletes, so the ServiceAccount holds no write verb at all. The chart-level flag is what the RBAC follows, and in the code it overrides any namespace / workload `dryRun: "false"` annotation, so a dry-run install can never reach a write verb. Switch to live by setting `config.dryRun: false` and upgrading.
 
 Blast radius: the direct-mode grant is cluster-wide on purpose — namespaces opt in by annotation at any time, so a fixed namespace list would go stale. The sync therefore holds create/patch/delete on every `ResourceOverride` in the cluster, which is the ability to change pod resources anywhere the webhook admits pods. The code narrows what it does with it: the only delete call is the orphan prune, which lists with a `managed-by` label selector and re-checks the label on each listed object before deleting it; namespaces with a discovery, Prometheus or live-CR read failure that sync are left untouched; CRs whose `spec` another field manager owns are never applied or deleted (unless `direct.adoptForeignCRs`).
 

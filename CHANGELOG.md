@@ -33,6 +33,13 @@ dry-run install used to fail those reads with a 404 per namespace. The CRD keeps
 returns 404 the sync stops with a single `[crd]` error naming `crds.install` and exits
 non-zero, instead of a `live_state_failed` warning for every namespace.
 
+**Changed — least-privilege RBAC in dry run.** With `config.dryRun: true` and
+`writebackMode: direct` the chart no longer grants the sync create/patch/delete on
+`resourceoverrides` nor create/patch on `events`; read verbs stay. A dry run never
+reaches those verbs in the code (the chart-level flag also overrides a namespace /
+workload `dryRun: "false"` annotation), now pinned by a mock-client test. Set
+`dryRun: false` and upgrade to go live.
+
 ---
 
 ## 0.2.0 — Direct write-back and change guardrails (2026-10-15)

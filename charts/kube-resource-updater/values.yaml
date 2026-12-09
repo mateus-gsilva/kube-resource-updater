@@ -135,7 +135,12 @@ config:
   ## GitHub Enterprise Server alongside a custom gitApiUrl.
   gitProvider: ""
 
-  ## @param config.dryRun Skip git/MR operations (log only)
+  ## @param config.dryRun Skip git/MR operations and cluster writes (log only)
+  ## With `writebackMode: direct` the chart also drops the sync ServiceAccount's
+  ## create/patch/delete on `resourceoverrides` and create/patch on `events`: a
+  ## dry run only needs read access. This is the chart-level switch only — a
+  ## namespace / workload `dryRun: "false"` annotation cannot turn a dry-run
+  ## install live; set this to false and upgrade.
   dryRun: false
   ## Routing of write-back operations to git. `true` opens a GitLab MR;
   ## `false` pushes directly to the target branch. As of  this
