@@ -397,3 +397,18 @@ def ensure(component: str) -> Metrics:
     if current is not None and current.component == component:
         return current
     return configure(component)
+
+
+# Module-level shorthands: `metrics.inc("name", outcome="x")` at a call site is
+# one line and goes to whichever component this process is running as.
+
+def inc(name: str, value: float = 1.0, **labels: Any) -> None:
+    get().inc(name, value, **labels)
+
+
+def gauge(name: str, value: float, **labels: Any) -> None:
+    get().set(name, value, **labels)
+
+
+def observe(name: str, value: float, **labels: Any) -> None:
+    get().observe(name, value, **labels)

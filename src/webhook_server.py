@@ -21,6 +21,7 @@ import base64
 import json
 import os
 import ssl
+import time
 from typing import Any
 
 from aiohttp import web
@@ -28,6 +29,8 @@ from aiohttp import web
 from kubernetes import client
 
 from src import log as _log_module
+from src import metrics as _metrics
+from src import telemetry as _telemetry
 from src.overrides import is_workload_skipped
 from src.webhook_cache import NamespaceCache, ResourceOverrideCache
 from src.webhook_patch import build_patches, patches_to_jsonpatch, patched_containers_per_cr
@@ -96,6 +99,70 @@ class _Metrics:
 
 
 # --------------------------------------------------------------------------- #
+# Per-request telemetry (labelled metrics + one span). Best-effort by design:   #
+# nothing in here may change the AdmissionReview answer.                       #
+# --------------------------------------------------------------------------- #
+
+class _AdmissionObs:
+    """One admission request's span, outcome counter and latency observation.
+
+    The handler marks the outcome at each exit; `finish()` (called from a
+    `finally`) records it exactly once. Outcomes: `patched`, `noop` (admitted
+    untouched on purpose), `no_cr` (namespace enabled, no override matched) and
+    `error` (the webhook failed open, see `failurePolicy: Ignore`).
+    """
+
+    def __init__(self) -> None:
+        self._t0 = time.perf_counter()
+        self._outcome = ""
+        self._reason = ""
+        self._done = False
+        try:
+            self._span = _telemetry.span("kru.webhook.admission")
+        except Exception:   # noqa: BLE001
+            self._span = None
+
+    def set(self, **attributes: Any) -> None:
+        try:
+            if self._span is not None:
+                self._span.set(**attributes)
+        except Exception:   # noqa: BLE001
+            pass
+
+    def outcome(self, outcome: str, reason: str = "", **attributes: Any) -> None:
+        self._outcome, self._reason = outcome, reason
+        self.set(kru__outcome=outcome, kru__reason=reason or None, **attributes)
+
+    def finish(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        outcome = self._outcome or "error"
+        reason = self._reason if self._outcome else "unhandled"
+        try:
+            _metrics.inc("resource_updater_webhook_admission_requests_total",
+                         outcome=outcome, reason=reason)
+            _metrics.observe("resource_updater_webhook_admission_duration_seconds",
+                             time.perf_counter() - self._t0, outcome=outcome)
+        except Exception:   # noqa: BLE001
+            pass
+        if self._span is not None:
+            if not self._outcome:
+                self.set(kru__outcome=outcome, kru__reason=reason)
+            try:
+                self._span.end()
+            except Exception:   # noqa: BLE001
+                pass
+
+
+def _count_validation(outcome: str) -> None:
+    try:
+        _metrics.inc("resource_updater_webhook_validation_requests_total", outcome=outcome)
+    except Exception:   # noqa: BLE001
+        pass
+
+
+# --------------------------------------------------------------------------- #
 # AdmissionReview helpers                                                      #
 # --------------------------------------------------------------------------- #
 
@@ -150,12 +217,13 @@ def _make_mutate_handler(
     metrics: _Metrics,
     status_updater: StatusUpdater | None,
 ):
-    async def mutate(request: web.Request) -> web.Response:
+    async def _mutate(request: web.Request, obs: _AdmissionObs) -> web.Response:
         metrics.admissions_total += 1
         try:
             review = await request.json()
         except Exception:
             metrics.admission_errors += 1
+            obs.outcome("error", "invalid_review")
             return web.json_response(
                 _error_response("", "invalid AdmissionReview JSON"),
                 status=200,
@@ -166,12 +234,14 @@ def _make_mutate_handler(
         pod = req.get("object") or {}
         pod_meta = pod.get("metadata") or {}
         namespace = pod_meta.get("namespace") or req.get("namespace") or ""
+        obs.set(k8s__namespace__name=namespace, k8s__pod__name=pod_meta.get("name") or None)
 
         # Cache-readiness gate covers both informers — without either, we cannot
         # safely decide. failurePolicy: Ignore on the MutatingWebhookConfiguration
         # turns this into a benign "admit with chart defaults" path.
         if not (cr_cache.ready() and ns_cache.ready()):
             metrics.admissions_skipped_cache_unready += 1
+            obs.outcome("noop", "cache_unready")
             return web.json_response(_allow_response(uid))
 
         # Phase-4 short-circuit #1: namespace did not opt in. Cheapest path —
@@ -179,6 +249,7 @@ def _make_mutate_handler(
         # cluster land here (a few opted-in namespaces vs many that aren't).
         if not ns_cache.is_enabled(namespace):
             metrics.admissions_skipped_namespace_not_enabled += 1
+            obs.outcome("noop", "namespace_not_enabled")
             return web.json_response(_allow_response(uid))
 
         # Phase-4 short-circuit #2: per-pod escape hatch. Lets an operator
@@ -187,6 +258,7 @@ def _make_mutate_handler(
         # AdmissionReview — read directly, no cache needed.
         if is_workload_skipped(pod_meta.get("annotations") or {}):
             metrics.admissions_skipped_pod_skip_annotation += 1
+            obs.outcome("noop", "pod_skip_annotation")
             return web.json_response(_allow_response(uid))
 
         labels = pod_meta.get("labels") or {}
@@ -196,21 +268,28 @@ def _make_mutate_handler(
         except Exception as exc:
             _log.exception("cr cache lookup failed for pod in %s", namespace)
             metrics.admission_errors += 1
+            obs.outcome("error", "cache_lookup_failed")
             return web.json_response(_error_response(uid, f"cache lookup failed: {exc}"))
 
         if not matches:
             metrics.admissions_skipped_no_match += 1
+            obs.outcome("no_cr", "no_matching_override", kru__override__matched=0)
             return web.json_response(_allow_response(uid))
 
+        obs.set(kru__override__matched=len(matches),
+                kru__override__names=sorted(f"{ro.namespace}/{ro.name}" if ro.namespace != namespace
+                                            else ro.name for ro in matches))
         try:
             ops = build_patches(pod, matches)
         except Exception as exc:
             _log.exception("patch build failed for pod in %s", namespace)
             metrics.admission_errors += 1
+            obs.outcome("error", "patch_build_failed")
             return web.json_response(_error_response(uid, f"patch build failed: {exc}"))
 
         if not ops:
             metrics.admissions_skipped_no_match += 1
+            obs.outcome("noop", "no_patch_ops", kru__patch__ops=0)
             return web.json_response(_allow_response(uid))
 
         # Status writer is optional (chart's webhook.status.enabled). When
@@ -240,7 +319,16 @@ def _make_mutate_handler(
                 status_updater.record(ns_part, name_part, container_set)
 
         metrics.admissions_patched += 1
+        obs.outcome("patched", kru__patch__ops=len(ops))
+        _metrics.inc("resource_updater_webhook_patch_operations_total", len(ops), kind="resources")
         return web.json_response(_allow_response(uid, patches_to_jsonpatch(ops)))
+
+    async def mutate(request: web.Request) -> web.Response:
+        obs = _AdmissionObs()
+        try:
+            return await _mutate(request, obs)
+        finally:
+            obs.finish()
 
     return mutate
 
@@ -258,6 +346,7 @@ def _make_validate_handler(cr_cache: ResourceOverrideCache, metrics: _Metrics):
             review = await request.json()
         except Exception:
             metrics.admission_errors += 1
+            _count_validation("error")
             return web.json_response(
                 webhook_validate.allow("", "invalid AdmissionReview JSON"),
                 status=200,
@@ -267,12 +356,45 @@ def _make_validate_handler(cr_cache: ResourceOverrideCache, metrics: _Metrics):
         except Exception:
             _log.exception("[validate] handler raised; admitting to avoid lockout")
             metrics.admission_errors += 1
+            _count_validation("error")
             uid = (review.get("request") or {}).get("uid", "")
             return web.json_response(webhook_validate.allow(uid, "validator error"))
         if not response.get("response", {}).get("allowed", True):
             metrics.validations_rejected += 1
+            _count_validation("rejected")
+        else:
+            _count_validation("allowed")
         return web.json_response(response)
     return validate
+
+
+def _register_metric_callbacks(cr_cache, ns_cache, rollout_trigger, cert_expiry_fn) -> None:
+    """Gauges sampled at scrape time from the live caches, rollout trigger and cert."""
+    caches = {"resourceoverrides": cr_cache, "namespaces": ns_cache}
+
+    def _objects():
+        return [({"cache": name}, c.stats()[0]) for name, c in caches.items()]
+
+    def _age():
+        now = time.time()
+        return [({"cache": name}, now - listed_at)
+                for name, c in caches.items() for listed_at in [c.stats()[1]] if listed_at is not None]
+
+    def _ready():
+        return [({"cache": name}, 1.0 if c.ready() else 0.0) for name, c in caches.items()]
+
+    _metrics.get().callback_gauge("resource_updater_webhook_cache_objects", _objects)
+    _metrics.get().callback_gauge("resource_updater_webhook_cache_age_seconds", _age)
+    _metrics.get().callback_gauge("resource_updater_webhook_cache_ready", _ready)
+    if rollout_trigger is not None:
+        _metrics.get().callback_gauge("resource_updater_webhook_rollout_queue_depth",
+                                      lambda: [({}, rollout_trigger.stats()[0])])
+        _metrics.get().callback_gauge("resource_updater_webhook_rollout_in_flight",
+                                      lambda: [({}, rollout_trigger.stats()[1])])
+    if cert_expiry_fn is not None:
+        _metrics.get().callback_gauge(
+            "resource_updater_webhook_cert_expiry_seconds",
+            lambda: [({}, v)] if (v := cert_expiry_fn()) is not None else [])
 
 
 async def _healthz(_request: web.Request) -> web.Response:
@@ -294,8 +416,14 @@ def _make_metrics_handler(metrics: _Metrics):
     async def serve(_request: web.Request) -> web.Response:
         # Parameterised media type (Prometheus text exposition) goes in an
         # explicit header — aiohttp's content_type= slot takes a bare token.
+        # Legacy hand-rolled counters first (names are a documented contract and
+        # the shipped PrometheusRule alerts on them), then the labelled registry.
+        try:
+            registry_text = _metrics.get().render()
+        except Exception:   # noqa: BLE001 — never lose the legacy counters to this
+            registry_text = b""
         return web.Response(
-            body=metrics.render().encode("utf-8"),
+            body=metrics.render().encode("utf-8") + registry_text,
             headers={"Content-Type": "text/plain; version=0.0.4; charset=utf-8"},
         )
     return serve
@@ -318,6 +446,7 @@ def run(
     auto_rollout_max_concurrent: int = 1,
     auto_rollout_min_interval_seconds: int = 0,
     auto_rollout_timeout_seconds: int = 600,
+    cert_expiry_fn=None,
 ) -> None:
     """Start the webhook server. Blocks until SIGTERM/SIGINT.
 
@@ -388,6 +517,7 @@ def run(
         _log.info("[status] writer disabled (webhook.status.enabled=false)")
 
     metrics = _Metrics()
+    _register_metric_callbacks(cr_cache, ns_cache, rollout_trigger, cert_expiry_fn)
 
     # Two separate aiohttp apps: HTTPS for admission (mutual contract with kube-apiserver),
     # plain HTTP for /healthz, /readyz, /metrics on a separate port. The metrics endpoint

@@ -48,6 +48,7 @@ from kubernetes import client
 from kubernetes.client.rest import ApiException
 
 from src import log as _log_module
+from src import metrics as _metrics
 from src.overrides import is_auto_rollout_enabled
 from src.webhook_cache import (
     ContainerOverride,
@@ -392,6 +393,7 @@ class RolloutTrigger:
                 _log.warning("[rollout] %s/%s %s did not finish rolling out within %ss — "
                              "no longer counted against maxConcurrent",
                              key[0], key[1], key[2], int(self._rollout_timeout.total_seconds()))
+                _metrics.inc("resource_updater_webhook_rollout_timeouts_total")
                 self._release(key)
                 continue
             try:
@@ -408,11 +410,18 @@ class RolloutTrigger:
                                  _READ_ERRORS_BEFORE_RELEASE, exc)
                     done = n >= _READ_ERRORS_BEFORE_RELEASE
                     if done:
+                        _metrics.inc("resource_updater_webhook_rollout_errors_total",
+                                     reason="status_read_errors")
                         _log.warning("[rollout] releasing the maxConcurrent slot of %s/%s %s "
                                      "after %d consecutive status read errors",
                                      key[0], key[1], key[2], n)
             if done:
                 self._release(key)
+
+    def stats(self) -> tuple[int, int]:
+        """`(restarts waiting, restarts in flight)` — for metrics."""
+        with self._lock:
+            return len(self._pending), len(self._in_flight)
 
     def _release(self, key: tuple[str, str, str]) -> None:
         self._in_flight.pop(key, None)
@@ -498,6 +507,7 @@ class RolloutTrigger:
                 )
                 return
             entry.attempt += 1
+            _metrics.inc("resource_updater_webhook_rollout_errors_total", reason="restart_failed")
             if entry.attempt >= _PATCH_MAX_ATTEMPTS:
                 _log.warning(
                     "[rollout] PATCH %s %s/%s gave up after %d attempts (last: %s) — "
@@ -533,6 +543,7 @@ class RolloutTrigger:
         now = datetime.datetime.now(datetime.timezone.utc)
         self._last_fire_at = now
         self._in_flight[key] = now
+        _metrics.inc("resource_updater_webhook_rollout_restarts_total", kind=kind)
         _log.info(
             "[rollout] restarted %s %s/%s (CRs: %s)",
             kind, namespace, name, ", ".join(sorted(cr_names)),

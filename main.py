@@ -553,9 +553,16 @@ def cmd_webhook(args: argparse.Namespace) -> int:
     _log_module.setup(level=cfg.log_level, fmt=cfg.log_format, color=cfg.log_color)
     load_config()
 
+    from src import metrics as _metrics
+    from src import telemetry as _telemetry
     from src.k8s import custom_objects_api
     from src.webhook_cert import CertReconciler
     from src.webhook_server import run as run_webhook
+
+    # Labelled /metrics registry + optional OTLP traces/metrics (no-ops unless an
+    # OTEL_* endpoint is set). Must precede the first request.
+    _metrics.configure("webhook")
+    _telemetry.init("webhook")
 
     # The webhook RBAC + chart wire all of these up; defaults match the chart
     # naming so a hand-run `python main.py webhook` outside the chart still
@@ -629,7 +636,9 @@ def cmd_webhook(args: argparse.Namespace) -> int:
         auto_rollout_max_concurrent=auto_rollout_max_concurrent,
         auto_rollout_min_interval_seconds=auto_rollout_min_interval,
         auto_rollout_timeout_seconds=auto_rollout_timeout,
+        cert_expiry_fn=reconciler.expiry_seconds,
     )
+    _telemetry.shutdown()
     return 0
 
 

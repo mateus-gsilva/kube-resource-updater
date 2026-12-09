@@ -213,6 +213,14 @@ class CertReconciler:
         self._adm = admission_v1 or client.AdmissionregistrationV1Api()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        # notAfter of the serving cert in use; feeds cert_expiry_seconds.
+        self.cert_expires_at: datetime.datetime | None = None
+
+    def expiry_seconds(self) -> float | None:
+        """Seconds until the serving cert expires (negative once expired); None if unknown."""
+        if self.cert_expires_at is None:
+            return None
+        return (self.cert_expires_at - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
 
     # ------------------------------------------------------------------ #
     # Bootstrap (blocking)                                                 #
@@ -228,6 +236,7 @@ class CertReconciler:
         self._write_cert_dir(materials)
         self._ensure_mwc_ca_bundle(materials.ca_pem)
         self._ensure_vwc_ca_bundle(materials.ca_pem)
+        self.cert_expires_at = _cert_expiry(materials.cert_pem)
         _log.info(
             "[webhook-cert] bootstrap ok (secret=%s/%s source=%s expires=%s)",
             self._namespace, self._secret_name, source,
@@ -298,6 +307,7 @@ class CertReconciler:
             _log.warning("[webhook-cert] secret has malformed tls.crt; regenerating")
             self._regenerate_and_exit()
 
+        self.cert_expires_at = expires
         remaining = expires - datetime.datetime.now(datetime.timezone.utc)
         if remaining < datetime.timedelta(days=RENEW_BEFORE_DAYS):
             _log.info(
