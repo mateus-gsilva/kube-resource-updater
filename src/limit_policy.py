@@ -9,11 +9,11 @@ Policies (per resource, cpu and memory):
 
   compute              the limit is whatever the Prometheus peak / multipliers
                        produced (the historical behaviour).
-  raiseLimitsIfNeeded  the pod's current limit (live CR value, else the
-                       pod-template value) is kept unless the new request
-                       exceeds it; then it is raised to request x ratio
-                       (never below the request, trimmed by the configured
-                       max-limit bound).
+  raiseLimitsIfNeeded  the pod-template limit is the base (the template is
+                       the source of truth, and where a switch away from
+                       `compute` lands again); it is raised to request x ratio
+                       only while the new request exceeds it (never below the
+                       request, trimmed by the configured max-limit bound).
   keepLimits           no limit is computed: the pod keeps its template limit
                        and the request is clamped to it.
 
@@ -69,16 +69,17 @@ def apply_limit_policy(
     cpu_policy: str,
     memory_policy: str,
     raise_ratio: float,
-    live: dict | None,
-    template: dict | None,
+    live: dict | None = None,
+    template: dict | None = None,
     bounds,
     oom_limit_bytes: int = 0,
     emit_cpu_limits: bool = True,
 ) -> tuple[dict, set[str], list[str]]:
     """Apply the policies to `res`; return `(res, passthrough, notes)`.
 
-    `live` / `template` are `{"requests": {...}, "limits": {...}}` of the live
-    CR container and the pod-template container. `oom_limit_bytes` is the
+    `template` is `{"requests": {...}, "limits": {...}}` of the pod-template
+    container (`live`, the live CR container, is accepted for callers but the
+    limit base is always the template). `oom_limit_bytes` is the
     memory limit an OOM bump or sticky floor imposes (0 = none): it raises a
     kept/preserved memory limit, because relieving the OOM is the point of the
     bump. `passthrough` holds the resources whose final limit equals the
@@ -92,7 +93,6 @@ def apply_limit_policy(
     passthrough: set[str] = set()
     notes: list[str] = []
     tmpl_limits = (template or {}).get("limits") or {}
-    live_limits = (live or {}).get("limits") or {}
 
     for key, policy in (("cpu", cpu_policy), ("memory", memory_policy)):
         if policy not in (RAISE, KEEP):
@@ -105,7 +105,11 @@ def apply_limit_policy(
             continue
         parse = _parser(key)
         tmpl = tmpl_limits.get(key)
-        base = tmpl if policy == KEEP else (live_limits.get(key) or tmpl)
+        # Both policies start from the pod TEMPLATE limit: it is what runtimes
+        # that size themselves from the limit were configured against, and it
+        # is where a switch away from `compute` must land again. raiseLimits
+        # only goes above it while the request needs it.
+        base = tmpl
         base_n = parse(base) if base else 0
         limit_n, limit_s = base_n, (base if base_n else None)
         req = out["requests"].get(key)

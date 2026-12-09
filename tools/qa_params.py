@@ -13375,6 +13375,17 @@ def section_limit_policy() -> None:
     eff = resolve_for_workload(helm, {}, {P + "limitPolicy": "compute"}).resource
     _check("[hier] a generic annotation replaces a helm per-resource value (hierarchy holds)",
            (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("compute", "compute"))
+    eff = resolve_for_workload(base, {P + "memoryLimitPolicy": "keepLimits", P + "cpuLimitPolicy": "keepLimits"},
+                               {P + "limitPolicy": "compute"}).resource
+    _check("[hier] a workload generic limitPolicy resets the NAMESPACE per-resource policies too (specific layer wins)",
+           (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("compute", "compute"))
+    eff = resolve_for_workload(base, {P + "memoryLimitPolicy": "keepLimits", P + "cpuLimitPolicy": "keepLimits"},
+                               {P + "limitPolicy": "raiseLimitsIfNeeded", P + "cpuLimitPolicy": "compute"}).resource
+    _check("[hier] ... but a per-resource key in the same workload layer still beats its generic key",
+           (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("compute", "raiseLimitsIfNeeded"))
+    eff = resolve_for_workload(base, {P + "limitPolicy": "keepLimits"}, {P + "cpuLimitPolicy": "compute"}).resource
+    _check("[hier] a workload per-resource key still overrides a namespace generic one",
+           (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("compute", "keepLimits"))
     eff = resolve_for_workload(base, {}, {P + "limitRaiseRatio": "2"}).resource
     _check("[hier] limitRaiseRatio annotation", eff.limit_raise_ratio, 2.0)
     parsed = parse_annotations({P + "limitPolicy": "bogus", P + "cpuLimitPolicy": "KEEPLIMITS",
@@ -13518,11 +13529,25 @@ def section_limit_policy() -> None:
            p[0]["limits"], {"cpu": "500m", "memory": "512Mi"})
     live_lim = {"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "1", "memory": "300Mi"}}
     p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), T, live=live_lim)
-    _check("[raise] the live CR limit is the baseline, emitted as is (not the template's)",
-           p[0]["limits"], {"cpu": "1", "memory": "300Mi"})
+    _check("[raise] the pod TEMPLATE limit is the base, not the live CR's: limits return to the template",
+           "limits" in p[0], False)
+    _check("[raise] admitted pod gets the template limits back",
+           _admit(T, p)["limits"], T["limits"])
     p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), T, live=live_lim, prom=big)
-    _check("[raise] live baseline exceeded: raised from the live value to the request",
-           p[0]["limits"], {"cpu": "1", "memory": "512Mi"})
+    _check("[raise] request above the template limit: raised to the request regardless of the live CR",
+           p[0]["limits"], {"cpu": "900m", "memory": "512Mi"})
+    big_t = {"requests": {"memory": "64Mi"}, "limits": {"memory": "4Gi"}}
+    live_c = {"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "400m", "memory": "1200Mi"}}
+    p, _a = _build(_cfg(memory_limit_policy="raiseLimitsIfNeeded", cpu_limit_policy="keepLimits"), big_t, live=live_c)
+    _check("[raise] switching from compute: template 4Gi + live CR 1200Mi -> back to 4Gi (no limits emitted)",
+           "limits" in p[0], False)
+    _check("[raise] ... and the admitted pod runs with the template's 4Gi",
+           _admit(big_t, p).get("limits", {}).get("memory"), "4Gi")
+    p, _a = _build(_cfg(memory_limit_policy="raiseLimitsIfNeeded"), big_t, live=live_c,
+                   prom=SimpleNamespace(cpu_request_m=200, memory_request_bytes=5 * 1024 * M,
+                                        cpu_limit_m=800, memory_limit_bytes=384 * M))
+    _check("[raise] request 5Gi > template 4Gi: raised to the request; the next sync derives it again from the template",
+           p[0]["limits"]["memory"], "5Gi")
     p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), {}, prom=big)
     _check("[raise] no limit anywhere: none invented", "limits" in p[0], False)
     p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded", limit_raise_ratio=2, max_memory_limit_mi=600), T, prom=big)
