@@ -118,6 +118,7 @@ Run:
 #   section_apply_threshold_oom_and_policies      Apply thresholds — OOM floors, ceilings, cooldown, policies
 #   section_apply_threshold_validation            Apply thresholds — validation (nan/inf, >100%, one resource gated)
 #   section_goal_presets                          Goal presets — cpuGoal / memGoal precedence
+#   section_effective_overrides_log               Effective-override log — thresholds + goal-derived margins
 #   section_ceilings_on_kept_values               Ceilings re-applied to values kept from the live CR
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
@@ -13551,6 +13552,34 @@ def section_goal_presets() -> None:
                                     "minMemoryChangeMi", "minMemoryChangePercent")), True)
 
 
+def section_effective_overrides_log() -> None:
+    """Per-workload `[override]` log line shows thresholds and goal margins."""
+    _section("Effective-override log — thresholds + goal-derived margins")
+
+    import main as _main
+    from src.workload import WorkloadRecommendation as _WRec
+
+    P = "kube-resource-updater."
+    base = _base_config()
+    eff = resolve_for_workload(base, {}, {
+        P + "cpuGoal": "reliability", P + "memGoal": "savings",
+        P + "minCpuChangeM": "10", P + "minCpuChangePercent": "10",
+        P + "minMemoryChangeMi": "64", P + "minMemoryChangePercent": "5",
+    })
+    rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                containers=[])
+    with patch.object(_main._log, "info") as info:
+        _main._log_effective_overrides(rec, eff, base)
+    line = " ".join(str(c.args[0]) % c.args[1:] for c in info.call_args_list)
+    for frag in ("cpuGoal=reliability", "memGoal=savings",
+                 "cpuReqMargin=20%", "memReqMargin=5%",
+                 "minCpuChange=10m/10%", "minMemoryChange=64Mi/5%"):
+        _check(f"[log] override line shows {frag}", frag in line, True)
+    with patch.object(_main._log, "info") as info:
+        _main._log_effective_overrides(rec, base, base)
+    _check("[log] no override → no line", info.call_count, 0)
+
+
 def section_ceilings_on_kept_values() -> None:
     """`max*` ceilings re-applied to values kept from the live CR.
 
@@ -14022,6 +14051,7 @@ def main() -> int:
     section_apply_threshold_oom_and_policies()
     section_apply_threshold_validation()
     section_goal_presets()
+    section_effective_overrides_log()
     section_ceilings_on_kept_values()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()

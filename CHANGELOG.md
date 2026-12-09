@@ -54,6 +54,8 @@ unchanged; values files that set a percentile keep it.
   startup and are ignored with a warning in annotations. Percent thresholds
   above 100 are rejected the same way. A startup warning names the resource
   left ungated when only CPU or only memory thresholds are set.
+- The per-workload `[override]` log line now shows the apply thresholds and
+  the effective request margins (including goal-derived ones).
 
 ---
 
