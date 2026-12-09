@@ -399,6 +399,10 @@ class Config:
     # (e.g. still applied by Argo CD). Off by default — such CRs are skipped
     # with an error; turn on for one deliberate migration sync.
     direct_adopt_foreign_crs: bool = False
+    # HPA-aware: the chart's `webhook.hpa.enabled`. Only changes the wording
+    # of logs / MR text (a target change is "applied at admission" vs "must
+    # be applied by hand"); the sync never patches an autoscaler itself.
+    hpa_webhook_enabled: bool = False
 
     @property
     def is_direct(self) -> bool:
@@ -848,6 +852,7 @@ class Config:
             git_app_private_key=os.environ.get("GITHUB_APP_PRIVATE_KEY", ""),
             writeback_mode=str(cfg.get("writebackMode", "gitops") or "gitops").strip().lower(),
             direct_adopt_foreign_crs=_bool((cfg.get("direct") or {}).get("adoptForeignCRs", False)),
+            hpa_webhook_enabled=_bool(cfg.get("hpaWebhookEnabled", False)),
         )
 
     @classmethod
@@ -918,6 +923,7 @@ class Config:
             git_app_private_key=os.environ.get("GITHUB_APP_PRIVATE_KEY", ""),
             writeback_mode=(os.environ.get("WRITEBACK_MODE", "gitops") or "gitops").strip().lower(),
             direct_adopt_foreign_crs=os.environ.get("DIRECT_ADOPT_FOREIGN_CRS", "false").lower() in ("1", "true", "yes"),
+            hpa_webhook_enabled=os.environ.get("HPA_WEBHOOK_ENABLED", "false").lower() in ("1", "true", "yes"),
         )
 
     @classmethod

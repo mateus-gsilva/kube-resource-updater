@@ -298,6 +298,17 @@ def discover_autoscalers(
     return out
 
 
+def discover_for_workloads(custom_objects_api, pairs, failed_namespaces: "set[str] | None" = None):
+    """Discovery limited to the namespaces that hold a workload whose
+    effective config is not `hpaMode: ignore`. With every workload on
+    `ignore` the API is not touched at all. `pairs` is the sync's
+    `[(WorkloadRecommendation, Config)]`."""
+    namespaces = sorted({rec.namespace for rec, cfg in pairs if cfg.resource.hpa_mode != IGNORE})
+    if not namespaces:
+        return {}
+    return discover_autoscalers(custom_objects_api, namespaces, failed_namespaces)
+
+
 # --------------------------------------------------------------------------- #
 # Planning                                                                     #
 # --------------------------------------------------------------------------- #
@@ -589,6 +600,8 @@ def finalize_plan(plan: HpaPlan, containers: list[ContainerState], final: dict, 
             total += v if v is not None else by_name[name].baseline.get(mp.resource, 0)
         if total <= 0:
             continue
+        if total != mp.new_request:
+            mp.request_action = "moved-by-bounds"
         mp.new_request = total
         mp.new_target, mp.branch = target_for(
             mp.old_request, mp.old_target, total, mode=rc.hpa_mode, tmin=rc.hpa_target_min,
@@ -629,7 +642,9 @@ def _describe(mp: MetricPlan, rc) -> None:
             why += "; usage unknown, headroom not checked"
     else:
         why = mp.branch
-    if mp.request_action == "clamped":
+    if mp.request_action == "moved-by-bounds":
+        why += "; a request bound or floor moved the request off the planned value"
+    elif mp.request_action == "clamped":
         why += "; request clamped to keep the scale point in bounds (preserve)"
     elif mp.request_action == "raised-for-headroom":
         why += (f"; request raised so the scale point stays "

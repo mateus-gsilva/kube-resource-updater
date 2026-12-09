@@ -122,6 +122,7 @@ def _log_global_config(cfg: Config) -> None:
     if cfg.grow_only:     flags.append("growOnly=true")
     if cfg.shrink_only:   flags.append("shrinkOnly=true")
     if cfg.dry_run:       flags.append("dryRun=true")
+    if rc.hpa_mode != "adjust": flags.append(f"hpaMode={rc.hpa_mode}")
     if cfg.is_direct:     flags.append("writebackMode=direct")
     elif not cfg.create_mr: flags.append("createMr=false")
     if rc.round_values:   flags.append("roundValues=true")
@@ -161,6 +162,11 @@ def _log_effective_overrides(rec: WorkloadRecommendation, eff: Config, base: Con
         ("emitCpuLimits",    rc.emit_cpu_limits,          brc.emit_cpu_limits,         str),
         ("maxChangePct",     rc.max_change_percent,       brc.max_change_percent,      lambda v: f"{v:g}%"),
         ("cooldownHours",    rc.cooldown_hours,           brc.cooldown_hours,          lambda v: f"{v:g}h"),
+        ("hpaMode",          rc.hpa_mode,                 brc.hpa_mode,                str),
+        ("hpaTargetMin",     rc.hpa_target_min,           brc.hpa_target_min,          lambda v: f"{v}%"),
+        ("hpaTargetMax",     rc.hpa_target_max,           brc.hpa_target_max,          lambda v: f"{v}%"),
+        ("hpaSkipScaled",    rc.hpa_skip_scaled_resources, brc.hpa_skip_scaled_resources, str),
+        ("hpaHeadroom",      rc.hpa_scale_point_headroom, brc.hpa_scale_point_headroom, lambda v: f"{v:g}"),
     ]:
         if val != dval:
             parts.append(f"{name}={fmt(val)}")
@@ -460,6 +466,16 @@ def cmd_sync(args: argparse.Namespace) -> int:
             _log.warning("[direct] workload discovery incomplete in %s — no orphan deletion "
                          "there this sync", ", ".join(sorted(discovery_failed)))
 
+        # Autoscalers (HPA / KEDA ScaledObject) that scale the workloads: the
+        # requests this sync recommends move their scale point. Only
+        # namespaces holding a workload that is not on `hpaMode: ignore` are read.
+        from src.hpa import discover_for_workloads
+        hpa_failed: set[str] = set()
+        hpa_lookup = discover_for_workloads(co_api, pairs, hpa_failed)
+        if hpa_lookup:
+            _log.info("[hpa] %d workload(s) are scaled by an HPA / ScaledObject",
+                      len(hpa_lookup))
+
         provider = None if cfg.is_direct else build_provider(
             repo_url=cfg.cr_writeback.repo_url,
             token=cfg.git_token,
@@ -491,6 +507,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 core_v1_api=client.CoreV1Api() if cfg.is_direct else None,
                 prune_scope=prune_scope,
                 adopt_foreign_crs=cfg.direct_adopt_foreign_crs,
+                hpa_lookup=hpa_lookup,
+                hpa_failed_namespaces=hpa_failed,
             )
         except GitPushError as exc:
             _log.error("[push] %s", exc)

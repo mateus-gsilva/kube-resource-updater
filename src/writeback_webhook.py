@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING
 from ruamel.yaml import YAML, YAMLError
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
+from src import hpa as _hpa
 from src import log as _log_module
 from src.health import NOT_HELD, assess_container
 from src.writeback import (
@@ -200,6 +201,12 @@ class WebhookEntry:
     # `kube-resource-updater.dryRun: "true"` resolved into Config.dry_run but
     # was never consumed per-workload, so the CR was still written silently.
     dry_run: bool = False
+    # HPA-aware (see src/hpa.py): the CR's `spec.hpa` block, the per-metric
+    # plans behind it (logs / MR description only, never rendered into the CR)
+    # and whether the webhook applies an autoscaler change at admission.
+    hpa: dict | None = None
+    hpa_report: list = field(default_factory=list)
+    hpa_webhook: bool = False
 
 
 @dataclass
@@ -259,6 +266,8 @@ def write_back_webhook_all(
     core_v1_api=None,
     prune_scope: PruneScope | None = None,
     adopt_foreign_crs: bool = False,
+    hpa_lookup: dict | None = None,
+    hpa_failed_namespaces: set[str] | None = None,
 ) -> list[tuple[str, list[str]]] | None:
     """Generate ResourceOverride CR files and commit them to the configured central repo.
 
@@ -304,6 +313,8 @@ def write_back_webhook_all(
         oom_floor_enabled_lookup=oom_floor_enabled_lookup,
         oom_floor_reset_lookup=oom_floor_reset_lookup,
         health_gate_lookup=health_gate_lookup,
+        hpa_lookup=hpa_lookup,
+        hpa_failed_namespaces=hpa_failed_namespaces,
     )
     if held_report:
         _log.warning(
@@ -403,6 +414,8 @@ def _build_entries(
     oom_floor_enabled_lookup: dict[tuple[str, str], bool] | None = None,
     oom_floor_reset_lookup: dict[tuple[str, str], bool] | None = None,
     health_gate_lookup: dict[tuple[str, str], bool] | None = None,
+    hpa_lookup: dict | None = None,
+    hpa_failed_namespaces: set[str] | None = None,
 ) -> tuple[list[WebhookEntry], list[HeldContainer]]:
     """Compute every CR's container payload from per-workload Config.
 
@@ -428,6 +441,8 @@ def _build_entries(
     floor_enabled_lookup = oom_floor_enabled_lookup or {}
     floor_reset_lookup = oom_floor_reset_lookup or {}
     gate_lookup = health_gate_lookup or {}
+    autoscalers = hpa_lookup or {}
+    hpa_failed = hpa_failed_namespaces or set()
 
     # Pre-scan for (namespace, target_name) collisions across kinds.
     # Kubernetes lets a Deployment and a StatefulSet share a name in the
@@ -515,6 +530,15 @@ def _build_entries(
         )
         if not containers_payload:
             continue
+        # HPA-aware step: last in the pipeline, after OOM / grow-shrink / the
+        # change cap / floors, so it sees the request those steps settled on.
+        containers_payload, hpa_section, hpa_report = _apply_hpa(
+            rec, cfg, containers_payload,
+            oom_state=oom_state,
+            oom_memory_up=bool(wl_events) or any(
+                k.startswith(OOM_FLOOR_PREFIX) for k in oom_annotations),
+            autoscalers=autoscalers, failed_namespaces=hpa_failed,
+        )
         out.append(WebhookEntry(
             namespace=rec.namespace,
             cr_name=cr_name,
@@ -530,8 +554,151 @@ def _build_entries(
             # Per-workload dry-run. `cfg.dry_run` is the EFFECTIVE value
             # (resolver merged helm < ns < workload).
             dry_run=cfg.dry_run,
+            hpa=hpa_section,
+            hpa_report=hpa_report,
+            hpa_webhook=cfg.hpa_webhook_enabled,
         ))
     return out, held_report
+
+
+def _hpa_container_states(rec, payload: list[dict], prev_res: dict) -> list:
+    """Per-container inputs for the HPA planner, in canonical units: what pods
+    run with today (live CR, else the pod template), what the pipeline just
+    recommended, and the usage the recommendation was built from."""
+    by_name = {p["name"]: p for p in payload}
+    states = []
+    for c in rec.containers:
+        live = (prev_res.get(c.container_name) or {}).get("requests") or {}
+        tmpl = (c.template_resources or {}).get("requests") or {}
+        now = (by_name.get(c.container_name) or {}).get("requests") or {}
+        baseline_cpu = live.get("cpu") or tmpl.get("cpu")
+        baseline_mem = live.get("memory") or tmpl.get("memory")
+        states.append(_hpa.ContainerState(
+            name=c.container_name,
+            baseline={"cpu": (_parse_cpu_m(baseline_cpu) or None) if baseline_cpu else None,
+                      "memory": (_parse_memory_bytes(baseline_mem) or None) if baseline_mem else None},
+            new={"cpu": _parse_cpu_m(now["cpu"]) if "cpu" in now else None,
+                 "memory": _parse_memory_bytes(now["memory"]) if "memory" in now else None},
+            usage={"cpu": c.observed_cpu_m, "memory": c.observed_memory_bytes},
+        ))
+    return states
+
+
+def _hpa_settle_container(entry: dict, bounds: ResourceBounds) -> dict:
+    """Re-apply the hard invariants to one container after the HPA step moved
+    a request: min floors, max request bounds, and limits >= requests (the
+    limit rises to the request — a request above its limit is invalid and
+    admission policies reject it)."""
+    res = _enforce_floors({"requests": dict(entry.get("requests") or {}),
+                           "limits": dict(entry.get("limits") or {})}, bounds)
+    req, lim = dict(res.get("requests") or {}), dict(res.get("limits") or {})
+    if bounds.max_cpu_request_m and "cpu" in req and _parse_cpu_m(req["cpu"]) > bounds.max_cpu_request_m:
+        req["cpu"] = f"{bounds.max_cpu_request_m}m"
+    if (bounds.max_memory_request_mi and "memory" in req
+            and _parse_memory_bytes(req["memory"]) > bounds.max_memory_request_mi * _MIB):
+        req["memory"] = _fmt_memory(str(bounds.max_memory_request_mi * _MIB))
+    for key, parse in (("cpu", _parse_cpu_m), ("memory", _parse_memory_bytes)):
+        if key in req and key in lim and parse(lim[key]) < parse(req[key]):
+            lim[key] = req[key]
+    out: dict = {"name": entry["name"]}
+    if req:
+        out["requests"] = req
+    if lim or "limits" in entry:
+        out["limits"] = lim
+    return out
+
+
+def _apply_hpa(
+    rec, cfg: Config, payload: list[dict], *,
+    oom_state: dict | None, oom_memory_up: bool, autoscalers: dict, failed_namespaces: set[str],
+) -> tuple[list[dict], dict | None, list]:
+    """HPA-aware step: `(payload, spec.hpa block | None, per-metric plans)`.
+
+    Runs after every other pipeline step. It may move a request (the
+    `preserve` modes, the idle-HPA headroom rule, `hpaSkipScaledResources`),
+    then the hard invariants run again and the targets are derived from the
+    requests that actually end up in the CR.
+
+    When the autoscalers cannot be known (discovery failed for the namespace,
+    two autoscalers claim the workload, the effective bounds contradict each
+    other) the CR's existing `spec.hpa` is carried forward unchanged rather
+    than dropped: dropping it would revert the autoscaler at its next
+    admission and silently move the scale point.
+    """
+    rc = cfg.resource
+    who = f"{rec.namespace}/{rec.target_name}"
+    live_hpa = (oom_state or {}).get("hpa") or None
+    if rc.hpa_mode == _hpa.IGNORE:
+        return payload, None, []
+    if rec.namespace in failed_namespaces:
+        return payload, live_hpa, []
+    if rc.hpa_target_min > rc.hpa_target_max:
+        _log.warning(
+            "  [hpa] %s: effective hpaTargetMin (%d) > hpaTargetMax (%d) after the "
+            "helm<ns<workload merge — HPA handling skipped for this workload; fix the "
+            "conflicting annotation", who, rc.hpa_target_min, rc.hpa_target_max)
+        return payload, live_hpa, []
+    found = autoscalers.get((rec.namespace, rec.target_kind, rec.target_name)) or []
+    if not found:
+        return payload, None, []
+    if len(found) > 1:
+        _log.warning(
+            "  [hpa] %s: more than one autoscaler targets this workload (%s) — not adjusting "
+            "any target; keep one autoscaler per workload", who,
+            ", ".join(f"{a.kind}/{a.name}" for a in found))
+        return payload, None, []
+    a = found[0]
+    if not a.metrics:
+        return payload, None, []
+
+    prev_res = (oom_state or {}).get("containers") or {}
+    states = _hpa_container_states(rec, payload, prev_res)
+    plan = _hpa.plan_autoscaler(a, states, rc, cr_hpa=live_hpa, oom_memory_up=oom_memory_up)
+
+    bounds = ResourceBounds.from_config(
+        cpu_cap_mult=rc.cpu_limit_multiplier, mem_cap_mult=rc.memory_limit_multiplier,
+        min_cpu_limit_m=cfg.min_cpu_limit_m, min_memory_limit_mi=cfg.min_memory_limit_mi, rc=rc)
+    new_payload: list[dict] = []
+    for entry in payload:
+        moved = plan.requests.get(entry["name"])
+        if moved:
+            entry = {**entry, "requests": dict(entry.get("requests") or {})}
+            for resource, value in moved.items():
+                if value is None:
+                    entry["requests"].pop(resource, None)
+                elif resource == "cpu":
+                    entry["requests"]["cpu"] = f"{value}m"
+                else:
+                    entry["requests"]["memory"] = _fmt_memory(str(value))
+            entry = _hpa_settle_container(entry, bounds)
+            if not entry.get("requests") and not entry.get("limits") and "limits" not in entry:
+                continue
+        new_payload.append(entry)
+
+    final = {
+        e["name"]: {
+            "cpu": _parse_cpu_m(e["requests"]["cpu"]) if "cpu" in (e.get("requests") or {}) else None,
+            "memory": (_parse_memory_bytes(e["requests"]["memory"])
+                       if "memory" in (e.get("requests") or {}) else None),
+        } for e in new_payload
+    }
+    _hpa.finalize_plan(plan, states, final, rc)
+
+    for note in plan.notes:
+        _log.warning("  [hpa] %s %s/%s: %s", who, a.kind, a.name, note)
+    for mp in plan.metrics:
+        text = (f"  [hpa] {who} {mp.autoscaler_kind}/{mp.autoscaler_name} {mp.resource}: "
+                f"target {mp.old_target}% -> {mp.new_target}% ({mp.detail})")
+        if mp.needs_autoscaler_change and not cfg.hpa_webhook_enabled:
+            _log.warning(
+                "%s — the autoscaler's own target is %d%% and webhook.hpa.enabled is false, "
+                "so it is NOT applied: set it to %d%% by hand or enable the webhook's HPA "
+                "mutation", text, mp.live_target, mp.new_target,
+                extra={"namespace": rec.namespace, "workload": rec.target_name,
+                       "status": "hpa-not-applied"})
+        else:
+            _log.info(text, extra={"namespace": rec.namespace, "workload": rec.target_name})
+    return new_payload, plan.section(), plan.metrics
 
 
 def fetch_oom_floors(
@@ -590,7 +757,8 @@ def fetch_oom_state(
                               "history":     {container: str},
                               "annotations": {full annotations dict},
                               "labels":      {full labels dict},
-                              "containers":  {container_name: {"requests": {...}, "limits": {...}}}}}`.
+                              "containers":  {container_name: {"requests": {...}, "limits": {...}}},
+                              "hpa":         the CR's `spec.hpa` block ({} when absent)}}`.
 
     Used for:
       - `_render_cr_doc` carry-forward (annotations + labels survive rebuild)
@@ -655,6 +823,9 @@ def fetch_oom_state(
                 # changed, which tracking metadata to strip, and which
                 # object an Event refers to.
                 "selector": dict((spec.get("selector") or {}).get("matchLabels") or {}),
+                # The CR's HPA section — baseline for the next HPA plan and
+                # the carry-forward when autoscalers cannot be read.
+                "hpa": dict(spec.get("hpa") or {}),
                 "managed_fields": list(meta.get("managedFields") or []),
                 "uid": meta.get("uid", ""),
                 "resource_version": meta.get("resourceVersion", ""),
@@ -1211,6 +1382,10 @@ def _build_containers_payload(
             # Prometheus values are passed as scalar overrides to _build_container_resources;
             # any of them being None means "fall back to multipliers/VPA target".
             prom = _query_prom_values(c, rec, cfg.prometheus_url, rc) if cfg.prometheus_url else None
+            if prom is not None:
+                # Kept for the HPA-aware step (usage the scale point must clear).
+                c.observed_cpu_m = getattr(prom, "observed_cpu_m", None)
+                c.observed_memory_bytes = getattr(prom, "observed_memory_bytes", None)
 
             res = _build_container_resources(
                 c, bounds,
@@ -2028,16 +2203,19 @@ def _render_cr_doc(e: WebhookEntry, prev_doc: dict | None = None) -> dict:
         k: DoubleQuotedScalarString(v) for k, v in e.selector_labels.items()
     }
 
+    spec: dict = {
+        "selector": {
+            "matchLabels": match_labels,
+        },
+        "containers": [_ordered_container(c) for c in e.containers],
+    }
+    if e.hpa:
+        spec["hpa"] = e.hpa
     return {
         "apiVersion": CR_API_VERSION,
         "kind": CR_KIND,
         "metadata": metadata,
-        "spec": {
-            "selector": {
-                "matchLabels": match_labels,
-            },
-            "containers": [_ordered_container(c) for c in e.containers],
-        },
+        "spec": spec,
     }
 
 
@@ -2173,6 +2351,12 @@ def _direct_apply_body(e: WebhookEntry, live: dict | None) -> dict:
         [{"name": n, **v} for n, v in ((live or {}).get("containers") or {}).items()],
         existed=live is not None,
     )
+    spec: dict = {
+        "selector": {"matchLabels": {k: str(v) for k, v in e.selector_labels.items()}},
+        "containers": [_ordered_container(c) for c in e.containers],
+    }
+    if e.hpa:
+        spec["hpa"] = e.hpa
     return {
         "apiVersion": CR_API_VERSION,
         "kind": CR_KIND,
@@ -2182,10 +2366,7 @@ def _direct_apply_body(e: WebhookEntry, live: dict | None) -> dict:
             "labels": {MANAGED_BY_LABEL: MANAGED_BY_VALUE},
             "annotations": annotations,
         },
-        "spec": {
-            "selector": {"matchLabels": {k: str(v) for k, v in e.selector_labels.items()}},
-            "containers": [_ordered_container(c) for c in e.containers],
-        },
+        "spec": spec,
     }
 
 
@@ -2202,6 +2383,9 @@ def _direct_unchanged(body: dict, live: dict | None) -> bool:
             n for n, v in live_containers.items() if "limits" in v}:
         return False
     if body["spec"]["selector"]["matchLabels"] != (live.get("selector") or {}):
+        return False
+    # A live `spec.hpa` the new state drops still needs an apply (SSA removes it).
+    if (body["spec"].get("hpa") or {}) != (live.get("hpa") or {}):
         return False
     live_anns = live.get("annotations") or {}
     want = body["metadata"]["annotations"]
@@ -3036,17 +3220,77 @@ def _mr_description(
         )
 
     footer = "\n".join(footer_parts)
+    hpa_section = _hpa_mr_section(entries)
     body = (
         "## ResourceOverride CRs\n\n"
         "| Namespace | Workload | Container | CPU req | Mem req | CPU limit | Mem limit |\n"
         "|---|---|---|---|---|---|---|\n"
         + "\n".join(rows) + "\n\n"
         f"**Modified files:**\n{files_str}\n\n"
+        f"{hpa_section}"
         f"{held_section}"
         f"{footer}\n\n"
         "---\n*Auto-generated by **kube-resource-updater** (webhook write-back mode).*\n"
     )
     return _truncate_mr_description(body)
+
+
+def _hpa_mr_section(entries: list[WebhookEntry]) -> str:
+    """The MR's "HPA targets" section: per autoscaler metric the old and new
+    target, the request change and the scale-point math. Empty when no entry
+    has an autoscaler decision to show.
+
+    Row cells start without a backtick on purpose: `_count_container_rows`
+    counts lines starting with "| `" as container rows.
+    """
+    rows: list[str] = []
+    notes: list[str] = []
+    needs_manual = False
+    for e in sorted(entries, key=lambda x: (x.namespace, x.cr_name)):
+        for mp in e.hpa_report:
+            if mp.branch in ("unusable", "skipped"):
+                continue
+            q = lambda v: _hpa._fmt_qty(mp.resource, v)  # noqa: E731
+            if not mp.needs_autoscaler_change:
+                applied = "no change to the autoscaler"
+            elif e.hpa_webhook:
+                applied = "at admission (webhook)"
+            else:
+                applied = f"NOT applied: set the target to {mp.new_target}% by hand"
+                needs_manual = True
+            rows.append(
+                f"| {e.namespace} | {e.cr_name} | {mp.autoscaler_kind}/{mp.autoscaler_name} "
+                f"| {mp.resource}{f' ({mp.container})' if mp.container else ''} "
+                f"| {q(mp.old_request)} -> {q(mp.new_request)} "
+                f"| {mp.old_target}% -> {mp.new_target}% "
+                f"| {q(round(mp.old_scale_point, 1))} -> {q(round(mp.new_scale_point, 1))} "
+                f"| {applied} |"
+            )
+            notes.append(f"- {e.namespace}/{e.cr_name} {mp.autoscaler_kind}/{mp.autoscaler_name} "
+                         f"{mp.resource}: {mp.detail}")
+    if not rows:
+        return ""
+    intro = (
+        "A workload below is scaled by an autoscaler on a `Utilization` target, which is a "
+        "percentage of the pod's request: the scale point is `request x target`. The "
+        "targets are recomputed so the scale point stays where it was.\n\n"
+    )
+    if needs_manual:
+        intro += (
+            "**Some targets are NOT applied automatically** (`webhook.hpa.enabled` is false): "
+            "until the autoscaler's target is changed to the value below, the workload scales "
+            "out earlier (or later) than before this change.\n\n"
+        )
+    else:
+        intro += ("The webhook applies the targets to the autoscaler at admission "
+                  "(`webhook.hpa.enabled`).\n\n")
+    return (
+        "## HPA targets\n\n" + intro
+        + "| Namespace | Workload | Autoscaler | Metric | Request | Target | Scale point | Applied |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        + "\n".join(rows) + "\n\n"
+        + "\n".join(notes) + "\n\n"
+    )
 
 
 def _truncate_mr_description(body: str, cap_bytes: int = _MR_DESCRIPTION_CAP_BYTES) -> str:

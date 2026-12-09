@@ -372,6 +372,11 @@ class PromValues:
     memory_request_bytes: int | None = None
     cpu_limit_m: int | None = None
     memory_limit_bytes: int | None = None
+    # Observed usage at the request percentile, before any margin. The
+    # HPA-aware step uses it to keep an autoscaler's scale point above what
+    # the workload actually uses.
+    observed_cpu_m: int | None = None
+    observed_memory_bytes: int | None = None
 
 
 def _round_up_nice(value: int) -> int:
@@ -622,16 +627,20 @@ def _query_prom_values(
     rc: "ResourceConfig",
 ) -> PromValues:
     """Query Prometheus for request and limit values for a single container."""
+    observed: dict = {}
+
     def _cpu_req() -> int | None:
         raw = query_cpu_request_m(prometheus_url, vpa.namespace,
                                    container.container_name, vpa.target_name,
                                    rc.cpu_percentile, rc.cpu_request_window)
+        observed["cpu"] = round(raw) if raw is not None else None
         return round(raw * (1 + rc.effective_cpu_request_margin)) if raw is not None else None
 
     def _mem_req() -> int | None:
         raw = query_mem_request_bytes(prometheus_url, vpa.namespace,
                                        container.container_name, vpa.target_name,
                                        rc.mem_percentile, rc.mem_request_window)
+        observed["memory"] = round(raw) if raw is not None else None
         return round(raw * (1 + rc.effective_mem_request_margin)) if raw is not None else None
 
     def _cpu_lim() -> int | None:
@@ -649,6 +658,8 @@ def _query_prom_values(
         memory_request_bytes=_mem_req(),
         cpu_limit_m=_cpu_lim(),
         memory_limit_bytes=_mem_lim(),
+        observed_cpu_m=observed.get("cpu"),
+        observed_memory_bytes=observed.get("memory"),
     )
 
 

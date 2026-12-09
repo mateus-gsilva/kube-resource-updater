@@ -13639,6 +13639,377 @@ def section_hpa_planning() -> None:
     _check("[math] needed_target (1000, 70, 1000) is the same target", H.needed_target(1000, 70, 1000), 70)
 
 
+def _hpa_entries(*, containers, prom_by_container, hpa_lookup, state=None, mode="adjust",
+                 failed=(), annotations=None, webhook=False, cfg_fn=None, name="web",
+                 target_kind="Deployment", skip_containers=()):
+    """Run `_build_entries` for one workload with Prometheus mocked per container."""
+    from types import SimpleNamespace
+    from src.workload import WorkloadRecommendation as _WRec
+    from src.writeback_webhook import _build_entries
+
+    rec = _WRec(name=name, namespace="acme", target_kind=target_kind, target_name=name,
+                containers=containers, annotations=annotations or {})
+    rec.skip_containers = list(skip_containers)
+    cfg = _base_config()
+    cfg.prometheus_url = "http://prom:9090"
+    cfg.resource.hpa_mode = mode
+    cfg.hpa_webhook_enabled = webhook
+    if cfg_fn:
+        cfg_fn(cfg)
+
+    def _prom(container, _rec, _url, _rc):
+        return SimpleNamespace(**prom_by_container[container.container_name])
+
+    with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", side_effect=_prom):
+        entries, held = _build_entries(
+            [(rec, cfg)],
+            oom_state_lookup={("acme", name): state} if state else None,
+            hpa_lookup=hpa_lookup, hpa_failed_namespaces=set(failed))
+    return entries, rec, cfg
+
+
+def _hpa_prom(cpu_req, observed=None, cpu_lim=None, mem_req=256, mem_lim=512):
+    M = 1024 * 1024
+    return {"cpu_request_m": cpu_req, "memory_request_bytes": mem_req * M,
+            "cpu_limit_m": cpu_lim if cpu_lim is not None else max(cpu_req * 2, 1),
+            "memory_limit_bytes": mem_lim * M,
+            "observed_cpu_m": observed, "observed_memory_bytes": None}
+
+
+def _hpa_lookup(*autoscalers):
+    out: dict = {}
+    for a in autoscalers:
+        out.setdefault((a.namespace, a.target_kind, a.target_name), []).append(a)
+    return out
+
+
+def _autoscaler(metrics=None, kind="HorizontalPodAutoscaler", name="web", target="web",
+                target_kind="Deployment", saturated=False):
+    from src import hpa as H
+    return H.Autoscaler(
+        kind=kind, name=name, namespace="acme", target_kind=target_kind, target_name=target,
+        metrics=metrics if metrics is not None else [H.HpaMetric("cpu", "Utilization", 70)],
+        min_replicas=2, max_replicas=10, current_replicas=10 if saturated else 3)
+
+
+def section_hpa_writeback() -> None:
+    """HPA planning inside the sync: where it sits in the pipeline, what the CR
+    carries, the invariants it must not break, the MR text and the logs."""
+    _section("HPA-aware — write-back (pipeline order, CR spec.hpa, MR, logs)")
+
+    from src import hpa as H
+    from src.workload import ContainerRecommendation as _CRec
+    from src.writeback_webhook import (
+        _direct_apply_body, _direct_unchanged, _mr_description, _render_cr_doc,
+        fetch_oom_state,
+    )
+
+    def _tmpl(cpu="1000m"):
+        return {"requests": {"cpu": cpu, "memory": "256Mi"},
+                "limits": {"cpu": "2", "memory": "512Mi"}}
+
+    app = lambda cpu="1000m": _CRec(container_name="app", template_resources=_tmpl(cpu))  # noqa: E731
+
+    # ── adjust ──────────────────────────────────────────────────────────
+    entries, rec, cfg = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(800, 500, 1600)},
+        hpa_lookup=_hpa_lookup(_autoscaler()))
+    e = entries[0]
+    _check("[adjust] requests are rightsized as before (HPA never clamps in adjust)",
+           e.containers[0]["requests"]["cpu"], "800m")
+    _check("[adjust] the entry carries spec.hpa with the recomputed target",
+           e.hpa, {"ref": {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+                           "name": "web"},
+                   "metrics": [{"resource": "cpu", "averageUtilization": 88}]})
+    _check("[adjust] the plan is kept for logs and the MR (old/new target + math)",
+           (e.hpa_report[0].old_target, e.hpa_report[0].new_target,
+            e.hpa_report[0].old_request, e.hpa_report[0].new_request), (70, 88, 1000, 800))
+    _check("[observed] usage the planner needs is captured on the container",
+           rec.containers[0].observed_cpu_m, 500)
+
+    # ── no HPA / ignore / not a cpu-memory Utilization HPA ──────────────
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(800)},
+                               hpa_lookup={})
+    _check("[none] workload without an autoscaler: no spec.hpa", entries[0].hpa, None)
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(800)},
+                               hpa_lookup=_hpa_lookup(_autoscaler()), mode="ignore")
+    _check("[ignore] hpaMode ignore: no spec.hpa and the request is the plain recommendation",
+           (entries[0].hpa, entries[0].containers[0]["requests"]["cpu"]), (None, "800m"))
+    for label, metrics in (
+            ("AverageValue", [H.HpaMetric("cpu", "AverageValue", None)]),
+            ("external-only", [])):
+        entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(300)},
+                                   hpa_lookup=_hpa_lookup(_autoscaler(metrics)), mode="preserve")
+        _check(f"[{label}] still rightsized, no spec.hpa",
+               (entries[0].hpa, entries[0].containers[0]["requests"]["cpu"]), (None, "300m"))
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(800)},
+        hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("memory", "Utilization", 70)])))
+    _check("[other-resource] an HPA on memory only leaves the cpu recommendation alone",
+           entries[0].containers[0]["requests"]["cpu"], "800m")
+
+    # ── KEDA ────────────────────────────────────────────────────────────
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(800, 500)},
+        hpa_lookup=_hpa_lookup(_autoscaler(kind="ScaledObject")))
+    _check("[keda] a ScaledObject cpu trigger gets its own ref and target",
+           (entries[0].hpa["ref"], entries[0].hpa["metrics"]),
+           ({"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject", "name": "web"},
+            [{"resource": "cpu", "averageUtilization": 88}]))
+
+    # ── preserve + invariants ───────────────────────────────────────────
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(500, 300, cpu_lim=600)},
+        hpa_lookup=_hpa_lookup(_autoscaler()), mode="preserve")
+    c = entries[0].containers[0]
+    _check("[preserve] request clamped so the target stays <= 90 (500m -> 774m)",
+           c["requests"]["cpu"], "774m")
+    _check("[preserve] a clamp-up never leaves request > limit: the limit follows (600m -> 774m)",
+           c["limits"]["cpu"], "774m")
+    _check("[preserve] spec.hpa carries the in-bounds target",
+           entries[0].hpa["metrics"][0]["averageUtilization"], 90)
+
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(500, 300, cpu_lim=600)},
+        hpa_lookup=_hpa_lookup(_autoscaler()), mode="preserve",
+        cfg_fn=lambda cfg: setattr(cfg.resource, "max_cpu_request_m", 600))
+    e = entries[0]
+    _check("[order] the max request bound is a hard invariant: it wins over the preserve clamp",
+           e.containers[0]["requests"]["cpu"], "600m")
+    _check("[order] ...and the target is re-derived from the request that ends up in the CR (bound, 90%)",
+           (e.hpa["metrics"][0]["averageUtilization"], e.hpa_report[0].branch), (90, "bounded"))
+    _check("[order] the log text says a bound moved the request off the plan",
+           "bound or floor moved the request" in e.hpa_report[0].detail, True)
+
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(500, 300, cpu_lim=600)},
+        hpa_lookup=_hpa_lookup(_autoscaler()), mode="preserve",
+        cfg_fn=lambda cfg: setattr(cfg.resource, "min_cpu_request_m", 800))
+    _check("[order] the min request floor still applies after the HPA step",
+           entries[0].containers[0]["requests"]["cpu"], "800m")
+
+    # idle HPA at 90%: target untouched, request lifted just enough for the headroom
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(33, 30, cpu_lim=66)},
+        hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90)])))
+    e = entries[0]
+    _check("[idle] request lifted to 40m so scale point 36m stays 20% above usage 30m",
+           e.containers[0]["requests"]["cpu"], "40m")
+    _check("[idle] the limit is never below the request", e.containers[0]["limits"]["cpu"], "66m")
+    _check("[idle] the HPA target is not changed", e.hpa_report[0].needs_autoscaler_change, False)
+
+    # ── interplay with the other guardrails ─────────────────────────────
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(500, 300, cpu_lim=1000)},
+        hpa_lookup=_hpa_lookup(_autoscaler()),
+        state={"containers": {"app": {"requests": {"cpu": "1000m", "memory": "256Mi"},
+                                      "limits": {"cpu": "2", "memory": "512Mi"}}}},
+        cfg_fn=lambda cfg: setattr(cfg.resource, "max_change_percent", 10))
+    e = entries[0]
+    _check("[max-change] the change cap runs first (1000m -> 900m)...",
+           e.containers[0]["requests"]["cpu"], "900m")
+    _check("[max-change] ...and the HPA target follows the capped request (round(1000 x 70 / 900) = 78)",
+           e.hpa["metrics"][0]["averageUtilization"], 78)
+
+    from datetime import datetime, timezone
+    recent = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(500, 300, cpu_lim=1000)},
+        hpa_lookup=_hpa_lookup(_autoscaler()),
+        state={"containers": {"app": {"requests": {"cpu": "1000m", "memory": "256Mi"},
+                                      "limits": {"cpu": "2", "memory": "512Mi"}}},
+               "annotations": {"kube-resource-updater.io/last-changed": recent}},
+        cfg_fn=lambda cfg: setattr(cfg.resource, "cooldown_hours", 24))
+    e = entries[0]
+    _check("[cooldown] values kept -> the target does not move (still the HPA's 70)",
+           (e.containers[0]["requests"]["cpu"], e.hpa["metrics"][0]["averageUtilization"]),
+           ("1000m", 70))
+
+    live = {"containers": {"app": {"requests": {"cpu": "800m", "memory": "256Mi"},
+                                   "limits": {"cpu": "2", "memory": "512Mi"}}},
+            "hpa": {"ref": {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+                            "name": "web"},
+                    "metrics": [{"resource": "cpu", "averageUtilization": 88}]}}
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(800, 500, 1600)},
+        hpa_lookup=_hpa_lookup(_autoscaler()), state=live)
+    _check("[baseline] the live CR's request AND target are the baseline: a steady sync keeps 88%",
+           (entries[0].hpa["metrics"][0]["averageUtilization"], entries[0].hpa_report[0].old_target),
+           (88, 88))
+
+    # ── multi-container ─────────────────────────────────────────────────
+    two = [_CRec(container_name="app", template_resources=_tmpl("600m")),
+           _CRec(container_name="side", template_resources=_tmpl("400m"))]
+    entries, *_ = _hpa_entries(
+        containers=two,
+        prom_by_container={"app": _hpa_prom(500, 200, 1000), "side": _hpa_prom(400, 100, 800)},
+        hpa_lookup=_hpa_lookup(_autoscaler()))
+    _check("[multi] target computed on the pod sum (1000m -> 900m): 78, not the 84 of app alone",
+           entries[0].hpa["metrics"][0]["averageUtilization"], 78)
+    two_skip = [_CRec(container_name="app", template_resources=_tmpl("600m")),
+                _CRec(container_name="side", template_resources=_tmpl("400m"))]
+    entries, *_ = _hpa_entries(
+        containers=two_skip,
+        prom_by_container={"app": _hpa_prom(300, 200, 1000), "side": _hpa_prom(400, 100, 800)},
+        hpa_lookup=_hpa_lookup(_autoscaler()), mode="preserve",
+        skip_containers=["side"])
+    cs = {x["name"]: x for x in entries[0].containers}
+    _check("[multi] a skipped sidecar still counts in the pod sum; the managed container absorbs the clamp",
+           (list(cs), cs["app"]["requests"]["cpu"]), (["app"], "374m"))
+
+    # ── hpaSkipScaledResources ──────────────────────────────────────────
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(300, 200, 600)},
+        hpa_lookup=_hpa_lookup(_autoscaler()),
+        cfg_fn=lambda cfg: setattr(cfg.resource, "hpa_skip_scaled_resources", True))
+    e = entries[0]
+    _check("[skip] the scaled resource keeps what pods run with; memory is still rightsized",
+           (e.containers[0]["requests"]["cpu"], e.containers[0]["requests"]["memory"]),
+           ("1000m", "256Mi"))
+    _check("[skip] the limit is never below the held request",
+           e.containers[0]["limits"]["cpu"], "1000m")
+    _check("[skip] no spec.hpa", e.hpa, None)
+
+    # ── cases the planner cannot decide ─────────────────────────────────
+    entries, *_ = _hpa_entries(
+        containers=[_CRec(container_name="app")],
+        prom_by_container={"app": _hpa_prom(800)}, hpa_lookup=_hpa_lookup(_autoscaler()))
+    _check("[no-baseline] no request anywhere to preserve: rightsized, no spec.hpa",
+           (entries[0].hpa, entries[0].containers[0]["requests"]["cpu"]), (None, "800m"))
+
+    with _LogCapture("src.writeback_webhook") as cap:
+        entries, *_ = _hpa_entries(
+            containers=[app()], prom_by_container={"app": _hpa_prom(800)},
+            hpa_lookup=_hpa_lookup(_autoscaler(), _autoscaler(kind="ScaledObject", name="web-so")))
+    _check("[multiple] two autoscalers on one workload: warned and not adjusted",
+           (entries[0].hpa, "more than one autoscaler" in cap.text), (None, True))
+
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(800)}, hpa_lookup={},
+        failed={"acme"}, state=live)
+    _check("[failed-ns] autoscalers unknown (list failed): the CR's spec.hpa is carried forward",
+           entries[0].hpa, live["hpa"])
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(800)}, hpa_lookup={}, state=live)
+    _check("[gone] discovery succeeded and the autoscaler is gone: spec.hpa is dropped",
+           entries[0].hpa, None)
+
+    with _LogCapture("src.writeback_webhook") as cap:
+        entries, *_ = _hpa_entries(
+            containers=[app()], prom_by_container={"app": _hpa_prom(800)},
+            hpa_lookup=_hpa_lookup(_autoscaler()), state=live,
+            cfg_fn=lambda cfg: (setattr(cfg.resource, "hpa_target_min", 95),
+                                setattr(cfg.resource, "hpa_target_max", 80)))
+    _check("[bounds-conflict] min > max after the annotation merge: HPA step skipped with a warning, spec.hpa carried",
+           (entries[0].hpa, "hpaTargetMin" in cap.text), (live["hpa"], True))
+
+    # ── logs + MR: old/new target, math, mutation disabled ──────────────
+    with _LogCapture("src.writeback_webhook") as cap:
+        entries, *_ = _hpa_entries(
+            containers=[app()], prom_by_container={"app": _hpa_prom(800, 500, 1600)},
+            hpa_lookup=_hpa_lookup(_autoscaler()), webhook=False)
+    _check("[log] the log line shows old/new target and the scale-point math",
+           all(t in cap.text for t in ("acme/web", "HorizontalPodAutoscaler/web", "70%", "88%",
+                                       "round(1000m x 70% / 800m)", "scale point 700m -> 704m")), True)
+    _check("[log] a target that must change while HPA mutation is off is called out",
+           "webhook.hpa.enabled" in cap.text, True)
+    with _LogCapture("src.writeback_webhook") as cap2:
+        entries_on, *_ = _hpa_entries(
+            containers=[app()], prom_by_container={"app": _hpa_prom(800, 500, 1600)},
+            hpa_lookup=_hpa_lookup(_autoscaler()), webhook=True)
+    _check("[log] with HPA mutation on there is no such warning", "webhook.hpa.enabled" in cap2.text, False)
+
+    e_off, e_on = entries[0], entries_on[0]
+    desc_off = _mr_description([e_off], {}, "overrides")
+    desc_on = _mr_description([e_on], {}, "overrides")
+    _check("[mr] an HPA section lists the autoscaler with old -> new target and the math",
+           all(t in desc_off for t in ("## HPA targets", "HorizontalPodAutoscaler/web", "70% -> 88%",
+                                       "round(1000m x 70% / 800m)")), True)
+    _check("[mr] mutation off: the description says the target is NOT applied automatically",
+           "NOT applied" in desc_off and "webhook.hpa.enabled" in desc_off, True)
+    _check("[mr] mutation on: the description says it is applied at admission",
+           "NOT applied" not in desc_on and "at admission" in desc_on, True)
+    plain = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(800)},
+                         hpa_lookup={})[0][0]
+    _check("[mr] no HPA anywhere: no HPA section at all",
+           "HPA targets" in _mr_description([plain], {}, "overrides"), False)
+    _check("[mr] the HPA rows do not inflate the container-row count used by truncation",
+           __import__("src.writeback_webhook", fromlist=["x"])._count_container_rows(desc_on),
+           1)
+
+    # ── rendering: git and direct ───────────────────────────────────────
+    doc = _render_cr_doc(e_on, None)
+    _check("[render] gitops CR doc carries spec.hpa", doc["spec"]["hpa"], e_on.hpa)
+    plain_doc = _render_cr_doc(plain, None)
+    _check("[render] no spec.hpa key when there is nothing to carry", "hpa" in plain_doc["spec"], False)
+    body = _direct_apply_body(e_on, None)
+    _check("[direct] the server-side-apply body carries spec.hpa", body["spec"]["hpa"], e_on.hpa)
+    live_cr = {"containers": {"app": dict(e_on.containers[0])},
+               "selector": dict(e_on.selector_labels), "labels": {
+                   "app.kubernetes.io/managed-by": "kube-resource-updater"},
+               "annotations": dict(body["metadata"]["annotations"]), "managed_fields": []}
+    _check("[direct] identical live CR (incl. hpa): nothing to apply",
+           _direct_unchanged(body, {**live_cr, "hpa": e_on.hpa}), True)
+    _check("[direct] a live CR with a different target is re-applied",
+           _direct_unchanged(body, {**live_cr, "hpa": {**e_on.hpa, "metrics": [
+               {"resource": "cpu", "averageUtilization": 70}]}}), False)
+    _check("[direct] a live CR without spec.hpa is re-applied", _direct_unchanged(body, live_cr), False)
+    body_plain = _direct_apply_body(plain, None)
+    live_plain = {**live_cr, "containers": {"app": dict(plain.containers[0])},
+                  "annotations": dict(body_plain["metadata"]["annotations"])}
+    _check("[direct] a live spec.hpa the new state drops is removed by an apply",
+           _direct_unchanged(body_plain, {**live_plain, "hpa": e_on.hpa}), False)
+    _check("[direct] no hpa on either side: unchanged",
+           _direct_unchanged(body_plain, live_plain), True)
+
+    # ── live CR state read ──────────────────────────────────────────────
+    api = MagicMock()
+    api.list_namespaced_custom_object.return_value = {"items": [
+        {"metadata": {"name": "web"}, "spec": {"containers": [{"name": "app"}],
+                                               "hpa": live["hpa"]}},
+        {"metadata": {"name": "db"}, "spec": {"containers": [{"name": "app"}]}}]}
+    state = fetch_oom_state(api, ["acme"])
+    _check("[state] fetch_oom_state exposes the live spec.hpa",
+           (state[("acme", "web")]["hpa"], state[("acme", "db")]["hpa"]), (live["hpa"], {}))
+
+    # ── discovery scope ─────────────────────────────────────────────────
+    from src.workload import WorkloadRecommendation as _WRec
+    mk = lambda ns, mode: (  # noqa: E731
+        _WRec(name="w", namespace=ns, target_kind="Deployment", target_name="w"),
+        resolve_for_workload(_base_config(), {}, {"kube-resource-updater.hpaMode": mode}))
+    api = _hpa_api()
+    found = H.discover_for_workloads(api, [mk("acme", "ignore"), mk("globex", "ignore")], set())
+    _check("[scope] every workload on ignore: the HPA API is never called",
+           (found, api.list_namespaced_custom_object.call_count), ({}, 0))
+    api = _hpa_api()
+    H.discover_for_workloads(api, [mk("acme", "ignore"), mk("globex", "adjust")], set())
+    _check("[scope] only namespaces with a non-ignore workload are listed",
+           sorted({c[1] for c in api.calls}), ["globex"])
+
+    # ── Config plumbing ─────────────────────────────────────────────────
+    import main as _main
+    base_cfg = _base_config()
+    eff = resolve_for_workload(base_cfg, {}, {"kube-resource-updater.hpaMode": "preserve",
+                                              "kube-resource-updater.hpaTargetMax": "80"})
+    with _LogCapture("main") as cap:
+        _main._log_effective_overrides(
+            _WRec(name="w", namespace="acme", target_kind="Deployment", target_name="w"),
+            eff, base_cfg)
+        _main._log_global_config(eff)
+    _check("[main] per-workload HPA overrides show up in the sync log",
+           "hpaMode=preserve" in cap.text and "hpaTargetMax=80%" in cap.text, True)
+
+    _check("[config] hpa_webhook_enabled defaults to false", _base_config().hpa_webhook_enabled, False)
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        f.write("config:\n  hpaWebhookEnabled: true\n  prometheusUrl: http://p\n")
+    _check("[config] hpaWebhookEnabled read from the ConfigMap",
+           Config.from_file(f.name).hpa_webhook_enabled, True)
+    with patch.dict(os.environ, {"HPA_WEBHOOK_ENABLED": "true"}):
+        _check("[config] HPA_WEBHOOK_ENABLED read from the environment",
+               Config.from_env().hpa_webhook_enabled, True)
+
+
 def main() -> int:
     section_grow_shrink()
     section_floors()
@@ -13731,6 +14102,7 @@ def main() -> int:
     section_hpa_config()
     section_hpa_discovery()
     section_hpa_planning()
+    section_hpa_writeback()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 
