@@ -19,12 +19,17 @@ ConfigMap and never logged. Invalid combinations (bearer + basic, an
 
 **Added — empty-tenant guard.** Multi-tenant backends answer HTTP 200 with an
 empty result for a missing or wrong tenant. The sync now runs a sanity query
-(`config.prometheusSanityQuery`, default `count(up)`) before any work and
+(`config.prometheusSanityQuery`) before any work and
 aborts with exit code 1 — writing nothing — when it returns no series, is
 rejected with 401/403 or is unreachable; `check-prometheus` reports
-`NO DATA`. Set the query to `""` to disable it for a backend without `up`.
-Behaviour change: a sync against an unreachable Prometheus now fails up front
-instead of warning per container.
+`NO DATA`. The default query is `count(container_memory_working_set_bytes)`,
+a series the tool reads; transient failures are retried 3 times with
+2s/5s/10s backoff first. **Upgrade note:** a sync against an unreachable or
+empty Prometheus now fails up front instead of warning per container; set
+`config.prometheusSanityQuery: ""` to disable the check (e.g. a backend that
+lacks that series). Header values must be strings (quote numeric ids), are
+validated (no stray whitespace/control characters; never logged), redirects are
+never followed, and `Authorization` is rejected in `config.prometheusHeaders`.
 
 **Added — externally managed webhook TLS (`webhook.tls.mode: existingSecret`).**
 Default stays `self` (the in-process reconciler, unchanged). In
@@ -44,10 +49,10 @@ unknown mode, or existingSecret-only values set in `self` mode.
 **Added — limit policy (`config.limitPolicy`, per resource).**
 `compute` (default, unchanged), `raiseLimitsIfNeeded` and `keepLimits`, set
 globally, per resource (`cpuLimitPolicy`, `memoryLimitPolicy`) or per
-namespace / workload by annotation. `raiseLimitsIfNeeded` never changes the
-pod's current limit (live CR value, else pod-template value) unless the new
-request exceeds it, then raises it to the request x `limitRaiseRatio`
-(default 1.0). `keepLimits` never emits a limit and clamps the request to the
+namespace / workload by annotation. `raiseLimitsIfNeeded` starts from the
+pod-template limit (not the live CR, so switching from `compute` returns
+limits to the template values) and raises it to the request x
+`limitRaiseRatio` (1.0-10.0, default 1.0) only while the request exceeds it. `keepLimits` never emits a limit and clamps the request to the
 template limit. For runtimes that size themselves from the container limit
 (a JVM heap taken from the memory limit) and for admission policies requiring
 limits >= requests. A kept limit is pinned in the CR whenever another limit is

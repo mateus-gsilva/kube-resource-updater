@@ -259,9 +259,8 @@ class ResourceConfig:
     # How a container's LIMIT is decided, per resource (see
     # docs/reference.md "Limit policy"):
     #   compute              limits come from the Prometheus peak / multipliers
-    #   raiseLimitsIfNeeded  never change the pod's current limit (live CR
-    #                        value, else pod-template value) unless the new
-    #                        request exceeds it; then raise it to
+    #   raiseLimitsIfNeeded  start from the pod-template limit; only while the
+    #                        new request exceeds it, raise it to
     #                        request x limit_raise_ratio
     #   keepLimits           never emit a limit; the pod keeps its template
     #                        limit and the request is clamped to it

@@ -246,9 +246,9 @@ config:
   ##
   ##   compute              (default) limits from the Prometheus peak /
   ##                        multipliers, as always.
-  ##   raiseLimitsIfNeeded  keep the pod's current limit (live CR value, else
-  ##                        the pod-template value); only when the new request
-  ##                        exceeds it, raise it to request x limitRaiseRatio.
+  ##   raiseLimitsIfNeeded  start from the pod-template limit; only while the
+  ##                        new request exceeds it, raise it to
+  ##                        request x limitRaiseRatio (1.0-10.0).
   ##   keepLimits           never emit a limit — the pod keeps its template
   ##                        limit and the request is clamped to it.
   ##
@@ -425,12 +425,16 @@ config:
   ##     prometheusHeaders:
   ##       X-Tenant-Id: acme
   ##
+  ## Values must be STRINGS: quote numeric-looking ids (`"0042"` — an unquoted
+  ## 0042 is read by YAML as octal 34; the schema rejects it) and use
+  ## `--set-string` on the command line. No `Authorization` here.
+  ##
   ## @param config.prometheusHeaders Plain (non-secret) HTTP headers sent with every Prometheus request, e.g. X-Tenant-Id
   prometheusHeaders: {}
   ## Data-access sanity query. Multi-tenant backends answer HTTP 200 with an
   ## EMPTY result for a missing or wrong tenant, so the sync runs this query
   ## first and aborts (writing nothing) when it returns no series. Set to ""
-  ## only for a backend that has no `up` series.
+  ## only for a backend that lacks that series.
   ## @param config.prometheusSanityQuery PromQL that must return at least one series before a sync runs ("" disables the check)
   prometheusSanityQuery: "count(container_memory_working_set_bytes)"
   ## @param config.gitlabUsername DEPRECATED — use git.username instead. Kept as a config-file

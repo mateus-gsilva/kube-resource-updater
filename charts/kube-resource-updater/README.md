@@ -189,8 +189,8 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`. Every
 | `config.crWriteback.branch` | Branch within crWriteback.repoUrl (defaults to "main") | `main` |
 | `config.crWriteback.path` | In-repo directory where files land (REQUIRED in gitops mode) | `""` |
 | `config.prometheusUrl` | Prometheus URL (REQUIRED when cronjob.enabled) | `""` |
-| `config.prometheusHeaders` | Plain (non-secret) HTTP headers sent with every Prometheus request, e.g. X-Tenant-Id | `{}` |
-| `config.prometheusSanityQuery` | PromQL that must return at least one series before a sync runs ("" disables the check) | `count(up)` |
+| `config.prometheusHeaders` | Plain (non-secret) HTTP headers sent with every Prometheus request, e.g. X-Tenant-Id. String values only (quote numeric ids); no Authorization | `{}` |
+| `config.prometheusSanityQuery` | PromQL that must return at least one series before a sync runs ("" disables the check) | `count(container_memory_working_set_bytes)` |
 | `config.gitlabUsername` | DEPRECATED — use git.username instead. Kept as a config-file alias so existing ConfigMaps that carry `gitlabUsername:` continue to work without operator action. The Python side reads git.username first, falls back to gitlabUsername. | `""` |
 | `config.mr.assignees` | Comma-separated GitLab usernames to assign on MR open | `""` |
 | `config.mr.reviewers` | Comma-separated GitLab usernames to add as reviewers | `""` |

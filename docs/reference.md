@@ -516,6 +516,8 @@ prometheus:                     # credentials: an EXISTING Secret, never inline
   # headersKey: headers         # -> PROMETHEUS_HEADERS: JSON object for headers whose VALUE is secret
 ```
 
+Header values are strings: **quote numeric-looking ids** (`X-Tenant-Id: "0042"` — an unquoted `0042` is read by YAML as octal 34), which the chart schema enforces; use `--set-string` on the command line. Values (also Secret-sourced ones) must have no leading/trailing whitespace, control characters or non-Latin-1 characters; `Authorization` is never accepted in `config.prometheusHeaders` (credentials only from the Secret). Basic-auth username/password are stripped of surrounding whitespace like the bearer token (a Secret made with `--from-file` carries a trailing newline). Redirects are never followed: a 3xx would replay the custom headers to whatever host it names, so it is reported as an error naming only the target host — point `prometheusUrl` at the final URL.
+
 The chart only renders `secretKeyRef` env vars for credentials, so no secret
 value reaches a ConfigMap or release values; the logs show header names and
 the auth scheme, never values. Bearer and basic auth are mutually exclusive,
@@ -530,11 +532,14 @@ Multi-tenant backends answer **HTTP 200 with an empty result** for a missing or
 wrong tenant (the header name is backend-specific, for example `X-Scope-OrgID`
 on Mimir/Cortex-style stacks), which would look exactly like "no
 history yet". Before a sync does any work it runs a sanity query
-(`config.prometheusSanityQuery`, default `count(up)`) and **aborts with exit
-code 1, writing nothing**, when it returns no series, is rejected with
-401/403, or cannot be reached. `check-prometheus` runs the same query and
+(`config.prometheusSanityQuery`, default `count(container_memory_working_set_bytes)`,
+a series the tool itself reads) and **aborts with exit code 1, writing nothing**,
+when it returns no series, is rejected with 401/403, or cannot be reached.
+Transient failures (connection errors, 5xx, an empty result) are retried 3 times
+with 2s/5s/10s backoff first, so a blip at CronJob start does not fail the run;
+401/403 and redirects are definitive. `check-prometheus` runs the same query and
 reports `NO DATA: ...`. Set `prometheusSanityQuery: ""` only for a backend
-with no `up` series.
+that lacks that series.
 
 ### Fallback when no data
 
@@ -772,20 +777,22 @@ admission policies that require `limits >= requests`.
 | Policy | Limit | Request |
 |---|---|---|
 | `compute` (default) | From the Prometheus peak or the multipliers, as in steps 1-6 | Unchanged |
-| `raiseLimitsIfNeeded` | The pod's current limit (live CR value, else the pod-template value) is kept. Only when the new request exceeds it is it raised to `request x limitRaiseRatio` (default `1.0` = the request), trimmed by `maxCpuLimitM` / `maxMemoryLimitMi` but never below the request | Unchanged |
+| `raiseLimitsIfNeeded` | The **pod-template** limit is the base (the template is the source of truth, not the live CR). Only while the new request exceeds it is the limit raised to `request x limitRaiseRatio` (default `1.0` = the request), trimmed by `maxCpuLimitM` / `maxMemoryLimitMi` but never below the request. Switching a workload from `compute` therefore returns its limits to the template values on the next sync; a raised limit is derived again from the template each sync, so it comes back down once the request fits | Unchanged |
 | `keepLimits` | Never computed or emitted: the pod keeps its template limit | Clamped to the template limit |
 
 Set it globally (`config.limitPolicy`), per resource (`config.cpuLimitPolicy`,
 `config.memoryLimitPolicy`; empty inherits `limitPolicy`), or per namespace /
 workload through the same-named annotations (`kube-resource-updater.limitPolicy`,
-`.cpuLimitPolicy`, `.memoryLimitPolicy`, `.limitRaiseRatio`). A generic
-`limitPolicy` annotation replaces whatever a lower layer set per resource; a
-per-resource annotation beats a generic one in the same merged annotation set.
+`.cpuLimitPolicy`, `.memoryLimitPolicy`, `.limitRaiseRatio`; the ratio must be a
+finite number in 1.0-10.0, otherwise it is ignored with a warning). A generic
+`limitPolicy` annotation replaces whatever a lower layer set per resource
+(helm or namespace); a per-resource annotation beats a generic one in the same
+layer, and a more specific layer's key beats a less specific layer's.
 An invalid value is dropped with a warning and the inherited policy stays in
 force; an invalid value in the chart config fails at startup (exit 2).
 
-A resource with no limit in the template (and none in the live CR for
-`raiseLimitsIfNeeded`) gets none: the policy never invents a limit, and there
+A resource with no limit in the template gets none (a live CR limit left by an
+earlier `compute` run is not carried over): the policy never invents a limit, and there
 is nothing to clamp a request against.
 
 **How a kept limit reaches the pod.** The admission webhook replaces a
@@ -803,7 +810,7 @@ win over earlier ones):
 
 1. Prometheus values, margins, multipliers, per-type floors and ceilings (steps 1-5).
 2. Limit policy, seed: a policy-managed limit starts from the pod's own limit instead of the computed one.
-3. OOM bump (`oomBumpFactor` x the limit that was killed), capped by `maxMemoryLimitMi`, then the sticky OOM floor.
+3. OOM bump (`oomBumpFactor` x the limit that was killed, rounded up to a whole Mi), capped by `maxMemoryLimitMi`, then the sticky OOM floor.
 4. `growOnly` / `shrinkOnly` against the live CR.
 5. `maxChangePercent` against the live CR (else template).
 6. Minimum floors (`minCpuRequestM`, `minMemoryRequestMi`, `minCpuLimitM`, `minMemoryLimitMi`).
@@ -1046,7 +1053,7 @@ One install serves one cluster; per-namespace / per-workload tuning goes through
 | — | `PROMETHEUS_HEADERS` | unset | JSON object of extra headers whose value is secret (from a Secret via `prometheus.headersKey`); merged over `prometheusHeaders`. |
 | — | `PROMETHEUS_BEARER_TOKEN` | unset | Bearer token (from a Secret via `prometheus.bearerTokenKey`). Exclusive with basic auth. |
 | — | `PROMETHEUS_BASIC_AUTH_USERNAME` / `_PASSWORD` | unset | Basic auth (from a Secret via `prometheus.basicAuth*Key`). |
-| `prometheusSanityQuery` | `PROMETHEUS_SANITY_QUERY` | `count(up)` | Must return at least one series before a sync runs, else the sync aborts (empty-tenant guard). `""` disables. |
+| `prometheusSanityQuery` | `PROMETHEUS_SANITY_QUERY` | `count(container_memory_working_set_bytes)` | Must return at least one series before a sync runs, else the sync aborts (empty-tenant guard). `""` disables. |
 | `resourceSource` | `RESOURCE_SOURCE` | `prometheus` | Resource source. Only `prometheus` is supported. |
 
 ### Query parameters
@@ -1342,7 +1349,7 @@ Output example:
 INFO [check] ops-cluster: OK (version: 2.45.0)
 INFO [check] staging-cluster: OK (version: 2.45.0)
 WARNING [check] prod-cluster: UNREACHABLE: ...
-WARNING [check] tenant-cluster: NO DATA: 'count(up)' returned no series - ...
+WARNING [check] tenant-cluster: NO DATA: 'count(container_memory_working_set_bytes)' returned no series - ...
 ```
 
 ---
