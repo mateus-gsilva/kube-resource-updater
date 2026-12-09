@@ -279,6 +279,8 @@ config:
   hpaSkipScaledResources: false
   ## @param config.hpaScalePointHeadroom Fraction above observed usage the scale point must keep when the needed target is out of bounds
   hpaScalePointHeadroom: "0.2"
+  ## @param config.hpaTargetDeadband A recomputed target within this many points of the one in effect is not written (0 = always follow)
+  hpaTargetDeadband: "2"
   ## Optional scaler adapters: scalers that generate an HPA from their own
   ## object, so the target must be adjusted on that object. Nothing is
   ## enabled by default; an enabled adapter whose CRD is absent is skipped.

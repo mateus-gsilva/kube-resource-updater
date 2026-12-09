@@ -159,6 +159,13 @@ def _parse_hpa_target(s: str) -> int:
     return n
 
 
+def _parse_hpa_deadband(s: str) -> int:
+    n = int(s)
+    if n < 0:
+        raise ValueError(f"expected a non-negative number of points, got {s!r}")
+    return n
+
+
 def _parse_hpa_headroom(s: str) -> float:
     v = float(s)
     if v < 0:
@@ -231,6 +238,7 @@ _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
     "hpaTargetMax":          ("resource", "hpa_target_max",          _parse_hpa_target),
     "hpaSkipScaledResources": ("resource", "hpa_skip_scaled_resources", _parse_bool),
     "hpaScalePointHeadroom": ("resource", "hpa_scale_point_headroom", _parse_hpa_headroom),
+    "hpaTargetDeadband":     ("resource", "hpa_target_deadband",     _parse_hpa_deadband),
 }
 
 # Public set of key names callers can introspect (e.g. for a `--list-keys`

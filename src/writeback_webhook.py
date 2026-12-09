@@ -207,6 +207,8 @@ class WebhookEntry:
     hpa: dict | None = None
     hpa_report: list = field(default_factory=list)
     hpa_webhook: bool = False
+    # Annotations the HPA step owns on the CR (the scale-point anchor).
+    hpa_annotations: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -532,7 +534,7 @@ def _build_entries(
             continue
         # HPA-aware step: last in the pipeline, after OOM / grow-shrink / the
         # change cap / floors, so it sees the request those steps settled on.
-        containers_payload, hpa_section, hpa_report = _apply_hpa(
+        containers_payload, hpa_section, hpa_report, hpa_annotations = _apply_hpa(
             rec, cfg, containers_payload,
             oom_state=oom_state,
             oom_memory_up=bool(wl_events) or any(
@@ -557,6 +559,7 @@ def _build_entries(
             hpa=hpa_section,
             hpa_report=hpa_report,
             hpa_webhook=cfg.hpa_webhook_enabled,
+            hpa_annotations=hpa_annotations,
         ))
     return out, held_report
 
@@ -611,8 +614,8 @@ def _hpa_settle_container(entry: dict, bounds: ResourceBounds) -> dict:
 def _apply_hpa(
     rec, cfg: Config, payload: list[dict], *,
     oom_state: dict | None, oom_memory_up: bool, autoscalers: dict, failed_namespaces: set[str],
-) -> tuple[list[dict], dict | None, list]:
-    """HPA-aware step: `(payload, spec.hpa block | None, per-metric plans)`.
+) -> tuple[list[dict], dict | None, list, dict]:
+    """HPA-aware step: `(payload, spec.hpa block | None, per-metric plans, CR annotations)`.
 
     Runs after every other pipeline step. It may move a request (the
     `preserve` modes, the idle-HPA headroom rule, `hpaSkipScaledResources`),
@@ -628,16 +631,19 @@ def _apply_hpa(
     rc = cfg.resource
     who = f"{rec.namespace}/{rec.target_name}"
     live_hpa = (oom_state or {}).get("hpa") or None
+    live_anns = (oom_state or {}).get("annotations") or {}
+    carried = ({_hpa.HPA_ANCHOR_ANNOTATION: live_anns[_hpa.HPA_ANCHOR_ANNOTATION]}
+               if _hpa.HPA_ANCHOR_ANNOTATION in live_anns else {})
     if rc.hpa_mode == _hpa.IGNORE:
-        return payload, None, []
+        return payload, None, [], {}
     if rec.namespace in failed_namespaces:
-        return payload, live_hpa, []
+        return payload, live_hpa, [], carried
     if rc.hpa_target_min > rc.hpa_target_max:
         _log.warning(
             "  [hpa] %s: effective hpaTargetMin (%d) > hpaTargetMax (%d) after the "
             "helm<ns<workload merge — HPA handling skipped for this workload; fix the "
             "conflicting annotation", who, rc.hpa_target_min, rc.hpa_target_max)
-        return payload, live_hpa, []
+        return payload, live_hpa, [], carried
     found = autoscalers.get((rec.namespace, rec.target_kind, rec.target_name)) or []
     # An HPA another controller generates is rewritten by its owner, so a
     # target cannot be adjusted on it; that needs the owner's adapter
@@ -650,20 +656,21 @@ def _apply_hpa(
             "scale point moves with every request change", who, a.name, *a.owner)
     found = [a for a in found if not a.owner]
     if not found:
-        return payload, None, []
+        return payload, None, [], {}
     if len(found) > 1:
         _log.warning(
             "  [hpa] %s: more than one autoscaler targets this workload (%s) — not adjusting "
             "any target; keep one autoscaler per workload", who,
             ", ".join(f"{a.kind}/{a.name}" for a in found))
-        return payload, None, []
+        return payload, None, [], {}
     a = found[0]
     if not a.metrics:
-        return payload, None, []
+        return payload, None, [], {}
 
     prev_res = (oom_state or {}).get("containers") or {}
     states = _hpa_container_states(rec, payload, prev_res)
-    plan = _hpa.plan_autoscaler(a, states, rc, cr_hpa=live_hpa, oom_memory_up=oom_memory_up)
+    plan = _hpa.plan_autoscaler(a, states, rc, cr_hpa=live_hpa,
+                                anchors=_hpa.parse_anchor(live_anns), oom_memory_up=oom_memory_up)
 
     bounds = ResourceBounds.from_config(
         cpu_cap_mult=rc.cpu_limit_multiplier, mem_cap_mult=rc.memory_limit_multiplier,
@@ -695,7 +702,10 @@ def _apply_hpa(
     _hpa.finalize_plan(plan, states, final, rc)
 
     for note in plan.notes:
-        _log.warning("  [hpa] %s %s/%s: %s", who, a.kind, a.name, note)
+        if note.startswith("INFO "):
+            _log.info("  [hpa] %s %s/%s: %s", who, a.kind, a.name, note[5:])
+        else:
+            _log.warning("  [hpa] %s %s/%s: %s", who, a.kind, a.name, note)
     for mp in plan.metrics:
         text = (f"  [hpa] {who} {mp.autoscaler_kind}/{mp.autoscaler_name} {mp.resource}: "
                 f"target {mp.old_target}% -> {mp.new_target}% ({mp.detail})")
@@ -708,7 +718,9 @@ def _apply_hpa(
                        "status": "hpa-not-applied"})
         else:
             _log.info(text, extra={"namespace": rec.namespace, "workload": rec.target_name})
-    return new_payload, plan.section(), plan.metrics
+    anchor = plan.anchor_annotation()
+    return (new_payload, plan.section(), plan.metrics,
+            {_hpa.HPA_ANCHOR_ANNOTATION: anchor} if anchor else {})
 
 
 def fetch_oom_floors(
@@ -2170,6 +2182,8 @@ def _render_cr_doc(e: WebhookEntry, prev_doc: dict | None = None) -> dict:
                 # Written by ArgoCD on the live object, never meaningful in
                 # git; carrying it would make another Application claim the CR.
                 continue
+            if k == _hpa.HPA_ANCHOR_ANNOTATION:
+                continue  # owned by the HPA step — set below from the entry
             if _is_oom_annotation(k):
                 # Owned by the OOM logic — handled below via
                 # e.oom_annotations. Skip here to drop legacy CSV keys
@@ -2182,6 +2196,7 @@ def _render_cr_doc(e: WebhookEntry, prev_doc: dict | None = None) -> dict:
     # prev state already, so this is the canonical post-merge view.
     if e.oom_annotations:
         annotations.update(e.oom_annotations)
+    annotations.update(e.hpa_annotations or {})
 
     # Change audit: refreshed only when the container resources differ from
     # the previously committed doc, so a no-op sync renders identical bytes.
@@ -2356,6 +2371,7 @@ def _direct_apply_body(e: WebhookEntry, live: dict | None) -> dict:
         if k in live_anns
     }
     annotations.update(e.oom_annotations or {})
+    annotations.update(e.hpa_annotations or {})
     _stamp_change_audit(
         annotations, e.containers,
         [{"name": n, **v} for n, v in ((live or {}).get("containers") or {}).items()],
@@ -2403,7 +2419,8 @@ def _direct_unchanged(body: dict, live: dict | None) -> bool:
         return False
     # A tool-owned OOM annotation the new state drops (e.g. oomFloorReset)
     # still needs an apply so server-side apply removes it.
-    if any((_is_oom_annotation(k) or k.startswith(OOM_INVESTIGATION_PREFIX)) and k not in want
+    if any((_is_oom_annotation(k) or k.startswith(OOM_INVESTIGATION_PREFIX)
+            or k == _hpa.HPA_ANCHOR_ANNOTATION) and k not in want
            for k in live_anns):
         return False
     if (live.get("labels") or {}).get(MANAGED_BY_LABEL) != MANAGED_BY_VALUE:

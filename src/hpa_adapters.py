@@ -17,8 +17,9 @@ Adapters are opt-in by id (`config.hpaAdapters`), nothing is assumed about the
 cluster, and one whose CRD is absent is skipped without error. Add another
 scaler by defining a `ScalerAdapter` and listing it in `ADAPTERS`.
 
-`patch_ops` returns plain `(op, path, value)` tuples so this module stays free
-of the webhook's types; `src/webhook_hpa.py` wraps them.
+`patch_ops` returns plain `(op, path, value, metric_key, current_percent)`
+tuples so this module stays free of the webhook's types; `src/webhook_hpa.py`
+wraps them and records the pre-patch value of each metric.
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ from typing import Callable
 
 from src.hpa import (
     AVERAGE_VALUE, UTILIZATION, Autoscaler, HpaMetric, HPA_KIND, _int_or_none, _RESOURCES,
+    metric_key,
 )
 
 
@@ -40,7 +42,8 @@ class ScalerAdapter:
     plural: str
     parse: Callable[[dict, "dict | None"], "Autoscaler | None"]
     owns_hpa: Callable[[dict], "str | None"]       # HPA -> name of the owning object, or None
-    patch_ops: Callable[[dict, object], list]      # (object, HpaOverride) -> [(op, path, value)]
+    # (object, HpaOverride) -> [(op, path, value, metric_key, current_percent | None)]
+    patch_ops: Callable[[dict, object], list]
 
 
 # --------------------------------------------------------------------------- #
@@ -113,11 +116,13 @@ def _keda_patch_ops(obj: dict, override) -> list[tuple]:
             continue
         value = str(want.average_utilization)
         md = (trig or {}).get("metadata")
+        key = metric_key(resource, container)
+        now = _int_or_none(current)
         if md is None:
-            ops.append(("add", f"/spec/triggers/{idx}/metadata", {"value": value}))
+            ops.append(("add", f"/spec/triggers/{idx}/metadata", {"value": value}, key, now))
         else:
             ops.append(("replace" if "value" in md else "add",
-                        f"/spec/triggers/{idx}/metadata/value", value))
+                        f"/spec/triggers/{idx}/metadata/value", value, key, now))
     return ops
 
 

@@ -13167,6 +13167,11 @@ def section_hpa_config() -> None:
     _check("[default] hpaTargetMax = 90", rc.hpa_target_max, 90)
     _check("[default] hpaSkipScaledResources = false", rc.hpa_skip_scaled_resources, False)
     _check("[default] hpaScalePointHeadroom = 0.2", rc.hpa_scale_point_headroom, 0.2)
+    _check("[default] hpaTargetDeadband = 2", rc.hpa_target_deadband, 2)
+    _check("[config] hpaTargetDeadband from the ConfigMap",
+           ResourceConfig.from_dict({"hpaTargetDeadband": "3"}).hpa_target_deadband, 3)
+    with patch.dict(os.environ, {"HPA_TARGET_DEADBAND": "0"}):
+        _check("[env] HPA_TARGET_DEADBAND", ResourceConfig.from_env().hpa_target_deadband, 0)
 
     parsed = ResourceConfig.from_dict({
         "hpaMode": "preserve", "hpaTargetMin": "40", "hpaTargetMax": 85,
@@ -13190,7 +13195,7 @@ def section_hpa_config() -> None:
     _check("[env] HPA_SCALE_POINT_HEADROOM", e.hpa_scale_point_headroom, 0.5)
 
     for key in ("hpaMode", "hpaTargetMin", "hpaTargetMax", "hpaSkipScaledResources",
-                "hpaScalePointHeadroom"):
+                "hpaScalePointHeadroom", "hpaTargetDeadband"):
         _check(f"[known] {key} is a known annotation key", key in KNOWN_KEYS, True)
 
     eff = resolve_for_workload(
@@ -13210,6 +13215,7 @@ def section_hpa_config() -> None:
             P + "hpaTargetMin": "abc",
             P + "hpaTargetMax": "0",
             P + "hpaScalePointHeadroom": "-0.1",
+            P + "hpaTargetDeadband": "-1",
             P + "hpaSkipScaledResources": "maybe",
         }, scope="workload", source="ns/wl")
     _check("[annotation] every malformed HPA annotation is dropped", got, {})
@@ -13242,6 +13248,8 @@ def section_hpa_config() -> None:
            _rejected(hpa_mode="adjust", hpa_target_min=95, hpa_target_max=60), True)
     _check("[validate] hpaTargetMin < 1 rejected", _rejected(hpa_mode="adjust", hpa_target_min=0), True)
     _check("[validate] hpaTargetMax > 100 rejected", _rejected(hpa_mode="adjust", hpa_target_max=150), True)
+    _check("[validate] negative hpaTargetDeadband rejected",
+           _rejected(hpa_mode="adjust", hpa_target_deadband=-1), True)
     _check("[validate] negative hpaScalePointHeadroom rejected",
            _rejected(hpa_mode="adjust", hpa_scale_point_headroom=-0.5), True)
     _check("[validate] hpaMode ignore with odd bounds is fine (bounds unused)",
@@ -13362,6 +13370,13 @@ def section_hpa_discovery() -> None:
     _check("[hpa] external-only HPA has no cpu/memory metrics", (ext.metrics, ext.has_other_metrics),
            ([], True))
 
+    withsrc = _hpa_obj()
+    withsrc["metadata"]["annotations"] = {"kube-resource-updater.io/hpa-source": '{"cpu":{"src":70,"set":88}}'}
+    _check("[hpa] the webhook's source annotation is read off the object",
+           H.parse_hpa(withsrc).source_targets, {"cpu": {"src": 70, "set": 88}})
+    withsrc["metadata"]["annotations"] = {"kube-resource-updater.io/hpa-source": "nope"}
+    _check("[hpa] a corrupt source annotation reads as none", H.parse_hpa(withsrc).source_targets, {})
+
     sat = H.parse_hpa(_hpa_obj(max_r=5, current=5))
     _check("[hpa] currentReplicas == maxReplicas is saturated", sat.saturated, True)
     _check("[hpa] below maxReplicas is not saturated",
@@ -13461,7 +13476,8 @@ def section_hpa_discovery() -> None:
         id="fleet", kind="FleetScaler", api_version="scale.example.com/v1", group="scale.example.com",
         version="v1", plural="fleetscalers", parse=_fake_parse,
         owns_hpa=lambda h: None,
-        patch_ops=lambda obj, ov: [("replace", "/spec/cpuTarget", ov.metrics[0].average_utilization)])
+        patch_ops=lambda obj, ov: [("replace", "/spec/cpuTarget", ov.metrics[0].average_utilization,
+                                    "cpu", obj["spec"]["cpuTarget"])])
     api = _hpa_api()
     real = api.list_namespaced_custom_object.side_effect
 
@@ -13496,14 +13512,16 @@ def _hc(name, base=None, new=None, usage=None):
 
 
 def _hpa_plan(mode="adjust", containers=None, metrics=None, saturated=False, rc=None,
-              cr_hpa=None, oom_memory_up=False, **cfg):
+              cr_hpa=None, oom_memory_up=False, anchors=None, source_targets=None, **cfg):
     from src import hpa as H
     metrics = metrics if metrics is not None else [H.HpaMetric("cpu", "Utilization", 70)]
     a = H.Autoscaler(kind="HorizontalPodAutoscaler", name="web", namespace="acme",
                      target_kind="Deployment", target_name="web", metrics=metrics,
-                     min_replicas=2, max_replicas=10, current_replicas=10 if saturated else 3)
+                     min_replicas=2, max_replicas=10, current_replicas=10 if saturated else 3,
+                     source_targets=source_targets or {})
     rc = rc or _hpa_cfg(mode=mode, **cfg)
-    return H.plan_autoscaler(a, containers, rc, cr_hpa=cr_hpa, oom_memory_up=oom_memory_up), rc
+    return H.plan_autoscaler(a, containers, rc, cr_hpa=cr_hpa, anchors=anchors,
+                             oom_memory_up=oom_memory_up), rc
 
 
 def section_hpa_planning() -> None:
@@ -13527,8 +13545,9 @@ def section_hpa_planning() -> None:
            plan.section(),
            {"ref": {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "name": "web"},
             "metrics": [{"resource": "cpu", "averageUtilization": 88}]})
-    _check("[adjust] the log text shows the math",
-           "round(1000m x 70% / 800m)" in m.detail and "scale point 700m -> 704m" in m.detail, True)
+    _check("[adjust] the log text shows the math and the anchor",
+           "round(700m x 100 / 800m)" in m.detail and "anchored at 1000m x 70%" in m.detail
+           and "scale point 700m -> 704m" in m.detail, True)
     _check("[adjust] a changed target needs the autoscaler object changed", m.needs_autoscaler_change, True)
 
     plan, _ = _hpa_plan(containers=[_hc("app", 1000, 1000, 500)])
@@ -13693,19 +13712,114 @@ def section_hpa_planning() -> None:
                         metrics=[H.HpaMetric("cpu", "AverageValue", None)])
     _check("[skip] AverageValue resources are held too", plan.requests, {"app": {"cpu": 1000}})
 
-    # ── CR baseline ─────────────────────────────────────────────────────
-    plan, _ = _hpa_plan(containers=[_hc("app", 800, 800, 500)],
-                        cr_hpa={"ref": {"kind": "HorizontalPodAutoscaler", "name": "web"},
-                                "metrics": [{"resource": "cpu", "averageUtilization": 88}]})
+    # ── anchor: every target derives from the scale point, not the last target ──
+    cr88 = {"ref": {"kind": "HorizontalPodAutoscaler", "name": "web"},
+            "metrics": [{"resource": "cpu", "averageUtilization": 88}]}
+    anchor = {"ref": "HorizontalPodAutoscaler/web", "m": {"cpu": {"sp": 70000, "src": 70}}}
+    plan, _ = _hpa_plan(containers=[_hc("app", 800, 800, 500)], cr_hpa=cr88, anchors=anchor)
     m = plan.metrics[0]
-    _check("[cr-baseline] the CR's target (not the possibly un-reapplied live one) is the baseline",
+    _check("[anchor] the CR's target is what is in effect; the anchor decides the new one",
            (m.old_target, m.new_target, m.live_target, m.branch), (88, 88, 70, "unchanged"))
-    _check("[cr-baseline] ...and the autoscaler object is flagged as needing the change",
+    _check("[anchor] ...and the autoscaler object is flagged as needing the change",
            m.needs_autoscaler_change, True)
+    _check("[anchor] the plan re-emits the anchor unchanged (nothing re-derived)",
+           plan.anchor_annotation(),
+           '{"m":{"cpu":{"sp":70000,"src":70}},"ref":"HorizontalPodAutoscaler/web"}')
+    plan, _ = _hpa_plan(containers=[_hc("app", 800, 800, 500)], cr_hpa=cr88)
+    _check("[anchor] no anchor yet: the autoscaler's own target x the current request is taken",
+           (plan.metrics[0].anchor_sp, plan.metrics[0].new_target, plan.metrics[0].reanchored),
+           (800 * 70, 70, True))
+    plan, _ = _hpa_plan(containers=[_hc("app", 800, 800, 500)], cr_hpa={
+        "ref": {"kind": "HorizontalPodAutoscaler", "name": "someone-else"},
+        "metrics": [{"resource": "cpu", "averageUtilization": 88}]}, anchors=anchor)
+    _check("[anchor] a CR section for another autoscaler is ignored", plan.metrics[0].old_target, 70)
+    other = {"ref": "ScaledObject/web", "m": {"cpu": {"sp": 99999, "src": 70}}}
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 1000, 500)], anchors=other)
+    _check("[anchor] an anchor recorded for another autoscaler (identity change) is not reused",
+           (plan.metrics[0].anchor_sp, plan.metrics[0].reanchored), (70000, True))
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 2000, 500)], anchors=anchor)
+    _check("[anchor] a request GROWTH lowers the target against the anchor (35% -> bounded at 50%)",
+           (plan.metrics[0].new_target, plan.metrics[0].branch), (50, "bounded"))
+    _check("[anchor] anchors for metrics the autoscaler dropped are discarded",
+           _hpa_plan(containers=[_hc("app", 1000, 1000, 500)], anchors=anchor,
+                     metrics=[H.HpaMetric("memory", "AverageValue", None)])[0].anchor_annotation(), None)
+
+    # ── operator edits are respected (re-anchor) ─────────────────────────
+    with _LogCapture("src.hpa") as _c:
+        plan, _ = _hpa_plan(containers=[_hc("app", 800, 800, 500)],
+                            metrics=[H.HpaMetric("cpu", "Utilization", 60)], cr_hpa=cr88, anchors=anchor)
+    m = plan.metrics[0]
+    _check("[operator] the autoscaler's own target changed (70 -> 60): re-anchor on 60% x the current request",
+           (m.anchor_sp, m.src, m.reanchored, m.new_target), (800 * 60, 60, True, 60))
+    _check("[operator] ...the old CR target is not kept; the operator's value wins",
+           (m.old_target, m.branch), (60, "unchanged"))
+    _check("[operator] the re-anchor is reported at INFO",
+           any(n.startswith("INFO") and "re-anchoring" in n for n in plan.notes), True)
+    webhook_on = {"cpu": {"src": 70, "set": 88}}
     plan, _ = _hpa_plan(containers=[_hc("app", 800, 800, 500)],
-                        cr_hpa={"ref": {"kind": "HorizontalPodAutoscaler", "name": "someone-else"},
-                                "metrics": [{"resource": "cpu", "averageUtilization": 88}]})
-    _check("[cr-baseline] a CR section for another autoscaler is ignored", plan.metrics[0].old_target, 70)
+                        metrics=[H.HpaMetric("cpu", "Utilization", 88)], cr_hpa=cr88,
+                        anchors=anchor, source_targets=webhook_on)
+    _check("[operator] webhook on: the live 88% is its own patch, the recorded source (70) is the autoscaler's own",
+           (plan.metrics[0].src, plan.metrics[0].reanchored, plan.metrics[0].new_target), (70, False, 88))
+    plan, _ = _hpa_plan(containers=[_hc("app", 800, 800, 500)],
+                        metrics=[H.HpaMetric("cpu", "Utilization", 88)], cr_hpa=cr88,
+                        anchors=anchor, source_targets={"cpu": {"src": 60, "set": 88}})
+    _check("[operator] webhook on: the manifest now says 60 -> re-anchor on 60 (recorded at the patch)",
+           (plan.metrics[0].src, plan.metrics[0].reanchored, plan.metrics[0].new_target), (60, True, 60))
+    plan, _ = _hpa_plan(containers=[_hc("app", 800, 800, 500)],
+                        metrics=[H.HpaMetric("cpu", "Utilization", 75)], cr_hpa=cr88,
+                        anchors=anchor, source_targets=webhook_on)
+    _check("[operator] webhook on, live value is neither the recorded write nor the anchor's source: "
+           "somebody edited the object -> their value is the source",
+           (plan.metrics[0].src, plan.metrics[0].reanchored), (75, True))
+
+    # ── deadband ────────────────────────────────────────────────────────
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 990, 500)])
+    m = plan.metrics[0]
+    _check("[deadband] 71% recomputed vs 70% in effect: inside the 2-point deadband, target kept",
+           (m.new_target, m.branch, plan.section()["metrics"][0]["averageUtilization"]), (70, "unchanged"
+           , 70))
+    _check("[deadband] ...the anchor is untouched, so it cannot accumulate", plan.anchors["cpu"]["sp"], 70000)
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 980, 500)])
+    _check("[deadband] 71.4 -> 71%: still inside (1 point)", plan.metrics[0].new_target, 70)
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 970, 500)])
+    _check("[deadband] 72% is 2 points away: written", plan.metrics[0].new_target, 72)
+    plan, _ = _hpa_plan(containers=[_hc("app", 1000, 990, 500)], target_deadband=0)
+    _check("[deadband] hpaTargetDeadband 0 follows every change", plan.metrics[0].new_target, 71)
+
+    # ── drift / ratchet over many noisy syncs ───────────────────────────
+    import random as _random
+    rng = _random.Random(7)
+    rc_sim = _hpa_cfg(mode="adjust", target_min=20, target_max=100)
+    req, cr, ann = 1000, None, None
+    worst, targets, grown = 0.0, [], []
+    for i in range(60):
+        want = rng.randint(600, 1400)
+        cs = [_hc("app", req, want, 500)]
+        a = H.Autoscaler(kind="HorizontalPodAutoscaler", name="web", namespace="acme",
+                         target_kind="Deployment", target_name="web",
+                         metrics=[H.HpaMetric("cpu", "Utilization", 50)], min_replicas=2,
+                         max_replicas=10, current_replicas=3)     # webhook off: the HPA keeps its 50
+        plan = H.plan_autoscaler(a, cs, rc_sim, cr_hpa=cr, anchors=H.parse_anchor(
+            {H.HPA_ANCHOR_ANNOTATION: ann} if ann else None))
+        m = plan.metrics[0]
+        req, cr, ann = m.new_request, plan.section(), plan.anchor_annotation()
+        worst = max(worst, abs(req * m.new_target - 50 * 1000) / (50 * 1000))
+        targets.append((req, m.new_target))
+    _check("[drift] 60 noisy syncs from a 50% start: the scale point never leaves the anchor by more "
+           "than the deadband + rounding (<= 8%; the previous-target rebasing drifted 31%)", worst <= 0.08, True)
+    same = {t for r, t in targets if r == 1000}
+    _check("[ratchet] the same request always maps to the same target (no memory of the path)",
+           len(same) <= 1 or max(same) - min(same) <= 2, True)
+    for r in (500, 1000, 2000):
+        a = H.Autoscaler(kind="HorizontalPodAutoscaler", name="web", namespace="acme",
+                         target_kind="Deployment", target_name="web",
+                         metrics=[H.HpaMetric("cpu", "Utilization", 50)])
+        pl = H.plan_autoscaler(a, [_hc("app", r, r, 400)], rc_sim, anchors=H.parse_anchor(
+            {H.HPA_ANCHOR_ANNOTATION: ann}))
+        grown.append(abs(pl.metrics[0].anchor_sp - 50 * 1000))
+    _check("[ratchet] the anchor itself never moves while the autoscaler's own target is unchanged",
+           grown, [0, 0, 0])
 
     # ── finalize: hard invariants move the request ──────────────────────
     cs = [_hc("app", 1000, 800, 500)]
@@ -13722,8 +13836,8 @@ def section_hpa_planning() -> None:
            (m.new_request, m.new_target, m.branch), (500, 90, "bounded"))
 
     # ── pure helpers ────────────────────────────────────────────────────
-    _check("[math] needed_target rounds half up (87.5 -> 88)", H.needed_target(1000, 70, 800), 88)
-    _check("[math] needed_target (1000, 70, 1000) is the same target", H.needed_target(1000, 70, 1000), 70)
+    _check("[math] needed_target rounds half up (87.5 -> 88)", H.needed_target(1000 * 70, 800), 88)
+    _check("[math] same request, same target", H.needed_target(1000 * 70, 1000), 70)
 
 
 def _hpa_entries(*, containers, prom_by_container, hpa_lookup, state=None, mode="adjust",
@@ -13785,6 +13899,7 @@ def section_hpa_writeback() -> None:
     carries, the invariants it must not break, the MR text and the logs."""
     _section("HPA-aware — write-back (pipeline order, CR spec.hpa, MR, logs)")
 
+    import json as _json_mod
     from src import hpa as H
     from src.workload import ContainerRecommendation as _CRec
     from src.writeback_webhook import (
@@ -13915,6 +14030,8 @@ def section_hpa_writeback() -> None:
 
     live = {"containers": {"app": {"requests": {"cpu": "800m", "memory": "256Mi"},
                                    "limits": {"cpu": "2", "memory": "512Mi"}}},
+            "annotations": {"kube-resource-updater.io/hpa-anchor":
+                            '{"m":{"cpu":{"sp":70000,"src":70}},"ref":"HorizontalPodAutoscaler/web"}'},
             "hpa": {"ref": {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
                             "name": "web"},
                     "metrics": [{"resource": "cpu", "averageUtilization": 88}]}}
@@ -13924,6 +14041,18 @@ def section_hpa_writeback() -> None:
     _check("[baseline] the live CR's request AND target are the baseline: a steady sync keeps 88%",
            (entries[0].hpa["metrics"][0]["averageUtilization"], entries[0].hpa_report[0].old_target),
            (88, 88))
+
+    anchor_ann = _json_mod.loads(entries[0].hpa_annotations["kube-resource-updater.io/hpa-anchor"])
+    _check("[anchor] the entry carries the anchor as a CR annotation (scale point + the source it came from)",
+           anchor_ann, {"m": {"cpu": {"sp": 70000, "src": 70}}, "ref": "HorizontalPodAutoscaler/web"})
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(800, 500, 1600)},
+        hpa_lookup=_hpa_lookup(_autoscaler()))
+    _check("[anchor] first sight: anchored on the HPA's own target x what pods run (1000m x 70%)",
+           _json_mod.loads(entries[0].hpa_annotations["kube-resource-updater.io/hpa-anchor"])["m"]["cpu"],
+           {"sp": 70000, "src": 70})
+    entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(800)}, hpa_lookup={})
+    _check("[anchor] no autoscaler: no anchor annotation", entries[0].hpa_annotations, {})
 
     # ── multi-container ─────────────────────────────────────────────────
     two = [_CRec(container_name="app", template_resources=_tmpl("600m")),
@@ -14008,7 +14137,7 @@ def section_hpa_writeback() -> None:
             hpa_lookup=_hpa_lookup(_autoscaler()), webhook=False)
     _check("[log] the log line shows old/new target and the scale-point math",
            all(t in cap.text for t in ("acme/web", "HorizontalPodAutoscaler/web", "70%", "88%",
-                                       "round(1000m x 70% / 800m)", "scale point 700m -> 704m")), True)
+                                       "anchored at 1000m x 70%", "scale point 700m -> 704m")), True)
     _check("[log] a target that must change while HPA mutation is off is called out",
            "webhook.hpa.enabled" in cap.text, True)
     with _LogCapture("src.writeback_webhook") as cap2:
@@ -14022,7 +14151,7 @@ def section_hpa_writeback() -> None:
     desc_on = _mr_description([e_on], {}, "overrides")
     _check("[mr] an HPA section lists the autoscaler with old -> new target and the math",
            all(t in desc_off for t in ("## HPA targets", "HorizontalPodAutoscaler/web", "70% -> 88%",
-                                       "round(1000m x 70% / 800m)")), True)
+                                       "anchored at 1000m x 70%")), True)
     _check("[mr] mutation off: the description says the target is NOT applied automatically",
            "NOT applied" in desc_off and "webhook.hpa.enabled" in desc_off, True)
     _check("[mr] mutation on: the description says it is applied at admission",
@@ -14038,6 +14167,14 @@ def section_hpa_writeback() -> None:
     # ── rendering: git and direct ───────────────────────────────────────
     doc = _render_cr_doc(e_on, None)
     _check("[render] gitops CR doc carries spec.hpa", doc["spec"]["hpa"], e_on.hpa)
+    _check("[render] ...and the anchor annotation",
+           doc["metadata"]["annotations"]["kube-resource-updater.io/hpa-anchor"],
+           e_on.hpa_annotations["kube-resource-updater.io/hpa-anchor"])
+    stale = _render_cr_doc(plain, {"metadata": {"annotations": {
+        "kube-resource-updater.io/hpa-anchor": "{}", "team": "x"}}})
+    _check("[render] a stale anchor on the previous doc is dropped when the entry has none; others kept",
+           stale["metadata"]["annotations"].get("kube-resource-updater.io/hpa-anchor", "GONE"), "GONE")
+    _check("[render] operator annotations survive", stale["metadata"]["annotations"]["team"], "x")
     plain_doc = _render_cr_doc(plain, None)
     _check("[render] no spec.hpa key when there is nothing to carry", "hpa" in plain_doc["spec"], False)
     body = _direct_apply_body(e_on, None)
@@ -14055,6 +14192,17 @@ def section_hpa_writeback() -> None:
     body_plain = _direct_apply_body(plain, None)
     live_plain = {**live_cr, "containers": {"app": dict(plain.containers[0])},
                   "annotations": dict(body_plain["metadata"]["annotations"])}
+    _check("[direct] the apply body carries the anchor",
+           body["metadata"]["annotations"]["kube-resource-updater.io/hpa-anchor"],
+           e_on.hpa_annotations["kube-resource-updater.io/hpa-anchor"])
+    _check("[direct] a live anchor the new state drops is removed by an apply",
+           _direct_unchanged(body_plain := _direct_apply_body(plain, None), {
+               "containers": {"app": dict(plain.containers[0])},
+               "selector": dict(plain.selector_labels),
+               "labels": {"app.kubernetes.io/managed-by": "kube-resource-updater"},
+               "annotations": {**body_plain["metadata"]["annotations"],
+                               "kube-resource-updater.io/hpa-anchor": "{}"},
+               "managed_fields": []}), False)
     _check("[direct] a live spec.hpa the new state drops is removed by an apply",
            _direct_unchanged(body_plain, {**live_plain, "hpa": e_on.hpa}), False)
     _check("[direct] no hpa on either side: unchanged",
@@ -14281,7 +14429,34 @@ def section_hpa_webhook() -> None:
     _check("[patch] existing annotations are kept", patched["metadata"]["annotations"]["team"], "x")
     bare = _apply_jsonpatch(_hpa_v2(), patches_to_jsonpatch(build_hpa_patches(_hpa_v2(), hpa_cr, "acme/web")))
     _check("[patch] an HPA with no annotations at all gets the whole map atomically",
-           bare["metadata"]["annotations"], {"kube-resource-updater.applied-from": "acme/web"})
+           bare["metadata"]["annotations"],
+           {"kube-resource-updater.applied-from": "acme/web",
+            "kube-resource-updater.io/hpa-source": '{"cpu":{"set":88,"src":70}}'})
+    _check("[source] the value the object carried before the patch is recorded (manifest / operator value)",
+           _json.loads(patched["metadata"]["annotations"]["kube-resource-updater.io/hpa-source"]),
+           {"cpu": {"set": 88, "src": 70}})
+    touched = _hpa_v2(metrics=[{"type": "Resource", "resource": {"name": "cpu", "target": {
+        "type": "Utilization", "averageUtilization": 88}}}],
+        annotations={"kube-resource-updater.io/hpa-source": '{"cpu":{"set":88,"src":70}}'})
+    new_cr = _parse(_cr_doc_with_hpa(metrics=[{"resource": "cpu", "averageUtilization": 85}])).hpa
+    touched_p = _apply_jsonpatch(touched, patches_to_jsonpatch(build_hpa_patches(touched, new_cr, "acme/web")))
+    _check("[source] a re-admission of the webhook's own earlier value keeps the recorded source (70), "
+           "records the new write",
+           _json.loads(touched_p["metadata"]["annotations"]["kube-resource-updater.io/hpa-source"]),
+           {"cpu": {"set": 85, "src": 70}})
+    edited = _hpa_v2(metrics=[{"type": "Resource", "resource": {"name": "cpu", "target": {
+        "type": "Utilization", "averageUtilization": 60}}}],
+        annotations={"kube-resource-updater.io/hpa-source": '{"cpu":{"set":88,"src":70}}'})
+    edited_p = _apply_jsonpatch(edited, patches_to_jsonpatch(build_hpa_patches(edited, hpa_cr, "acme/web")))
+    _check("[source] an incoming value that is not the webhook's own (manifest change / operator edit) becomes "
+           "the new source",
+           _json.loads(edited_p["metadata"]["annotations"]["kube-resource-updater.io/hpa-source"]),
+           {"cpu": {"set": 88, "src": 60}})
+    junk = _hpa_v2(annotations={"kube-resource-updater.io/hpa-source": "{not json"})
+    junk_p = _apply_jsonpatch(junk, patches_to_jsonpatch(build_hpa_patches(junk, hpa_cr, "acme/web")))
+    _check("[source] a corrupt annotation is replaced, not fatal",
+           _json.loads(junk_p["metadata"]["annotations"]["kube-resource-updater.io/hpa-source"]),
+           {"cpu": {"set": 88, "src": 70}})
     same = _hpa_v2(metrics=[{"type": "Resource", "resource": {"name": "cpu", "target": {
         "type": "Utilization", "averageUtilization": 88}}}])
     _check("[patch] already at the target: no patch at all (idempotent, no annotation churn)",
@@ -14328,6 +14503,9 @@ def section_hpa_webhook() -> None:
            ops[0], {"op": "replace", "path": "/spec/triggers/0/metadata/value", "value": "88"})
     _check("[keda] the patch applies cleanly",
            _apply_jsonpatch(so, ops)["spec"]["triggers"][0]["metadata"]["value"], "88")
+    _check("[keda] the pre-patch trigger value is recorded as the source too",
+           _json.loads(_apply_jsonpatch(so, ops)["metadata"]["annotations"]
+                       ["kube-resource-updater.io/hpa-source"]), {"cpu": {"set": 88, "src": 70}})
     mixed = _scaled_obj(triggers=[
         {"type": "kafka", "metadata": {"topic": "t", "value": "5"}},
         {"type": "memory", "metricType": "Utilization", "metadata": {"value": "70"}},
@@ -14597,6 +14775,9 @@ def section_hpa_chart() -> None:
     _check("[validate] ...but not under hpaMode ignore (bounds unused; same as the runtime check)", rc_ok, 0)
     _check("[validate] hpaTargetMax > 100 fails the render when on",
            _fails("config.hpaMode=adjust,config.hpaTargetMax=150", "hpaTargetMax"), True)
+    _check("[values] hpaTargetDeadband defaults to 2", str(cfg.get("hpaTargetDeadband")), "2")
+    _check("[validate] negative hpaTargetDeadband fails the render when on",
+           _fails("config.hpaMode=adjust,config.hpaTargetDeadband=-1", "hpaTargetDeadband"), True)
     _check("[validate] negative hpaScalePointHeadroom fails the render when on",
            _fails("config.hpaMode=adjust,config.hpaScalePointHeadroom=-1", "hpaScalePointHeadroom"), True)
     _check("[validate] an unknown adapter id fails the render",

@@ -184,6 +184,9 @@ class ResourceConfig:
     # When the needed target is out of bounds, the scale point may drop only
     # while it stays at least this fraction above observed usage.
     hpa_scale_point_headroom: float = 0.2
+    # A recomputed target within this many points of the one in effect is not
+    # written (the scale point is anchored, so skipping never accumulates).
+    hpa_target_deadband: int = 2
 
     @property
     def effective_cpu_request_margin(self) -> float:
@@ -262,6 +265,7 @@ class ResourceConfig:
             hpa_target_max=_int_bound(d.get("hpaTargetMax", 90), default=90, field="hpaTargetMax"),
             hpa_skip_scaled_resources=_bool(d.get("hpaSkipScaledResources", False)),
             hpa_scale_point_headroom=float(d.get("hpaScalePointHeadroom", 0.2)),
+            hpa_target_deadband=_int_bound(d.get("hpaTargetDeadband", 2), default=2, field="hpaTargetDeadband"),
         )
 
     @classmethod
@@ -306,6 +310,7 @@ class ResourceConfig:
             hpa_target_max=int(os.environ.get("HPA_TARGET_MAX", "90")),
             hpa_skip_scaled_resources=os.environ.get("HPA_SKIP_SCALED_RESOURCES", "false").lower() in ("1", "true", "yes"),
             hpa_scale_point_headroom=float(os.environ.get("HPA_SCALE_POINT_HEADROOM", "0.2")),
+            hpa_target_deadband=int(os.environ.get("HPA_TARGET_DEADBAND", "2")),
         )
 
 

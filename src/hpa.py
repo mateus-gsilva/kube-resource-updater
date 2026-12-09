@@ -87,6 +87,11 @@ def config_errors(rc, adapter_ids=()) -> list[str]:
             f"config.hpaScalePointHeadroom = {rc.hpa_scale_point_headroom} is negative — "
             f"use 0 for no headroom"
         )
+    if rc.hpa_target_deadband < 0:
+        errors.append(
+            f"config.hpaTargetDeadband = {rc.hpa_target_deadband} is negative — use 0 to "
+            f"always follow the recomputed target"
+        )
     return errors
 
 
@@ -100,6 +105,47 @@ HPA_API_VERSION = "autoscaling/v2"
 UTILIZATION = "Utilization"
 AVERAGE_VALUE = "AverageValue"
 _RESOURCES = ("cpu", "memory")
+
+# On the ResourceOverride: the scale point each Utilization metric is derived
+# from (see `plan_autoscaler`).
+HPA_ANCHOR_ANNOTATION = "kube-resource-updater.io/hpa-anchor"
+# On the autoscaler object, stamped by the webhook when it patches a target:
+# the value the object carried before — the manifest's / the operator's own.
+HPA_SOURCE_ANNOTATION = "kube-resource-updater.io/hpa-source"
+
+
+def metric_key(resource: str, container: "str | None" = None) -> str:
+    """Stable string key of a metric: `cpu`, or `cpu/app` when container-scoped."""
+    return f"{resource}/{container}" if container else resource
+
+
+def parse_source_targets(annotations: "dict | None") -> dict[str, dict]:
+    """`{metric_key: {"src": manifest/operator target, "set": what the webhook
+    wrote}}` from the webhook's source annotation (tolerant)."""
+    import json
+    try:
+        raw = json.loads((annotations or {}).get(HPA_SOURCE_ANNOTATION) or "{}")
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): v for k, v in raw.items()
+            if isinstance(v, dict) and isinstance(v.get("src"), int) and isinstance(v.get("set"), int)}
+
+
+def parse_anchor(annotations: "dict | None") -> dict:
+    """The CR's anchor annotation: `{"ref": "Kind/name", "m": {key: {"sp", "src"}}}`,
+    or `{}` when absent / malformed."""
+    import json
+    try:
+        raw = json.loads((annotations or {}).get(HPA_ANCHOR_ANNOTATION) or "{}")
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(raw, dict) or not isinstance(raw.get("m"), dict):
+        return {}
+    m = {k: v for k, v in raw["m"].items()
+         if isinstance(v, dict) and isinstance(v.get("sp"), int) and isinstance(v.get("src"), int)}
+    return {"ref": str(raw.get("ref") or ""), "m": m}
 
 
 @dataclass(frozen=True)
@@ -132,6 +178,9 @@ class Autoscaler:
     # the target is adjusted on the owner's own object (via an adapter), or
     # not at all.
     owner: tuple[str, str] | None = None
+    # What the webhook recorded when it patched a target (`metric_key` ->
+    # {"src": the manifest's / operator's own value, "set": what it wrote}).
+    source_targets: dict = field(default_factory=dict)
 
     @property
     def saturated(self) -> bool:
@@ -198,6 +247,7 @@ def parse_hpa(obj: dict) -> Autoscaler | None:
         max_replicas=_int_or_none(spec.get("maxReplicas")),
         current_replicas=_int_or_none(status.get("currentReplicas")),
         owner=owner,
+        source_targets=parse_source_targets(meta.get("annotations")),
     )
 
 
@@ -271,6 +321,7 @@ def discover_autoscalers(
                 name = (obj.get("metadata") or {}).get("name")
                 a = ad.parse(obj, generated.get((ad.id, name)))
                 if a is not None:
+                    a.source_targets = parse_source_targets((obj.get("metadata") or {}).get("annotations"))
                     found.append(a)
         for a in found:
             a.namespace = a.namespace or ns
@@ -337,9 +388,17 @@ class MetricPlan:
     usage: int | None = None
     saturated: bool = False
     from_cr: bool = False
+    # The anchor: scale point as `request x percent` (so `/100` = base units)
+    # and the autoscaler's own target it was derived from. Every target is
+    # derived from it, never from the previous (rounded) target.
+    anchor_sp: int = 0
+    src: int = 0
+    reanchored: bool = False
 
     @property
     def old_scale_point(self) -> float:
+        if self.anchor_sp:
+            return self.anchor_sp / 100
         return self.old_request * self.old_target / 100
 
     @property
@@ -360,6 +419,16 @@ class HpaPlan:
     requests: dict = field(default_factory=dict)
     metrics: list[MetricPlan] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    # `metric_key` -> {"sp", "src"} for the anchor annotation.
+    anchors: dict = field(default_factory=dict)
+
+    def anchor_annotation(self) -> "str | None":
+        """Value of the CR's `kube-resource-updater.io/hpa-anchor` annotation."""
+        import json
+        if not self.anchors:
+            return None
+        return json.dumps({"ref": f"{self.autoscaler.kind}/{self.autoscaler.name}", "m": self.anchors},
+                          separators=(",", ":"), sort_keys=True)
 
     def section(self) -> dict | None:
         """The CR's `spec.hpa` block, or None when there is nothing to carry."""
@@ -381,50 +450,54 @@ def _rhu(num: int, den: int) -> int:
     return (2 * num + den) // (2 * den)
 
 
-def needed_target(p0: int, t0: int, p1: int) -> int:
-    """The target that keeps the scale point: round(p0 x t0 / p1)."""
-    return _rhu(p0 * t0, p1)
+def needed_target(sp: int, p1: int) -> int:
+    """The target that keeps the scale point `sp` (= request x percent): round(sp / p1)."""
+    return _rhu(sp, p1)
 
 
-def target_for(p0: int, t0: int, p1: int, *, mode: str, tmin: int, tmax: int,
-               saturated: bool) -> tuple[int, str]:
+def target_for(sp: int, t0: int, p0: int, p1: int, *, mode: str, tmin: int, tmax: int,
+               saturated: bool, deadband: int = 0) -> tuple[int, str]:
     """`(target, branch)` for a final pod-level request `p1`.
 
-    Bounds are widened to include the current target `t0`: a target the
-    operator already runs outside [tmin, tmax] is never pulled in just
-    because the tool recalculated it.
+    `sp` is the anchored scale point, `t0` the target in effect now, `p0` the
+    request the pods run with now. Bounds are widened to include `t0`: a
+    target the operator already runs outside [tmin, tmax] is never pulled in
+    just because the tool recalculated it. A change smaller than `deadband`
+    points keeps `t0` (the anchor is unaffected, so nothing ratchets).
     """
     lo, hi = min(tmin, t0), max(tmax, t0)
     if mode == PRESERVE_UNLESS and saturated and p1 > p0:
         return t0, "saturated-increase"
-    needed = needed_target(p0, t0, p1)
+    needed = needed_target(sp, p1)
     if lo <= needed <= hi:
-        return needed, ("unchanged" if needed == t0 else "adjusted")
+        if needed == t0 or abs(needed - t0) < deadband:
+            return t0, "unchanged"
+        return needed, "adjusted"
     return (hi if needed > hi else lo), "bounded"
 
 
-def _decide_request(mode, p0, t0, p1, usage, saturated, tmin, tmax, headroom,
+def _decide_request(mode, sp, t0, p0, p1, usage, saturated, tmin, tmax, headroom,
                     oom_memory_up) -> tuple[int, str]:
     """The pod-level request to use, and what (if anything) moved it."""
     lo, hi = min(tmin, t0), max(tmax, t0)
     if mode in (PRESERVE, PRESERVE_UNLESS):
         if mode == PRESERVE_UNLESS and saturated and p1 > p0:
             return p1, ""
-        s2 = 2 * p0 * t0
-        p_min = s2 // (2 * hi + 1) + 1          # smallest p with round(s/p) <= hi
-        p_max = s2 // (2 * lo - 1)              # largest  p with round(s/p) >= lo
+        s2 = 2 * sp
+        p_min = s2 // (2 * hi + 1) + 1          # smallest p with round(sp/p) <= hi
+        p_max = s2 // (2 * lo - 1)              # largest  p with round(sp/p) >= lo
         if p1 < p_min:
             return p_min, "clamped"
         if p1 > p_max and not oom_memory_up:
             return p_max, "clamped"
         return p1, ""
     if mode == ADJUST:
-        needed = needed_target(p0, t0, p1)
+        needed = needed_target(sp, p1)
         if needed > hi or needed < lo:
             bound = hi if needed > hi else lo
             # Idle-HPA rule: the target sits at the nearest bound, and the
             # scale point may drop only while it stays above observed usage.
-            if usage is not None and bound * p1 < t0 * p0:
+            if usage is not None and bound * p1 < sp:
                 min_req = -(-int(usage * (1 + headroom) * 100) // bound)
                 if p1 < min_req:
                     return max(p1, min(min_req, p0)), "raised-for-headroom"
@@ -483,6 +556,7 @@ def plan_autoscaler(
     rc,
     *,
     cr_hpa: dict | None = None,
+    anchors: dict | None = None,
     oom_memory_up: bool = False,
 ) -> HpaPlan:
     """Decide the new targets (and, in the `preserve` modes, clamped requests).
@@ -493,8 +567,21 @@ def plan_autoscaler(
     tool last decided; the object itself may not have been re-admitted yet).
     `oom_memory_up` exempts memory increases from the `preserve` clamp — an
     OOM-driven request growth cannot wait.
+
+    Targets are derived from an **anchor** per metric (`anchors`, parsed from
+    the CR's annotation): the scale point `request x source target` taken the
+    first time the tool saw the autoscaler. It never changes while the
+    autoscaler's own (manifest / operator) target is unchanged, so the
+    rounding of one sync's target is not carried into the next and the scale
+    point cannot drift or ratchet. When that own target differs from the
+    anchor's — an operator edited it — the anchor is rebuilt from the
+    operator's target and the pod's current request. With the webhook on, the
+    live object holds the patched value; the value the webhook recorded
+    before patching (`Autoscaler.source_targets`) is the operator's.
     """
     plan = HpaPlan(autoscaler=a)
+    ref_id = f"{a.kind}/{a.name}"
+    prior = (anchors or {}).get("m") or {} if (anchors or {}).get("ref") == ref_id else {}
     cur = {c.name: dict(c.new) for c in containers}
     cr_targets: dict[tuple[str, str | None], int] = {}
     if cr_hpa and (cr_hpa.get("ref") or {}).get("kind") == a.kind \
@@ -503,6 +590,17 @@ def plan_autoscaler(
             t = _int_or_none(e.get("averageUtilization"))
             if t:
                 cr_targets[(e.get("resource"), e.get("container") or None)] = t
+
+    def _source(m: HpaMetric) -> int:
+        """The autoscaler's own target: the manifest's / the operator's."""
+        k = metric_key(m.resource, m.container)
+        rec = a.source_targets.get(k)
+        # The live value is the webhook's own patch when it equals what the
+        # webhook recorded writing; then the recorded pre-patch value is the
+        # real source. Any other live value is somebody's own edit.
+        if rec is not None and m.target == rec["set"]:
+            return rec["src"]
+        return m.target
 
     for m in a.metrics:
         key = (m.resource, m.container)
@@ -525,6 +623,8 @@ def plan_autoscaler(
                     r, m.container, a.kind, a.name, t0, t0, m.target, held, held, "skipped",
                     "held", "hpaSkipScaledResources: request not rightsized",
                     emit=key in cr_targets, from_cr=key in cr_targets))
+                if key in cr_targets and metric_key(r, m.container) in prior:
+                    plan.anchors[metric_key(r, m.container)] = prior[metric_key(r, m.container)]
             continue
 
         scoped, why = _scope_sums(containers, cur, m)
@@ -538,20 +638,33 @@ def plan_autoscaler(
                         m.resource, m.container, a.kind, a.name, cr_targets[key],
                         cr_targets[key], m.target, 0, 0, "unusable", detail=why,
                         from_cr=True))
+                    if metric_key(m.resource, m.container) in prior:
+                        plan.anchors[metric_key(m.resource, m.container)] = \
+                            prior[metric_key(m.resource, m.container)]
             continue
         managed, fixed, p0, usage, scope = scoped
 
         if m.kind != UTILIZATION or m.target is None:
             continue
 
-        t0 = cr_targets.get(key, m.target)
+        mkey = metric_key(r, m.container)
+        src = _source(m)
+        anch = prior.get(mkey)
+        if anch and anch["src"] == src:
+            sp, t0, reanchored = anch["sp"], cr_targets.get(key, src), False
+        else:
+            sp, t0, reanchored = p0 * src, src, True
+            if anch:
+                plan.notes.append(
+                    f"INFO {r} target was changed from {anch['src']}% to {src}% on the autoscaler "
+                    f"itself — re-anchoring the scale point on {src}% x the current request")
         p1 = fixed + sum(cur[c][r] for c in managed)
         if p1 <= 0:
             plan.notes.append(f"{r} {UTILIZATION} target not adjusted: the recommended request is zero")
             continue
         exempt = oom_memory_up and r == "memory"
         new_p1, action = _decide_request(
-            rc.hpa_mode, p0, t0, p1, usage, a.saturated, rc.hpa_target_min,
+            rc.hpa_mode, sp, t0, p0, p1, usage, a.saturated, rc.hpa_target_min,
             rc.hpa_target_max, rc.hpa_scale_point_headroom, exempt)
         if new_p1 != p1 and managed and _spread(cur, managed, r, fixed, new_p1):
             for c in managed:
@@ -560,11 +673,13 @@ def plan_autoscaler(
         elif new_p1 != p1:
             action = ""  # nothing could be moved (no managed container)
         target, branch = target_for(
-            p0, t0, p1, mode=rc.hpa_mode, tmin=rc.hpa_target_min, tmax=rc.hpa_target_max,
-            saturated=a.saturated)
+            sp, t0, p0, p1, mode=rc.hpa_mode, tmin=rc.hpa_target_min, tmax=rc.hpa_target_max,
+            saturated=a.saturated, deadband=rc.hpa_target_deadband)
         plan.metrics.append(MetricPlan(
             r, m.container, a.kind, a.name, t0, target, m.target, p0, p1, branch, action,
-            scope=scope, usage=usage, saturated=a.saturated, from_cr=key in cr_targets))
+            scope=scope, usage=usage, saturated=a.saturated, from_cr=key in cr_targets,
+            anchor_sp=sp, src=src, reanchored=reanchored))
+        plan.anchors[mkey] = {"sp": sp, "src": src}
         _describe(plan.metrics[-1], rc)
     return plan
 
@@ -591,8 +706,9 @@ def finalize_plan(plan: HpaPlan, containers: list[ContainerState], final: dict, 
             mp.request_action = "moved-by-bounds"
         mp.new_request = total
         mp.new_target, mp.branch = target_for(
-            mp.old_request, mp.old_target, total, mode=rc.hpa_mode, tmin=rc.hpa_target_min,
-            tmax=rc.hpa_target_max, saturated=mp.saturated)
+            mp.anchor_sp, mp.old_target, mp.old_request, total, mode=rc.hpa_mode,
+            tmin=rc.hpa_target_min, tmax=rc.hpa_target_max, saturated=mp.saturated,
+            deadband=rc.hpa_target_deadband)
         _describe(mp, rc)
 
 
@@ -611,15 +727,19 @@ def _describe(mp: MetricPlan, rc) -> None:
             f"{_fmt_qty(mp.resource, round(mp.new_scale_point, 1))}")
     if mp.branch == "unchanged":
         why = "target unchanged"
+        needed = needed_target(mp.anchor_sp, mp.new_request) if mp.anchor_sp else mp.new_target
+        if needed != mp.new_target:
+            why += f" (recomputed {needed}%, within the {rc.hpa_target_deadband}-point deadband)"
     elif mp.branch == "adjusted":
         why = (f"target {mp.old_target}% -> {mp.new_target}% keeps the scale point "
-               f"(round({_fmt_qty(mp.resource, mp.old_request)} x {mp.old_target}% / "
-               f"{_fmt_qty(mp.resource, mp.new_request)}))")
+               f"(round({_fmt_qty(mp.resource, mp.anchor_sp / 100)} x 100 / "
+               f"{_fmt_qty(mp.resource, mp.new_request)}); anchored at "
+               f"{_fmt_qty(mp.resource, mp.old_request)} x {mp.src}%)")
     elif mp.branch == "saturated-increase":
         why = (f"HPA is saturated at maxReplicas: target kept at {mp.old_target}%, "
                f"the larger request raises the scale point")
     elif mp.branch == "bounded":
-        needed = needed_target(mp.old_request, mp.old_target, mp.new_request)
+        needed = needed_target(mp.anchor_sp, mp.new_request)
         why = (f"needed target {needed}% is outside [{rc.hpa_target_min}, {rc.hpa_target_max}]: "
                f"target set to the nearest bound {mp.new_target}%, scale point moves")
         if mp.usage is not None:
