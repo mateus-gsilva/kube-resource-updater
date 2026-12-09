@@ -1819,8 +1819,11 @@ def _change_passes(new_v: str, old_v: str, is_cpu: bool, rc) -> bool:
     delta = abs(new_n - old_n)
     if delta == 0:
         return False
-    # Round away float noise (e.g. 9.999999 %) so the boundary is exact.
-    pct = round(delta * 100.0 / old_n, 9) if old_n > 0 else float("inf")
+    # Percent of the LARGER of the two values: symmetric, so a move and its
+    # reverse are judged alike (relative-to-old lets 100→110 pass at 10% but
+    # holds 110→100 at 9.1%, ratcheting values up). Always within (0, 100].
+    # Rounded to drop float noise (9.999999 %) so the boundary is exact.
+    pct = round(delta * 100.0 / max(old_n, new_n), 9)
     return round(delta, 9) >= unit_thr and pct >= pct_thr
 
 

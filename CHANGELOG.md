@@ -10,7 +10,8 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 `minMemoryChangeMi`, `minMemoryChangePercent`).** A deadband against noisy
 MRs: a workload's `ResourceOverride` changes only when, for at least one
 container, a CPU request/limit moves by at least the unit **and** the percent
-threshold, or a memory request/limit does (inclusive, either direction);
+threshold, or a memory request/limit does (inclusive; the percent is of the
+larger of the live and new values, so a move and its reverse count alike);
 otherwise every container keeps its live values. Always written: a workload's
 first CR, a container or field added or removed, OOM-driven memory growth.
 Measured on the value the sync wants before `maxChangePercent`, so a cap

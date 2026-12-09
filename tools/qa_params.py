@@ -12955,15 +12955,25 @@ def section_apply_thresholds() -> None:
     live = _live(app=cur)
     _set(cpu_m=10, cpu_pct=10, mem_mi=64, mem_pct=10)
 
-    out = _build({"app": _prom(110, 1024, 400, 2048)}, state=live)
-    _check("[boundary] cpu +10m / +10% exactly at both thresholds → written",
-           out["app"]["requests"]["cpu"], "110m")
-    out = _build({"app": _prom(109, 1024, 400, 2048)}, state=live)
-    _check("[boundary] cpu +9m / +9% just under → live values kept",
+    # Percent = |new - old| / max(old, new): symmetric, so a move and its
+    # reverse are judged the same (no ratchet).
+    live90 = _live(app=({"cpu": "90m", "memory": "1Gi"}, {"cpu": "400m", "memory": "2Gi"}))
+    out = _build({"app": _prom(100, 1024, 400, 2048)}, state=live90)
+    _check("[boundary] 90m→100m: +10m and exactly 10% of max(old,new) → written",
            out["app"]["requests"]["cpu"], "100m")
     out = _build({"app": _prom(90, 1024, 400, 2048)}, state=live)
-    _check("[boundary] a decrease is measured the same way (-10m / -10% → written)",
+    _check("[boundary] 100m→90m: the reverse move is also exactly 10% → written",
            out["app"]["requests"]["cpu"], "90m")
+    out = _build({"app": _prom(109, 1024, 400, 2048)}, state=live)
+    _check("[boundary] cpu +9m just under → live values kept",
+           out["app"]["requests"]["cpu"], "100m")
+    out = _build({"app": _prom(110, 1024, 400, 2048)}, state=live)
+    _check("[symmetric] 100m→110m is 9.09% of 110 → held",
+           out["app"]["requests"]["cpu"], "100m")
+    live110 = _live(app=({"cpu": "110m", "memory": "1Gi"}, {"cpu": "400m", "memory": "2Gi"}))
+    out = _build({"app": _prom(100, 1024, 400, 2048)}, state=live110)
+    _check("[symmetric] 110m→100m is judged the same way → held (no upward ratchet)",
+           out["app"]["requests"]["cpu"], "110m")
 
     big = _live(app=({"cpu": "1000m", "memory": "1Gi"}, {"cpu": "4000m", "memory": "2Gi"}))
     out = _build({"app": _prom(1050, 1024, 4000, 2048)}, state=big)

@@ -1081,9 +1081,9 @@ Held workloads keep the values already committed to their `ResourceOverride`; th
 | `cooldownHours` | `COOLDOWN_HOURS` | `0` | A workload whose CR `last-changed` is younger than N hours keeps its current values (Prometheus is not queried for it); a fresh OOM still bumps memory on top. In gitops mode `last-changed` is the render time, not the merge time. Per-workload override. |
 | `emitCpuLimits` | `EMIT_CPU_LIMITS` | `true` | `false` never writes `limits.cpu` and drops one an existing CR carries on the next sync. The webhook replaces each patched container's `limits` with the CR's, so the pod ends up with no CPU limit (one from the workload spec is removed too) — keep `true` where a ResourceQuota requires `limits.cpu`. Per-workload override. |
 | `minCpuChangeM` | `MIN_CPU_CHANGE_M` | `0` | CPU apply threshold in millicores. See [Apply thresholds](#apply-thresholds). Per-workload override. |
-| `minCpuChangePercent` | `MIN_CPU_CHANGE_PERCENT` | `0` | CPU apply threshold in percent of the live value. Per-workload override. |
+| `minCpuChangePercent` | `MIN_CPU_CHANGE_PERCENT` | `0` | CPU apply threshold in percent of max(live, new), 0–100. Per-workload override. |
 | `minMemoryChangeMi` | `MIN_MEMORY_CHANGE_MI` | `0` | Memory apply threshold in MiB. Per-workload override. |
-| `minMemoryChangePercent` | `MIN_MEMORY_CHANGE_PERCENT` | `0` | Memory apply threshold in percent of the live value. Per-workload override. |
+| `minMemoryChangePercent` | `MIN_MEMORY_CHANGE_PERCENT` | `0` | Memory apply threshold in percent of max(live, new), 0–100. Per-workload override. |
 | `cronjob.suspend` (chart) | — | `false` | Kill switch: suspends the sync CronJob; the webhook keeps applying existing CRs. |
 
 #### Apply thresholds
@@ -1092,15 +1092,18 @@ A deadband against noisy MRs: a workload's `ResourceOverride` changes only
 when, for at least one container, a CPU request or limit moves by at least
 `minCpuChangeM` **and** `minCpuChangePercent`, or a memory request or limit
 moves by at least `minMemoryChangeMi` **and** `minMemoryChangePercent`. Both
-comparisons are inclusive (a move exactly at a threshold is written) and count
-increases and decreases alike; the percent is relative to the live CR value.
+comparisons are inclusive (a move exactly at a threshold is written). The
+percent is `|new − live| / max(new, live)`, so a move and its reverse are
+judged alike (90m → 100m and 100m → 90m are both 10%); measuring against the
+live value alone would let 100m → 110m (10%) pass while 110m → 100m (9.1%) is
+held, so values could go up but not come back down. It is always at most 100%.
 When no container passes, every container keeps its live values. One passing
 container writes the whole workload, small moves of its siblings included.
 
 - **Off by default.** All four at `0` keeps the previous behaviour. A resource
   whose two thresholds are both `0` is not gated (any move of it writes); set
-  only the unit or only the percent to gate on one of them. A starting point
-  similar to commercial rightsizers: `10m` / `10%` and `64Mi` / `10%`.
+  only the unit or only the percent to gate on one of them. A reasonable
+  starting point: `10m` / `10%` and `64Mi` / `10%`.
 - **Always written:** the first CR of a workload (no live CR), a container or
   a field added or removed (including `limits.cpu` dropped by
   `emitCpuLimits: false`), and OOM-driven memory growth: a fresh bump that

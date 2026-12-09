@@ -177,9 +177,9 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`. Every
 | `config.maxChangePercent` | Max % a value may move per sync vs its current value (0 = disabled) | `0` |
 | `config.cooldownHours` | Minimum hours between non-OOM changes of one workload (0 = disabled) | `0` |
 | `config.minCpuChangeM` | Minimum CPU change in millicores worth writing (0 = no unit threshold) | `0` |
-| `config.minCpuChangePercent` | Minimum CPU change in percent of the current value worth writing (0 = no percent threshold) | `0` |
+| `config.minCpuChangePercent` | Minimum CPU change in percent of max(current, new) worth writing (0 = no percent threshold, at most 100) | `0` |
 | `config.minMemoryChangeMi` | Minimum memory change in MiB worth writing (0 = no unit threshold) | `0` |
-| `config.minMemoryChangePercent` | Minimum memory change in percent of the current value worth writing (0 = no percent threshold) | `0` |
+| `config.minMemoryChangePercent` | Minimum memory change in percent of max(current, new) worth writing (0 = no percent threshold, at most 100) | `0` |
 | `config.oomDetectionEnabled` | Detect OOMKilled and bump memory at sync time | `true` |
 | `config.oomBumpFactor` | Multiplier on the limit at OOM time (1.5 = +50% headroom). Bumped value also stamped as the CR's `oom-floor` annotation. | `1.5` |
 | `config.oomFloorEnabled` | Make OOM bumps sticky via `oom-floor.<container>` annotation | `true` |

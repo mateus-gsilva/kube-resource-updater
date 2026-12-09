@@ -264,11 +264,11 @@ config:
   ## Per-workload override: `kube-resource-updater.minCpuChangeM: "20"`.
   ## @param config.minCpuChangeM Minimum CPU change in millicores worth writing (0 = no unit threshold)
   minCpuChangeM: "0"
-  ## @param config.minCpuChangePercent Minimum CPU change in percent of the current value worth writing (0 = no percent threshold)
+  ## @param config.minCpuChangePercent Minimum CPU change in percent of max(current, new) worth writing (0 = no percent threshold, at most 100)
   minCpuChangePercent: "0"
   ## @param config.minMemoryChangeMi Minimum memory change in MiB worth writing (0 = no unit threshold)
   minMemoryChangeMi: "0"
-  ## @param config.minMemoryChangePercent Minimum memory change in percent of the current value worth writing (0 = no percent threshold)
+  ## @param config.minMemoryChangePercent Minimum memory change in percent of max(current, new) worth writing (0 = no percent threshold, at most 100)
   minMemoryChangePercent: "0"
 
   ## OOM-aware. Detects `OOMKilled` events on opted-in
