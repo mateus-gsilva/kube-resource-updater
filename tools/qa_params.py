@@ -146,6 +146,7 @@ Run:
 #   section_review_fix_8_sanity_query_and_retry    Review fix 8 — sanity query default + preflight retry/backoff
 #   section_limit_policy_with_apply_thresholds     Integration — limit policy x apply thresholds x ceilings x isolation x preflight
 #   section_chart_createmr_bool_forms              chart — createMr credential gate parses booleans like the sync
+#   section_observability                          Observability (tools/qa_observability.py — bridged)
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13880,7 +13881,7 @@ def section_namespace_selection() -> None:
     _check("[webhook] cmd_webhook builds the policy from the same Config",
            "NamespacePolicy.from_config" in inspect.getsource(_main.cmd_webhook), True)
     _check("[sync] cmd_sync discovers through the same policy",
-           "NamespacePolicy.from_config" in inspect.getsource(_main.cmd_sync), True)
+           "NamespacePolicy.from_config" in inspect.getsource(_main._cmd_sync), True)
 
     # ── Chart: ConfigMap carries the lists; schema validates them ───────
     helm = shutil.which("helm")
@@ -14826,7 +14827,7 @@ def section_prometheus_auth_headers() -> None:
         _check("[tenant-guard] sync preflight returns 0 with data", _main._prometheus_preflight(cfg), 0)
     import inspect as _inspect
     _check("[tenant-guard] cmd_sync runs the preflight",
-           "_prometheus_preflight(" in _inspect.getsource(_main.cmd_sync), True)
+           "_prometheus_preflight(" in _inspect.getsource(_main._cmd_sync), True)
 
     # ── config: map + env (Secret-sourced) ───────────────────────────────
     def _load(cm: str, env: dict) -> "_Config":
@@ -16491,6 +16492,15 @@ def section_chart_createmr_bool_forms() -> None:
     _check("[createMr] 'yes' with a token renders", r.returncode, 0)
 
 
+def section_observability() -> None:
+    """Bridges tools/qa_observability.py (metrics, traces, decision records,
+    explain, dashboard) into the single canonical entrypoint. Its PASS/FAIL
+    lines print inline; the failure count folds into this suite's counter."""
+    import qa_observability as _qo
+    n = _qo.run()
+    _check("[observability] tools/qa_observability.py suite green", n, 0)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -16895,6 +16905,7 @@ def main() -> int:
     section_review_fix_8_sanity_query_and_retry()
     section_limit_policy_with_apply_thresholds()
     section_chart_createmr_bool_forms()
+    section_observability()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

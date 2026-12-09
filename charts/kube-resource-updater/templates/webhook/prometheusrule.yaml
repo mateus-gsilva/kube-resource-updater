@@ -40,6 +40,10 @@ metadata:
     {{- with .Values.webhook.metrics.prometheusRule.labels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+  {{- with .Values.webhook.metrics.prometheusRule.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   groups:
     - name: kube-resource-updater.webhook

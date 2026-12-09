@@ -33,7 +33,9 @@ from typing import TYPE_CHECKING
 from ruamel.yaml import YAML, YAMLError
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
+from src import decisions as _decisions
 from src import log as _log_module
+from src import runstats as _runstats
 from src.health import NOT_HELD, assess_container
 from src.limit_policy import (
     COMPUTE as _LP_COMPUTE,
@@ -348,15 +350,16 @@ def write_back_webhook_all(
         scope = PruneScope(keep=set(scope.keep),
                            blocked_namespaces=set(scope.blocked_namespaces) | failed_queries,
                            unreadable_namespaces=set(scope.unreadable_namespaces))
-        return _apply_direct(
-            entries,
-            state_lookup=oom_state_lookup or {},
-            global_dry_run=dry_run,
-            custom_objects_api=custom_objects_api,
-            core_v1_api=core_v1_api,
-            prune_scope=scope,
-            adopt_foreign=adopt_foreign_crs,
-        )
+        with _runstats.writeback("direct") as wb:
+            return wb.result(_apply_direct(
+                entries,
+                state_lookup=oom_state_lookup or {},
+                global_dry_run=dry_run,
+                custom_objects_api=custom_objects_api,
+                core_v1_api=core_v1_api,
+                prune_scope=scope,
+                adopt_foreign=adopt_foreign_crs,
+            ))
 
     # A namespace whose live CRs could not be read has no baseline (cooldown,
     # growOnly / shrinkOnly, change cap): its committed file is left exactly
@@ -392,26 +395,95 @@ def write_back_webhook_all(
     repo_url = cr_writeback.repo_url
     branch = cr_writeback.branch or "main"
 
-    results = _commit_repo(
-        repo_url=repo_url,
-        branch=branch,
-        path=cr_writeback.path,
-        entries=write_entries,
-        provider=provider,
-        git_author_name=git_author_name,
-        git_author_email=git_author_email,
-        mr_config=mr_config,
-        auto_rollout_by_namespace=auto_rollout_by_namespace,
-        held_report=held_report,
-        preserve_entries=dry_entries,
-        untouched_namespaces=unreadable,
-    )
+    with _runstats.writeback("gitops") as wb:
+        results = wb.result(_commit_repo(
+            repo_url=repo_url,
+            branch=branch,
+            path=cr_writeback.path,
+            entries=write_entries,
+            provider=provider,
+            git_author_name=git_author_name,
+            git_author_email=git_author_email,
+            mr_config=mr_config,
+            auto_rollout_by_namespace=auto_rollout_by_namespace,
+            held_report=held_report,
+            preserve_entries=dry_entries,
+            untouched_namespaces=unreadable,
+        ))
     return results or None
 
 
 # --------------------------------------------------------------------------- #
 # Build phase (no I/O)                                                         #
 # --------------------------------------------------------------------------- #
+
+def cr_name_collisions(recs) -> set[tuple[str, str]]:
+    """`(namespace, target_name)` pairs shared by workloads of different kinds.
+
+    Kubernetes lets a Deployment and a StatefulSet share a name; both write the
+    same ResourceOverride kind, so each gets a kind-prefixed CR name. Shared by
+    the sync and `explain` so they can never disagree on which CR is whose.
+    """
+    seen: dict[tuple[str, str], list[str]] = {}
+    for rec in recs:
+        seen.setdefault((rec.namespace, rec.target_name), []).append(rec.target_kind)
+    out: set[tuple[str, str]] = set()
+    for key, kinds in seen.items():
+        if len(kinds) > 1:
+            out.add(key)
+            ns, name = key
+            _log.warning(
+                "[cr-name-collision] %s: two workloads share name %r (%s) — "
+                "CR names will be disambiguated with kind prefix "
+                "(e.g. 'deployment-%s', 'statefulset-%s'). Operators with "
+                "selectors hardcoded against the bare CR name will need to "
+                "update. To avoid the prefix, rename one workload.",
+                ns, name, " + ".join(sorted(kinds)), name, name,
+            )
+    return out
+
+
+def cr_name_for(rec, collisions: set[tuple[str, str]]) -> str:
+    """The ResourceOverride name the sync writes for `rec` (bare, or `<kind>-<name>` on a collision)."""
+    if (rec.namespace, rec.target_name) in collisions:
+        return f"{rec.target_kind.lower()}-{rec.target_name}"
+    return rec.target_name
+
+
+CR_NAME_MAX = 63   # RFC 1123 label limit; longer names are skipped (`cr_name_too_long`)
+
+
+@dataclass(frozen=True)
+class WorkloadPolicy:
+    """The per-workload flags `cmd_sync` hands to `_build_entries`."""
+    oom_eligible: bool
+    oom_floor_enabled: bool
+    oom_floor_reset: bool
+    health_gate_enabled: bool
+
+
+def resolve_workload_policy(cfg, ns_annotations, wl_annotations) -> WorkloadPolicy:
+    """Resolve the OOM / health-gate flags through helm < namespace < workload.
+
+    The single definition used by `cmd_sync` and `explain`. With cluster-wide
+    OOM detection off the sync builds no OOM lookups at all, and `_build_entries`
+    then falls back to its own defaults (eligible, floors sticky, no reset);
+    those defaults are reproduced here so `explain` sees the same thing.
+    """
+    from src.overrides import (
+        is_health_gate_enabled, is_oom_detection_enabled, is_oom_floor_enabled,
+        is_oom_floor_reset_requested,
+    )
+    health = is_health_gate_enabled(cfg.resource.health_gate_enabled, ns_annotations, wl_annotations)
+    if not cfg.resource.oom_detection_enabled:
+        return WorkloadPolicy(True, True, False, health)
+    return WorkloadPolicy(
+        oom_eligible=is_oom_detection_enabled(True, ns_annotations, wl_annotations),
+        oom_floor_enabled=is_oom_floor_enabled(cfg.resource.oom_floor_enabled, ns_annotations, wl_annotations),
+        oom_floor_reset=is_oom_floor_reset_requested(ns_annotations, wl_annotations),
+        health_gate_enabled=health,
+    )
+
 
 def _build_entries(
     workloads_with_configs: list[tuple[WorkloadRecommendation, Config]],
@@ -458,31 +530,12 @@ def _build_entries(
     # so the non-collision case (99%+ of installs) keeps the bare
     # workload-name as `cr_name` and only the affected pair gets
     # disambiguated with a kind prefix.
-    collision_keys: set[tuple[str, str]] = set()
-    _seen_by_workload: dict[tuple[str, str], list[str]] = {}
-    for rec, _ in workloads_with_configs:
-        key = (rec.namespace, rec.target_name)
-        _seen_by_workload.setdefault(key, []).append(rec.target_kind)
-    for key, kinds in _seen_by_workload.items():
-        if len(kinds) > 1:
-            collision_keys.add(key)
-            ns, name = key
-            _log.warning(
-                "[cr-name-collision] %s: two workloads share name %r (%s) — "
-                "CR names will be disambiguated with kind prefix "
-                "(e.g. 'deployment-%s', 'statefulset-%s'). Operators with "
-                "selectors hardcoded against the bare CR name will need to "
-                "update. To avoid the prefix, rename one workload.",
-                ns, name, " + ".join(sorted(kinds)), name, name,
-            )
+    collision_keys = cr_name_collisions([rec for rec, _ in workloads_with_configs])
 
     for rec, cfg in workloads_with_configs:
+        _runstats.begin_workload(rec)
         wl_key = (rec.namespace, rec.target_name)
-        cr_name = (
-            f"{rec.target_kind.lower()}-{rec.target_name}"
-            if wl_key in collision_keys
-            else rec.target_name
-        )
+        cr_name = cr_name_for(rec, collision_keys)
         # k8s name limit is 63 chars per RFC 1123.
         # Without a guard, `kubectl apply -f <cr.yaml>` rejects the CR
         # with "invalid metadata.name: must be no more than 63
@@ -491,7 +544,7 @@ def _build_entries(
         # 53+ char names. Skip with a clear warning so the operator
         # sees the issue (instead of ArgoCD reporting a per-sync CR
         # apply failure with the same message every reconcile loop).
-        if len(cr_name) > 63:
+        if len(cr_name) > CR_NAME_MAX:
             _log.warning(
                 "[cr-name-too-long] %s/%s: derived CR name %r is %d chars, "
                 "exceeds k8s 63-char limit. Workload skipped — rename the %s "
@@ -500,6 +553,7 @@ def _build_entries(
                 rec.namespace, rec.target_name, cr_name, len(cr_name),
                 rec.target_kind.lower(), rec.target_name,
             )
+            _runstats.skip_workload("cr_name_too_long")
             continue
         # The oom_state_lookup is keyed by (ns, cr_name) — since fetch_oom_state
         # reads CR names from apiserver, we need to look up using THE SAME
@@ -571,6 +625,7 @@ def _build_entries(
             # (resolver merged helm < ns < workload).
             dry_run=cfg.dry_run,
         ))
+    _runstats.end_scopes()
     return out, held_report
 
 
@@ -1108,6 +1163,7 @@ def _build_containers_payload(
                 "on the workload, lowest in the override chain).",
                 rec.namespace, rec.target_name, name, min_v, name, max_v,
             )
+            _runstats.skip_workload("bounds_conflict")
             return [], {}, {}
 
     kept, dropped = _filter_skipped_containers(rec)
@@ -1132,6 +1188,7 @@ def _build_containers_payload(
             "use the skip annotation explicitly.",
             rec.namespace, rec.target_name, ", ".join(dropped),
         )
+        _runstats.skip_workload("all_containers_skipped")
 
     prior_floor: dict[str, int] = (oom_state or {}).get("floor") or {}
     prior_last_event: dict[str, str] = (oom_state or {}).get("last_event") or {}
@@ -1190,7 +1247,11 @@ def _build_containers_payload(
     held: dict[str, str] = {}
     # (container, wanted values, oom_driven) for the apply-threshold step.
     threshold_rows: list[tuple[str, dict, bool]] = []
+    drs: list = []
     for c in kept:
+        dr = _decisions.begin(rec, c, cfg, live=prev_res_lookup.get(c.container_name),
+                              oom_state=oom_state)
+        drs.append(dr)
         cooled = prev_res_lookup.get(c.container_name) if in_cooldown else None
         # ── (0) Sample-quality gates ──────────────────────────────────────
         # Runs BEFORE the value queries. A percentile computed from a
@@ -1206,6 +1267,8 @@ def _build_containers_payload(
             if health_gate_enabled and cfg.prometheus_url and not cooled
             else NOT_HELD
         )
+        if health_gate_enabled and cfg.prometheus_url and not cooled:
+            dr.verdict(verdict)
         if cooled:
             # Cooldown: start from the values pods run with today. Steps
             # (2)-(5) still run, so a fresh OOM bumps memory on top.
@@ -1213,6 +1276,7 @@ def _build_containers_payload(
                 "requests": dict(cooled.get("requests") or {}),
                 "limits": dict(cooled.get("limits") or {}),
             }
+            dr.source("cooldown", res)
         elif verdict.held:
             held[c.container_name] = verdict.detail
             # PRESERVE, don't prune. Dropping the container here (and with
@@ -1240,6 +1304,7 @@ def _build_containers_payload(
                            "container": c.container_name, "status": "held",
                            "reason": verdict.reason},
                 )
+                dr.omit("health_hold_no_committed_cr")
                 continue
             _log.warning(
                 "  [health-hold] %s/%s/%s: %s — recommendation NOT recomputed; "
@@ -1266,10 +1331,13 @@ def _build_containers_payload(
                 "requests": dict(preserved.get("requests") or {}),
                 "limits": dict(preserved.get("limits") or {}),
             }
+            dr.source("health_hold", res)
         else:
             # Prometheus values are passed as scalar overrides to _build_container_resources;
             # any of them being None means "fall back to multipliers/VPA target".
             prom = _query_prom_values(c, rec, cfg.prometheus_url, rc) if cfg.prometheus_url else None
+            if prom:
+                dr.prometheus(prom)
 
             res = _build_container_resources(
                 c, bounds,
@@ -1288,6 +1356,7 @@ def _build_containers_payload(
                 stored = prior_last_event.get(c.container_name, "")
                 fresh_oom = oom_eligible and ev is not None and ev.finished_at > stored
                 if not fresh_oom:
+                    dr.omit("no_prometheus_data")
                     continue
                 cpu_floor_m = max(bounds.min_cpu_request_m, rc.cold_start_cpu_floor_m)
                 cpu_cap_m = max(
@@ -1303,6 +1372,9 @@ def _build_containers_payload(
                     "requests": {"cpu": f"{cpu_floor_m}m", "memory": _fmt_memory(str(mem_req_b))},
                     "limits": {"cpu": f"{cpu_cap_m}m", "memory": _fmt_memory(str(mem_lim_b))},
                 }
+                dr.source("cold_start_oom", res)
+            else:
+                dr.source("prometheus" if prom else "target", res)
 
         # ── (1b) Limit policy — seed ──────────────────────────────────────
         # keepLimits / raiseLimitsIfNeeded decide the limit from the pod's
@@ -1414,11 +1486,22 @@ def _build_containers_payload(
                     res = _apply_oom_floor(res, oom_bump_target_bytes, rc.memory_limit_multiplier)
                     post_bump_lim_bytes = _parse_memory_bytes(res["limits"]["memory"])
 
+        if ev is not None:
+            dr.oom_event_seen(trap_limit_bytes=ev.trap_limit_bytes, finished_at=ev.finished_at,
+                              fresh=ev.finished_at > prior_last_event.get(c.container_name, ""))
+        dr.stage("oom_bump", res, evaluated=bool(oom_eligible and ev is not None),
+                 attempted=oom_bump_attempted,
+                 trap_limit_bytes=ev.trap_limit_bytes if ev is not None else None,
+                 target_bytes=oom_bump_target_bytes or None, factor=rc.oom_bump_factor)
+
         # ── (3) Sticky OOM floor from prior bumps ─────────────────────────
         if oom_floor_enabled:
             floor_bytes = prior_floor.get(c.container_name)
             if floor_bytes:
                 res = _apply_oom_floor(res, floor_bytes, rc.memory_limit_multiplier)
+
+        dr.stage("oom_floor", res, evaluated=bool(oom_floor_enabled and prior_floor.get(c.container_name)),
+                 floor_bytes=prior_floor.get(c.container_name) or None)
 
         # Memory limit an OOM bump / sticky floor imposed (0 = none). Used by
         # the limit-policy assert below so a kept limit still rises for it.
@@ -1455,6 +1538,9 @@ def _build_containers_payload(
         # not hold a large wanted change forever — the capped step goes out.
         res_wanted = res
 
+        dr.stage("grow_shrink", res, evaluated=bool((cfg.grow_only or cfg.shrink_only) and old_res),
+                 grow_only=cfg.grow_only, shrink_only=cfg.shrink_only)
+
         # ── (4b) Per-sync change cap vs the current baseline ──────────────
         # Baseline = live CR (what pods are admitted with), else the pod
         # template, else nothing to compare against. OOM-driven memory growth
@@ -1480,6 +1566,8 @@ def _build_containers_payload(
                         rc.max_change_percent, _res_brief(res_pre_cap), _res_brief(res),
                     )
 
+        dr.stage("max_change", res, evaluated=rc.max_change_percent > 0, percent=rc.max_change_percent)
+
         # ── (5) Final ceilings + floors pass ───────────────────────────────
         # Hard invariants always win. Step 1 applied the bounds to the
         # Prometheus values only; values carried over from the live CR
@@ -1492,6 +1580,7 @@ def _build_containers_payload(
         res, res_pre_lp, lp_passthrough, lp_notes = _finalize_resources(
             res, bounds=bounds, rc=rc, cpu_lp=cpu_lp, mem_lp=mem_lp,
             lp_live=lp_live, lp_template=lp_template, oom_limit_bytes=oom_limit_bytes,
+            on_stage=dr.stage,
         )
         if lp_managed:
             for note in lp_notes:
@@ -1528,6 +1617,8 @@ def _build_containers_payload(
             bump_took_effect = final_lim_bytes >= post_bump_lim_bytes and final_lim_bytes > prev_lim_bytes_pre_bump
 
             if bump_took_effect:
+                dr.oom_applied(from_bytes=prev_lim_bytes_pre_bump, to_bytes=final_lim_bytes,
+                               factor=rc.oom_bump_factor)
                 if oom_floor_enabled:
                     out_floor[c.container_name] = max(
                         prior_floor.get(c.container_name, 0), oom_bump_target_bytes,
@@ -1578,6 +1669,7 @@ def _build_containers_payload(
             lp_passthrough=lp_passthrough if lp_managed else None,
         )
         if entry is None:
+            dr.omit("empty_resources")
             continue
         payload.append(entry)
         if rc.apply_thresholds_enabled:
@@ -1695,6 +1787,7 @@ def _build_containers_payload(
             continue
         oom_annotations[investigation_annotation_key(container)] = "true"
 
+    _decisions.finalize(drs, payload)
     return payload, oom_annotations, held
 
 
@@ -1719,6 +1812,7 @@ def detect_oom_events(
     core_v1_api,
     namespaces: list[str],
     workload_keys: set[tuple[str, str]],
+    failed_namespaces: "set[str] | None" = None,
 ) -> dict[tuple[str, str, str], OomEvent]:
     """List pods in opted-in namespaces, scan `lastState.terminated`,
     and return the most-recent OOM per `(ns, workload, container)`.
@@ -1740,6 +1834,8 @@ def detect_oom_events(
             result = core_v1_api.list_namespaced_pod(ns)
         except ApiException as exc:
             _log.warning("[oom] failed to list pods in %s: %s — skipping ns", ns, exc)
+            if failed_namespaces is not None:
+                failed_namespaces.add(ns)
             continue
         for pod in result.items or []:
             workload_name = _resolve_workload_name_from_pod(pod)
@@ -1916,7 +2012,8 @@ def _emitted_resources(res: dict, emit_cpu_limits: bool,
 
 def _finalize_resources(res: dict, *, bounds, rc, cpu_lp: str, mem_lp: str,
                         lp_live: dict | None, lp_template: dict,
-                        oom_limit_bytes: int) -> tuple[dict, dict, set[str], list[str]]:
+                        oom_limit_bytes: int,
+                        on_stage=None) -> tuple[dict, dict, set[str], list[str]]:
     """The single tail every emitted value goes through, in this order:
 
       (5)  ceilings, then floors (floors win)
@@ -1926,14 +2023,21 @@ def _finalize_resources(res: dict, *, bounds, rc, cpu_lp: str, mem_lp: str,
       (5b) CPU-limit emission policy (`emitCpuLimits: false`)
 
     Used for the value written, the value the apply thresholds compare and the
-    value a threshold hold keeps, so the three cannot drift apart. Returns
-    `(res, res_before_limit_policy, passthrough, notes)`.
+    value a threshold hold keeps, so the three cannot drift apart. `on_stage`
+    (the decision record's `stage`) is told about each step of the written path
+    only. Returns `(res, res_before_limit_policy, passthrough, notes)`.
     """
+    def _note(name, value, **kw):
+        if on_stage is not None:
+            on_stage(name, value, **kw)
+
     res = _enforce_floors(_clamp_to_ceilings(res, bounds), bounds)
+    _note("floors_final", res)
     res_pre_lp = res
     passthrough: set[str] = set()
     notes: list[str] = []
-    if cpu_lp != _LP_COMPUTE or mem_lp != _LP_COMPUTE:
+    managed = cpu_lp != _LP_COMPUTE or mem_lp != _LP_COMPUTE
+    if managed:
         # A grow/shrink that suppressed the OOM bump keeps it suppressed: the
         # OOM limit only applies while the memory limit still carries it.
         mem_now = (res.get("limits") or {}).get("memory")
@@ -1947,6 +2051,7 @@ def _finalize_resources(res: dict, *, bounds, rc, cpu_lp: str, mem_lp: str,
     res = ensure_limit_covers_request(res)
     if not rc.emit_cpu_limits:
         res = _drop_cpu_limit(res)
+    _note("cpu_limit_policy", res, evaluated=not rc.emit_cpu_limits)
     return res, res_pre_lp, passthrough, notes
 
 
@@ -2737,6 +2842,8 @@ def _apply_direct(
                                 prune_scope=prune_scope, adopt_foreign=adopt_foreign)
     _log.info("[direct] %d applied, %d unchanged, %d failed, %d orphan(s) deleted",
               len(applied), unchanged, failed, len(deleted))
+    _runstats.note_apply_results(applied=len(applied), unchanged=unchanged, failed=failed,
+                                 deleted=len(deleted))
     if not applied and not deleted:
         return None
     namespaces = sorted({e.namespace for e in applied} | {ns for ns, _ in deleted})
@@ -3013,20 +3120,21 @@ def _commit_repo(
                                 "squash": mr_config.squash,
                             },
                         )
-                    mr_url = provider.open_or_update_pr(
-                        source_branch=work_branch,
-                        target_branch=branch,
-                        title=_mr_title(mr_entries),
-                        description=_mr_description(mr_entries, old_docs, path,
-                                                     auto_rollout_by_namespace=auto_rollout_by_namespace,
-                                                     held_report=held_report),
-                        assignees=assignee_ids,
-                        reviewers=reviewer_ids,
-                        labels=(mr_config.labels if mr_config else None),
-                        squash=(mr_config.squash if mr_config else False),
-                        remove_source_branch=(mr_config.remove_source_branch if mr_config else True),
-                        project_path=_project_path_from_url(repo_url),
-                    )
+                    with _runstats.git_op(op="mr") as _mr_obs:
+                        mr_url = _mr_obs.result(provider.open_or_update_pr(
+                            source_branch=work_branch,
+                            target_branch=branch,
+                            title=_mr_title(mr_entries),
+                            description=_mr_description(mr_entries, old_docs, path,
+                                                         auto_rollout_by_namespace=auto_rollout_by_namespace,
+                                                         held_report=held_report),
+                            assignees=assignee_ids,
+                            reviewers=reviewer_ids,
+                            labels=(mr_config.labels if mr_config else None),
+                            squash=(mr_config.squash if mr_config else False),
+                            remove_source_branch=(mr_config.remove_source_branch if mr_config else True),
+                            project_path=_project_path_from_url(repo_url),
+                        ))
                     ns_list = sorted({e.namespace for e in mr_entries})
                     # `[mr] opened` — was `[OK] webhook: MR
                     # opened ...` before. `[OK]` is reserved for per-ns CR
@@ -3455,6 +3563,10 @@ class GitPushError(RuntimeError):
     """A push the remote rejected for good. The message is operator-facing
     and already redacted — callers log it and exit non-zero, no traceback."""
 
+    # Redacted by construction, so telemetry may record the message (see
+    # `SpanHandle.error`); every other exception is recorded by type only.
+    telemetry_safe = True
+
 
 # git's wording for "the remote moved on": `(fetch first)` / `non-fast-forward`.
 _NON_FAST_FORWARD_RE = re.compile(r"fetch first|non-fast-forward|tip of your current branch is behind")
@@ -3517,13 +3629,57 @@ _GIT_SUBPROCESS_TIMEOUT_S = 300
 
 def _run(cmd: list[str], allow_nonzero: bool = False,
          timeout: float = _GIT_SUBPROCESS_TIMEOUT_S) -> subprocess.CompletedProcess:
-    """Run a subprocess, raising on non-zero unless allow_nonzero is set."""
+    """Run a subprocess, raising on non-zero unless allow_nonzero is set.
+
+    Timed and traced as `kru.git.<subcommand>`; argv is never recorded (it can
+    carry the clone URL with a token).
+    """
+    with _runstats.git_op(cmd) as g:
+        return g.result(_run_unobserved(cmd, allow_nonzero, timeout))
+
+
+def _scrub_text(value):
+    """`_redact_auth` for str or bytes (subprocess output is either), None passes through."""
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        return _redact_auth(value.decode("utf-8", "replace")).encode("utf-8")
+    return _redact_auth(value)
+
+
+def _scrub_subprocess_error(exc: subprocess.SubprocessError) -> None:
+    """Strip credentials from a TimeoutExpired / CalledProcessError in place.
+
+    The exception outlives this module: it is printed in tracebacks and, via
+    str(exc), could be copied into a span or log line by any caller. Its argv
+    carries the auth URL and its captured output echoes the clone URL.
+    """
+    cmd = getattr(exc, "cmd", None)
+    if cmd:
+        exc.cmd = [_redact_auth(c) if isinstance(c, str) else c
+                   for c in (cmd if isinstance(cmd, (list, tuple)) else [cmd])]
+    for attr in ("output", "stdout", "stderr"):
+        if hasattr(exc, attr):
+            try:
+                setattr(exc, attr, _scrub_text(getattr(exc, attr)))
+            except AttributeError:   # a read-only alias (stdout -> output)
+                pass
+    # BaseException.args is what repr(exc) prints, and it still holds the originals.
+    exc.args = tuple(
+        [_redact_auth(c) if isinstance(c, str) else c for c in a] if isinstance(a, (list, tuple))
+        else _scrub_text(a) if isinstance(a, (str, bytes)) else a
+        for a in exc.args)
+
+
+def _run_unobserved(cmd: list[str], allow_nonzero: bool = False,
+                    timeout: float = _GIT_SUBPROCESS_TIMEOUT_S) -> subprocess.CompletedProcess:
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         sanitized_cmd = [c if "@" not in c or "://" not in c else _strip_auth(c) for c in cmd]
         _log.error("git command timed out after %ss: %s",
                    timeout, " ".join(sanitized_cmd))
+        _scrub_subprocess_error(exc)
         raise
     if result.returncode != 0 and not allow_nonzero:
         sanitized_cmd = [c if "@" not in c or "://" not in c else _strip_auth(c) for c in cmd]
@@ -3536,11 +3692,10 @@ def _run(cmd: list[str], allow_nonzero: bool = False,
             result.check_returncode()
         except subprocess.CalledProcessError as exc:
             # check_returncode() sets exc.cmd = the original argv, which carries
-            # the auth URL (token). Python prints exc.cmd in the default
-            # traceback, so an unhandled exception would leak the token even
-            # though the log above is scrubbed. Strip it before re-raising.
-            exc.cmd = [c if "@" not in c or "://" not in c else _strip_auth(c)
-                       for c in (exc.cmd or [])]
+            # the auth URL (token), and exc.stderr/stdout echo it. Python prints
+            # exc.cmd in the default traceback, so an unhandled exception would
+            # leak the token even though the log above is scrubbed.
+            _scrub_subprocess_error(exc)
             raise
     return result
 

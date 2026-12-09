@@ -186,6 +186,9 @@ spec:
             {{- end }}
             - name: WEBHOOK_CLUSTER_DOMAIN
               value: {{ .Values.clusterDomain | default "cluster.local" | quote }}
+            {{- with (include "kube-resource-updater.observability.env" (dict "ctx" . "component" "webhook") | trim) }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- with .Values.extraEnvVars }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

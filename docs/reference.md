@@ -29,6 +29,8 @@ enabling GitOps-driven rightsizing without Kubernetes VPA.
 19. [Kubernetes RBAC](#kubernetes-rbac)
 20. [Compatibility](#compatibility)
 21. [Helm chart reference](#helm-chart-reference)
+22. [Observability](#observability)
+23. [JSON log fields reference](#json-log-fields-reference)
 
 ---
 
@@ -77,7 +79,7 @@ closing the automation gap.
   the cluster without passing through git review.
 - **GitOps-native** — recommendations land in the same files ArgoCD already watches;
   no drift between git and cluster state.
-- **Uses your existing observability stack** — no new metrics, no new collectors.
+- **Uses your existing observability stack** — nothing extra to run; optional Prometheus/OpenTelemetry signals when you want them ([Observability](#observability)).
   Queries the same Prometheus that backs your dashboards.
 - **Configurable per workload** — percentile, window, margin, grow-only, shrink-only
   overridable per Application via annotations without touching the global config.
@@ -1523,6 +1525,18 @@ python main.py sync [--mr | --no-mr]
 
 `--mr` / `--no-mr` overrides the `CREATE_MR` env var for this run.
 
+### `explain`
+
+Read-only: prints the decision a sync would make for one workload — the inputs,
+every guard in order with before/after, and the final value.
+
+```bash
+python main.py explain <namespace>/<workload> [--json]
+python main.py sync --explain <namespace>/<workload>    # same thing
+```
+
+See [Observability → explain](#explain).
+
 ### `check-prometheus`
 
 Probes the configured Prometheus URL with its headers/credentials and reports
@@ -1809,6 +1823,322 @@ If kube-prometheus-stack's `ruleNamespaceSelector` watches a different namespace
 
 ---
 
+## Observability
+
+Metrics, traces and decision logs for troubleshooting and for tuning the
+recommendation algorithm. Everything is **optional and off by default**, and
+built on open standards only: OpenTelemetry (OTLP over HTTP/protobuf and the
+standard `OTEL_*` variables), the Prometheus text exposition format and
+Pushgateway protocol, and JSON on stdout. No signal can fail a sync or an
+admission: telemetry errors are swallowed, exports have short timeouts, and a
+down collector or gateway costs at most a bounded delay at the end of a run.
+
+### Signals and switches
+
+| Signal | Component | Transport | Switch (chart value / environment) |
+|---|---|---|---|
+| Webhook metrics | webhook | scrape `:8080/metrics` (always served) | `webhook.metrics.serviceMonitor` / `podMonitor` / `prometheusRule` (optional Operator CRDs), or any scraper |
+| Sync metrics | sync CronJob | **push** at the end of a run: Pushgateway and/or OTLP | `observability.pushgateway.url` (`KRU_PUSHGATEWAY_URL`); `observability.otel.metrics.enabled` |
+| Per-container gauges | sync | same as sync metrics | `observability.metrics.perContainer.enabled` (`KRU_METRICS_PER_CONTAINER`), capped by `maxSeries` (`KRU_METRICS_PER_CONTAINER_MAX`, default 2000) |
+| Traces | both | OTLP/HTTP | `observability.otel.endpoint` (`OTEL_EXPORTER_OTLP_ENDPOINT`) |
+| Decision records | sync | stdout JSON | `observability.decisionRecords.enabled` (`KRU_DECISION_RECORDS`) |
+| Run / trace correlation | both | stdout JSON | always on in `LOG_FORMAT=json`; `trace_id` / `span_id` only when tracing is on |
+
+OpenTelemetry is configured with the standard variables and nothing else:
+`OTEL_EXPORTER_OTLP_ENDPOINT` (or the per-signal `..._TRACES_ENDPOINT` /
+`..._METRICS_ENDPOINT`), `OTEL_EXPORTER_OTLP_HEADERS` (e.g. a tenant header),
+`OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`,
+`OTEL_TRACES_SAMPLER` / `_ARG`, `OTEL_TRACES_EXPORTER=none` and
+`OTEL_METRICS_EXPORTER=none` to turn one signal off, `OTEL_SDK_DISABLED=true`
+to turn everything off. With no endpoint the SDK is never started and no
+exporter is built. Only OTLP over HTTP/protobuf is supported (a `grpc` protocol
+setting is reported and ignored: point the endpoint at the collector's HTTP
+port, usually 4318). The chart sets `OTEL_METRICS_EXPORTER=none` unless
+`observability.otel.metrics.enabled` is true, because Prometheus scrape (webhook)
+and the Pushgateway (sync) are the primary metric paths and not every collector
+ingests OTLP metrics. Bounds: exports time out after 5 s
+(`observability.otel.timeoutMs`), and the final flush of a sync is limited to
+`KRU_TELEMETRY_FLUSH_TIMEOUT_SECONDS` (default 5).
+
+With `networkPolicy.allowExternalEgress: false`, allow the collector and the
+Pushgateway through `networkPolicy.extraEgress`.
+
+### Webhook metrics
+
+Scraped from `/metrics` on `webhook.metricsPort` (the Service port is
+`http-metrics`; a PodMonitor uses the container port `metrics`). Use either the
+ServiceMonitor or the PodMonitor, not both. Operators select monitors by label
+and silently ignore the rest, so set `webhook.metrics.<monitor>.labels` to what
+your Prometheus selects on (for example `release: <stack>`); `annotations` and
+`namespace` are values too.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `resource_updater_webhook_admission_requests_total` | counter | `outcome`, `reason` | Pod admission requests by outcome (patched \| noop \| no_cr \| error) and reason. |
+| `resource_updater_webhook_admission_duration_seconds` | histogram | `outcome` | Time spent handling one pod admission request, by outcome. |
+| `resource_updater_webhook_patch_operations_total` | counter | `kind` | JSON patch operations returned to the apiserver, by kind of patch (resources). |
+| `resource_updater_webhook_validation_requests_total` | counter | `outcome` | ResourceOverride validation requests by outcome (allowed \| rejected \| error). |
+| `resource_updater_webhook_cache_objects` | gauge | `cache` | Objects held by an in-memory cache. |
+| `resource_updater_webhook_cache_age_seconds` | gauge | `cache` | Seconds since the cache last completed a full list (bootstrap or reconnect). |
+| `resource_updater_webhook_cache_last_event_age_seconds` | gauge | `cache` | Seconds since the cache last saw a watch event or completed a list. Grows on a quiet cluster: read it with cache_ready and watch_reconnects_total, not alone. |
+| `resource_updater_webhook_cache_ready` | gauge | `cache` | 1 when the cache finished its initial list, else 0. |
+| `resource_updater_webhook_watch_reconnects_total` | counter | `cache` | Watch loops restarted after a failure, by cache. |
+| `resource_updater_webhook_cert_expiry_seconds` | gauge | — | Seconds until the webhook serving certificate expires (negative once expired). |
+| `resource_updater_webhook_rollout_queue_depth` | gauge | — | Workload restarts waiting for their debounce or a free slot. |
+| `resource_updater_webhook_rollout_in_flight` | gauge | — | Workload restarts started and not yet complete. |
+| `resource_updater_webhook_rollout_restarts_total` | counter | `kind` | Workload restarts issued by autoRollout, by workload kind. |
+| `resource_updater_webhook_rollout_timeouts_total` | counter | — | autoRollout restarts given up on after rolloutTimeoutSeconds. |
+| `resource_updater_webhook_rollout_errors_total` | counter | `reason` | autoRollout failures by reason (restart_failed \| status_read_errors). |
+
+The original hand-rolled counters
+(`resource_updater_webhook_admissions_total`, `..._admissions_patched_total`,
+`..._admissions_skipped_*_total`, `..._admission_errors_total`,
+`..._validations_total`, `..._validations_rejected_total`) are still served,
+unchanged and first in the output, because the shipped `PrometheusRule` and
+existing dashboards use them. The labelled `admission_requests_total` is the
+same information with the outcome and reason as labels; prefer it for new
+queries. `patch_operations_total{kind}` counts JSON patch operations by what
+they patch; today the only kind is `resources`, and other kinds (for example an
+HPA adjustment) will use the same counter. Outcomes: `patched` (the pod
+was patched), `noop` (admitted untouched on purpose: cache not ready, namespace
+not opted in, `skip` annotation, or a matched CR with no container to patch),
+`no_cr` (namespace enabled, no override matched), `error` (failed open under
+`failurePolicy: Ignore`). The process also exposes the `python_gc_*` and
+(on Linux) `process_*` series from `prometheus_client`.
+
+### Sync metrics
+
+The sync is a CronJob, a new process per run, so a counter would restart from
+zero on every push. Its metrics are therefore **gauges that describe the last
+run** (and histograms of that run's samples). They are written once, at the end
+of the run, to the same registry that is pushed:
+
+- **Pushgateway** (`observability.pushgateway.*`): the gateway always describes
+  only the **latest run**. Run metrics are pushed with PUT, which replaces the
+  whole group, so a family the run did not produce (a namespace that had
+  workloads last time and none now) is cleared instead of left stale; an
+  early-return or failed run replaces the group too. `last_success_timestamp_seconds`
+  is the one exception: it is POSTed to its own group (`kind="last_success"`),
+  and only when the run succeeded, so a failed run never erases it. The group is
+  keyed by `job` plus `release` (the Helm release name) and `release_namespace`,
+  which the chart always adds, so two installs never replace each other; set
+  `observability.pushgateway.cluster` when several clusters share a gateway, and
+  `grouping` for anything else (values may not contain commas or `=`).
+- **OTLP** (`observability.otel.metrics.enabled`): the same instruments are
+  exported through the OpenTelemetry meter. Counters are not used, so no
+  backend sees a reset.
+
+**Exit budget.** At the end of a run the Pushgateway push and every OTLP
+flush/shutdown run in parallel under one deadline,
+`KRU_TELEMETRY_FLUSH_TIMEOUT_SECONDS` (default 5). That, plus well under a
+second, is the most telemetry can add to a sync however many backends hang
+(each backend gets the same full budget, none can starve another). The webhook
+exports in the background and never waits on a collector at admission time.
+
+Alert on staleness, not on a single failed run:
+`time() - resource_updater_sync_last_success_timestamp_seconds > 2 * 86400`.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `resource_updater_sync_run_success` | gauge | — | 1 when the last sync run succeeded, 0 when it failed. |
+| `resource_updater_sync_last_run_timestamp_seconds` | gauge | — | Unix time the last sync run finished. |
+| `resource_updater_sync_last_success_timestamp_seconds` | gauge | — | Unix time the last SUCCESSFUL sync run finished (kept across failed runs). |
+| `resource_updater_sync_run_duration_seconds` | gauge | — | Wall-clock duration of the last sync run. |
+| `resource_updater_sync_phase_duration_seconds` | gauge | `phase` | Duration of a phase of the last run. |
+| `resource_updater_sync_namespaces` | gauge | — | Opted-in namespaces seen by the last run. |
+| `resource_updater_sync_workloads_discovered` | gauge | `namespace` | Workloads discovered per namespace in the last run. |
+| `resource_updater_sync_workloads` | gauge | `namespace`, `outcome`, `reason` | Workloads by outcome (updated \| unchanged \| held \| skipped \| error) and reason in the last run. |
+| `resource_updater_sync_clamps_fired` | gauge | `namespace`, `stage` | Containers whose recommendation was changed by a guard/clamp stage in the last run. |
+| `resource_updater_sync_namespace_issues` | gauge | `namespace`, `issue` | Namespaces where discovery, the live-CR read or Prometheus queries failed in the last run. |
+| `resource_updater_sync_prometheus_queries` | gauge | `kind`, `result` | Prometheus instant queries issued in the last run. |
+| `resource_updater_sync_prometheus_query_duration_seconds` | histogram | `kind` | Prometheus instant query latency in the last run. |
+| `resource_updater_sync_writeback_duration_seconds` | gauge | `mode` | Duration of the write-back step (gitops \| direct). |
+| `resource_updater_sync_writeback_result` | gauge | `mode`, `outcome` | Write-back outcome of the last run (1 on the label that applies). |
+| `resource_updater_sync_git_operations` | gauge | `op`, `outcome` | Git/MR operations in the last run by operation and outcome. |
+| `resource_updater_sync_git_operation_duration_seconds` | histogram | `op` | Git/MR operation latency in the last run. |
+| `resource_updater_sync_apply_results` | gauge | `result` | Direct-mode ResourceOverride results in the last run (applied \| unchanged \| failed \| deleted). |
+
+Workload outcomes: `updated` (the recommendation differs from the live
+ResourceOverride, or none exists yet), `unchanged`, `held` (a sample-quality
+gate preserved the committed values; the reason is `restarts`,
+`insufficient-data` or `no-restart-signal`), `skipped` (reasons
+`annotation_skip`, `cr_name_too_long`, `bounds_conflict`,
+`all_containers_skipped`, `no_prometheus_data`, `empty_resources`, `no_containers`) and `error`
+(`prometheus_query_failed`: every container's queries failed). `skipped` also
+covers `empty_resources` (the pipeline left a container with neither requests nor
+limits). Guard stages
+counted by `clamps_fired` are the stage names of the decision record below.
+`prometheus_queries.kind` is `cpu_request`, `cpu_limit`, `mem_request`,
+`mem_limit`, `restarts`, `cpu_samples` or `mem_samples`; `result` is `ok`,
+`empty` (no series) or `error`. Git operations are named by subcommand
+(`clone`, `commit`, `push`, ...) plus `mr`; their arguments are never recorded.
+
+#### Per-container decision gauges
+
+Off by default: one series per container, per resource, per gauge.
+`resource` is `cpu` or `memory`; `unit` is `core` or `byte` and the values are
+in that unit. Publishing is capped at `KRU_METRICS_PER_CONTAINER_MAX`
+**containers** per run (both resources of a kept container stay together), in
+namespace/workload/container order; the rest are dropped with a warning.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `resource_updater_container_current_request` | gauge | `namespace`, `workload`, `container`, `resource`, `unit` | Request pods are admitted with today (live ResourceOverride). cpu in cores, memory in bytes. |
+| `resource_updater_container_current_limit` | gauge | `namespace`, `workload`, `container`, `resource`, `unit` | Limit pods are admitted with today (live ResourceOverride). |
+| `resource_updater_container_prometheus_request_raw` | gauge | `namespace`, `workload`, `container`, `resource`, `unit` | Raw request percentile from Prometheus, before margin, bounds and guards. |
+| `resource_updater_container_prometheus_limit_raw` | gauge | `namespace`, `workload`, `container`, `resource`, `unit` | Raw limit maximum from Prometheus, before margin, bounds and guards. |
+| `resource_updater_container_recommended_request` | gauge | `namespace`, `workload`, `container`, `resource`, `unit` | Request this run decided on, after every guard. |
+| `resource_updater_container_recommended_limit` | gauge | `namespace`, `workload`, `container`, `resource`, `unit` | Limit this run decided on, after every guard. |
+| `resource_updater_container_request_delta_ratio` | gauge | `namespace`, `workload`, `container`, `resource`, `unit` | recommended / current - 1 for the request. |
+| `resource_updater_container_limit_delta_ratio` | gauge | `namespace`, `workload`, `container`, `resource`, `unit` | recommended / current - 1 for the limit. |
+| `resource_updater_container_oom_bump_applied` | gauge | `namespace`, `workload`, `container` | 1 when an OOM bump raised this container's memory in the last run. |
+
+### Traces
+
+OpenTelemetry spans, exported over OTLP/HTTP when an endpoint is set. A span
+tree per sync run, one root span per admission request in the webhook:
+
+```
+kru.sync.run                          kru.run_id, kru.outcome, kru.writeback.mode, counts
+  kru.sync.discovery | kru.sync.recommend | kru.sync.result      the log phases
+    kru.sync.namespace                k8s.namespace.name
+      kru.sync.workload               k8s.workload.name/kind, kru.outcome, kru.reason
+        kru.prometheus.query          db.system=prometheus, db.statement (the PromQL),
+                                      kru.query.kind/series/result/duration_ms
+    kru.writeback.gitops | kru.writeback.direct       kru.outcome
+      kru.git.<clone|commit|push|...>                 argv is never recorded (it can carry a token)
+      kru.git.mr
+kru.webhook.admission                 k8s.namespace.name, k8s.pod.name, kru.outcome, kru.reason,
+                                      kru.override.matched/names, kru.patch.ops
+```
+
+Nothing is propagated from or to outside callers: admission spans are roots.
+`service.name` defaults to `kube-resource-updater-sync` / `-webhook`;
+`service.version` and `k8s.namespace.name` are set by the chart. A busy
+cluster's webhook should sample (`observability.otel.tracesSampler`,
+for example `parentbased_traceidratio` with `tracesSamplerArg: "0.1"`).
+
+### Log correlation
+
+In `LOG_FORMAT=json`, every line of a sync run carries `run_id` (also logged
+once as `[run] id=...`), and every line written while a span is active carries
+`trace_id` and `span_id`. The run ends with one `[run-summary]` line (status,
+duration, outcome counts, query counts). The text format is unchanged.
+
+### Decision records
+
+One structured log line per container **per resource** per run, enabled with
+`observability.decisionRecords.enabled` (`KRU_DECISION_RECORDS=true`), best with
+`config.logFormat: json`. It captures every input, every guard that ran in
+order with the value before and after it, and the final value, so a later tuning
+pass can read one row per decision without joining anything. Identity fields are
+top-level so a log pipeline can label on them: `namespace`, `workload`,
+`container`, `resource`, plus `run_id`, `trace_id` and `span_id` added by the
+logger.
+
+Schema `kru.decision/v1`. All numbers are in the record's `unit`: `m` (millicores)
+for `cpu`, `By` (bytes) for `memory`.
+
+| Field | Meaning |
+|---|---|
+| `schema`, `namespace`, `workload`, `kind`, `container`, `resource`, `unit` | Identity |
+| `outcome` | `emitted` (a value was produced), `held` (a sample-quality gate kept the committed values), `omitted` (nothing produced) |
+| `reason` | For `held`: `restarts`, `insufficient-data`, `no-restart-signal`. For `omitted`: `no_prometheus_data`, `prometheus_query_failed`, `health_hold_no_committed_cr`, `empty_resources` |
+| `changed` | This resource's emitted values differ from the live CR (or none exists) |
+| `current_request`, `current_limit` | What pods are admitted with now (live ResourceOverride) |
+| `prometheus_request_raw`, `prometheus_limit_raw` | The percentile / maximum from Prometheus before margin, bounds and guards |
+| `recommended_request`, `recommended_limit` | The final value after every guard |
+| `request_delta_ratio`, `limit_delta_ratio` | `recommended / current - 1` |
+| `oom_bump_applied` | `true` when an OOM bump raised the memory limit this run (memory records only) |
+| `config` | The effective settings this decision used for this resource (percentile, windows, margins, bounds, multiplier, `oom_*`, `cooldown_hours`, `max_change_percent`, ...), after the helm < namespace < workload merge; it follows the config, so settings added later appear here without a schema change |
+| `flags` | `grow_only`, `shrink_only`, `dry_run`, `create_mr`, `writeback_mode` |
+| `inputs.prometheus` | `raw`, `after_margin` and the `margins` applied |
+| `inputs.health` | The sample-quality gate's facts: `restarts`, `max_restarts`, `restart_window`, `restart_signal`, `cpu_samples`/`cpu_expected`, `mem_samples`/`mem_expected`, `min_sample_coverage` (sample coverage), and whether it `held` |
+| `inputs.current`, `inputs.template` | Live CR values; the pod template's values at discovery |
+| `inputs.oom` | `prior_floor_bytes`, the fresh `event` (trap limit, finished_at) and the `bump` applied (memory only) |
+| `inputs.queries` | The Prometheus queries behind this container: `kind`, `result`, `series`, `duration_ms` (the PromQL itself is on the trace span) |
+| `stages[]` | Every pipeline stage **in execution order**: `{stage, evaluated, fired, before, after, detail}`. `before`/`after` are `{request, limit}`. `evaluated: false` means the stage did not apply (feature off, or the path skipped it) |
+| `emitted` | The `{request, limit}` strings written to the CR, or `null` |
+
+Stages, always listed in this order: `health_gate` (sample-quality gate),
+`source` (where the starting values came from: `prometheus`, `cooldown`,
+`health_hold`, `cold_start_oom` or `target`), `bounds_initial` (floors, ceilings
+and rounding applied to the Prometheus value), `oom_bump`, `oom_floor` (sticky
+floor), `grow_shrink` (`growOnly` / `shrinkOnly` against the live CR),
+`max_change` (`maxChangePercent`), `floors_final` (floors re-applied; hard
+invariants win over policy), `cpu_limit_policy` (`emitCpuLimits: false`). A
+stage added by a later feature appears after these, in call order; a value that
+moves after the last recorded stage is reported as `post_pipeline`.
+
+Example (cpu, trimmed): Prometheus asks for 1000m (909m raw plus the 10%
+margin) but `maxChangePercent: 50` holds the move to 600m:
+
+```json
+{"schema":"kru.decision/v1","namespace":"acme","workload":"api","kind":"Deployment","container":"web",
+ "resource":"cpu","unit":"m","outcome":"emitted","reason":null,"changed":true,
+ "current_request":400,"current_limit":800,"prometheus_request_raw":909,"prometheus_limit_raw":3636,
+ "recommended_request":600,"recommended_limit":1200,"request_delta_ratio":0.5,"limit_delta_ratio":0.5,
+ "inputs":{"prometheus":{"raw":{"request":909,"limit":3636},"after_margin":{"request":1000,"limit":4000},
+   "margins":{"request":0.1,"limit":0.1}},"current":{"request":400,"limit":800}},
+ "stages":[
+  {"stage":"health_gate","evaluated":true,"fired":false},
+  {"stage":"source","evaluated":true,"fired":true,"after":{"request":1000,"limit":4000},"detail":{"source":"prometheus"}},
+  {"stage":"bounds_initial","evaluated":true,"fired":false,"before":{"request":1000,"limit":4000},"after":{"request":1000,"limit":4000}},
+  {"stage":"oom_bump","evaluated":false,"fired":false}, {"stage":"oom_floor","evaluated":false,"fired":false},
+  {"stage":"grow_shrink","evaluated":false,"fired":false},
+  {"stage":"max_change","evaluated":true,"fired":true,"before":{"request":1000,"limit":4000},"after":{"request":600,"limit":1200},"detail":{"percent":50}},
+  {"stage":"floors_final","evaluated":true,"fired":false,"before":{"request":600,"limit":1200},"after":{"request":600,"limit":1200}},
+  {"stage":"cpu_limit_policy","evaluated":false,"fired":false}],
+ "emitted":{"request":"600m","limit":"1200m"}}
+```
+
+```logql
+# Decisions that moved a request by more than 30%
+{app="kube-resource-updater"} | json | tag="decision" | request_delta_ratio > 0.3 or request_delta_ratio < -0.3
+# Everything one run did to one workload
+{app="kube-resource-updater"} | json | run_id="<id>" | workload="api"
+```
+
+### `explain`
+
+`explain` answers "why this recommendation?" for one workload without opening
+a merge request or querying by hand. It runs the sync's own computation read-only
+(workload discovery, annotation resolution, the live-CR baseline, the OOM scan
+and the full guard pipeline) and prints the decision record in human form. It
+writes nothing: no git, no apply, no status patch, no event, and it starts no
+telemetry run.
+
+```bash
+python main.py explain acme/api            # or: python main.py sync --explain acme/api
+python main.py explain acme/statefulset/api   # when two kinds share the name
+python main.py explain acme/api --json     # the raw decision records, one per line
+```
+
+It needs the same configuration as a sync (`CONFIG_FILE` with
+`config.prometheusUrl`, see [Running locally](#running-locally)), read access to
+the cluster through your kubeconfig, and a reachable Prometheus. Exit codes:
+`0` printed, `1` workload not found or ambiguous, `2` bad target. A namespace
+that is not opted in is still computed, with a warning. Output (abridged):
+
+```
+kube-resource-updater explain: acme/api (Deployment)
+Container web
+  cpu (millicores)
+    live CR          request 400m  limit 800m
+    Prometheus raw   request 909m (p90 over 3d)  limit 3636m (max over 7d)
+    after margin     request 1000m (+10%)  limit 4000m (+10%)
+    guards, in order:
+      health_gate       passed
+      source            prometheus: request 1000m  limit 4000m
+      bounds_initial    no change
+      ...
+      max_change        FIRED  request 1000m -> 600m; limit 4000m -> 1200m   (percent=50.0)
+      floors_final      no change
+    result           request 600m  limit 1200m  [emitted, changed vs live CR]  written: request/limit = 600m / 1200m
+```
+
+---
+
 ## JSON log fields reference
 
 When `LOG_FORMAT=json`, every log line is a JSON object. The baseline fields
@@ -1821,6 +2151,8 @@ regex-parsing the message body:
 |---|---|---|
 | `tag`   | Any line whose message starts with `[<word>]` (e.g. `[OK]`, `[oom-bump]`, `[DRY RUN]`). | The bracketed token without brackets — `"OK"`, `"oom-bump"`, `"DRY RUN"`. The message body keeps the bracketed form. |
 | `phase` | Any line emitted inside a `phase_ctx(...)` block in `main.cmd_sync`. | One of `"discovery"`, `"recommend"`, `"result"`. |
+| `run_id` | Every line of a sync run. | A short random id, the same for the whole run (also logged once as `[run] id=...`). |
+| `trace_id`, `span_id` | Lines written while an OpenTelemetry span is active (tracing on). | 32 / 16 hex characters; paste into your trace backend. |
 
 Per-event `extra={...}` fields:
 
@@ -1836,6 +2168,8 @@ Per-event `extra={...}` fields:
 | Direct push | `files_changed`, `files_deleted`, `namespaces`, `repo_url`, `branch`, `mode: "direct"` |
 | MR metadata | `assignees`, `reviewers`, `labels`, `squash` |
 | Sync summary | `namespace_count`, `workload_count` |
+| Run summary (`[run-summary]`) | `status`, `duration_seconds`, `namespaces`, `workloads_discovered`, `workload_outcomes`, `prometheus_queries`, `prometheus_query_errors` |
+| Decision record (`[decision]`, opt-in) | the full record, top-level: see [Decision records](#decision-records) |
 
 Example Loki queries:
 

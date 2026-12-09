@@ -361,3 +361,27 @@ values, which would be ignored without a word.
 {{- end }}
 {{- end }}
 {{- end }}
+
+{{- /*
+Observability: contradictory or ambiguous toggle combinations fail at install
+time rather than producing a monitor that silently scrapes twice or a header
+the SDK cannot read.
+*/}}
+{{- if and .Values.observability.otel.headers .Values.observability.otel.headersSecret.name }}
+  {{- fail "observability.otel.headers and observability.otel.headersSecret.name are both set — pick one: OTEL_EXPORTER_OTLP_HEADERS has a single source." }}
+{{- end }}
+{{- if and .Values.webhook.enabled .Values.webhook.metrics.podMonitor.enabled .Values.webhook.metrics.serviceMonitor.enabled }}
+  {{- fail "webhook.metrics.podMonitor.enabled and webhook.metrics.serviceMonitor.enabled are both true — each would scrape every webhook pod, doubling the series. Enable one." }}
+{{- end }}
+{{- if and .Values.observability.pushgateway.url (not (regexMatch "^https?://" .Values.observability.pushgateway.url)) }}
+  {{- fail (printf "observability.pushgateway.url = %q must start with http:// or https://" .Values.observability.pushgateway.url) }}
+{{- end }}
+{{- if and .Values.observability.otel.endpoint (not (regexMatch "^https?://" .Values.observability.otel.endpoint)) }}
+  {{- fail (printf "observability.otel.endpoint = %q must start with http:// or https:// (OTLP over HTTP; typically port 4318)." .Values.observability.otel.endpoint) }}
+{{- end }}
+{{- /* Grouping labels travel as a comma-separated `k=v` list in an environment variable. */}}
+{{- range $k, $v := (merge (dict "cluster" (.Values.observability.pushgateway.cluster | default "")) .Values.observability.pushgateway.grouping) }}
+  {{- if or (contains "," (toString $v)) (contains "=" (toString $v)) (contains "," $k) (contains "=" $k) }}
+    {{- fail (printf "observability.pushgateway grouping label %q=%q contains a comma or '=': the grouping travels as a comma-separated k=v list. Use a value without either." $k (toString $v)) }}
+  {{- end }}
+{{- end }}

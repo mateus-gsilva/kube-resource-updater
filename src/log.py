@@ -160,10 +160,12 @@ class phase_ctx:
 
     def __enter__(self) -> "phase_ctx":
         self._token = _phase.set(self._name)
+        _fire_phase_hooks("enter", self._name)
         return self
 
     def __exit__(self, *exc_info) -> None:
         if self._token is not None:
+            _fire_phase_hooks("exit", self._name)
             _phase.reset(self._token)
             self._token = None
 
@@ -173,6 +175,81 @@ def current_phase() -> "str | None":
     or `None` outside any `phase_ctx` block.
     """
     return _phase.get()
+
+
+# --------------------------------------------------------------------------- #
+# Run / trace correlation + phase hooks                                        #
+# --------------------------------------------------------------------------- #
+#
+# Every record of a run carries `run_id`; when tracing is on it also carries
+# `trace_id` / `span_id`. These are attached by a handler filter, so they reach
+# the JSON formatter as plain record attributes and need no call-site changes.
+# The text format is deliberately left untouched.
+
+_run_id: "str | None" = None
+_context_providers: "list" = []
+_phase_hooks: "list" = []
+_json_format = False
+
+
+def set_run_id(run_id: "str | None") -> None:
+    """Tag every subsequent record of this process with `run_id` (None clears)."""
+    global _run_id
+    _run_id = run_id
+
+
+def get_run_id() -> "str | None":
+    return _run_id
+
+
+def register_context_provider(fn) -> None:
+    """`fn() -> dict` of extra fields merged into every record (idempotent)."""
+    if fn not in _context_providers:
+        _context_providers.append(fn)
+
+
+def clear_context_providers() -> None:
+    _context_providers.clear()
+
+
+def add_phase_hook(fn) -> None:
+    """`fn(event, phase)` is called with "enter" / "exit" around each `phase_ctx`."""
+    if fn not in _phase_hooks:
+        _phase_hooks.append(fn)
+
+
+def clear_phase_hooks() -> None:
+    _phase_hooks.clear()
+
+
+def _fire_phase_hooks(event: str, name: str) -> None:
+    for hook in list(_phase_hooks):
+        try:
+            hook(event, name)
+        except Exception:   # noqa: BLE001 — a hook must never break the run
+            pass
+
+
+def is_json() -> bool:
+    """True when the active handler formats records as JSON."""
+    return _json_format
+
+
+class _ContextFilter(logging.Filter):
+    """Adds run_id / trace_id / span_id to a record unless the caller set them."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if _run_id and not hasattr(record, "run_id"):
+            record.run_id = _run_id
+        for provider in _context_providers:
+            try:
+                fields = provider() or {}
+            except Exception:   # noqa: BLE001
+                continue
+            for key, val in fields.items():
+                if not hasattr(record, key):
+                    setattr(record, key, val)
+        return True
 
 
 # --------------------------------------------------------------------------- #
@@ -458,15 +535,21 @@ def _resolve_color(color_setting: str, fmt_str: str) -> bool:
     return fmt_str != "json"
 
 
-def setup(level: "str | None" = None, fmt: "str | None" = None, color: "str | None" = None) -> None:
-    """Configure root logger. Params take precedence over LOG_LEVEL/LOG_FORMAT/LOG_COLOR env vars."""
+def setup(level: "str | None" = None, fmt: "str | None" = None, color: "str | None" = None,
+          stream=None) -> None:
+    """Configure root logger. Params take precedence over LOG_LEVEL/LOG_FORMAT/LOG_COLOR env vars.
+
+    `stream` defaults to stdout; commands whose stdout is data (`explain --json`) pass stderr."""
     level_str = (level or os.environ.get("LOG_LEVEL", "INFO")).upper()
     fmt_str   = (fmt   or os.environ.get("LOG_FORMAT", "text")).lower()
     color_str = (color or os.environ.get("LOG_COLOR", "auto")).lower()
 
     level = getattr(logging, level_str, logging.INFO)
 
-    handler = logging.StreamHandler(sys.stdout)
+    global _json_format
+    _json_format = fmt_str == "json"
+    handler = logging.StreamHandler(stream or sys.stdout)
+    handler.addFilter(_ContextFilter())
     if fmt_str == "json":
         handler.setFormatter(_JsonFormatter())
     else:

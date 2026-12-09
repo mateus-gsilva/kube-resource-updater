@@ -216,6 +216,15 @@ If a controller rebuilds chart dependencies itself and cannot reach the registry
 subchart is declared against, install the published OCI chart from [Quick start](#quick-start)
 instead; it carries the subchart.
 
+## Observability
+
+Optional and off by default, open standards only (OpenTelemetry/OTLP, the
+Prometheus exposition format and Pushgateway, JSON on stdout): webhook metrics on
+`/metrics`, per-run sync metrics pushed to a Pushgateway or over OTLP, traces,
+a structured decision record per container, and a ready-made dashboard. To see
+why one workload gets its resources, run `python main.py explain <namespace>/<workload>`
+(read-only). Details in [docs/reference.md](docs/reference.md#observability).
+
 ## OOM-aware
 
 Workloads that `OOMKilled` at limit `X` would otherwise loop forever — the Prometheus history caps at `X` so the percentile recommendation stays at `X`. The sync detects the OOM via `pod.status.containerStatuses[*].lastState.terminated.reason` and bumps the limit:

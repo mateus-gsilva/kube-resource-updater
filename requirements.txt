@@ -18,3 +18,14 @@ aiohttp>=3.9.0,<4.0
 # Drop-in for cert-manager — webhook generates and rotates its own serving cert.
 # Used only by `python main.py webhook`.
 cryptography>=42.0.0,<50.0
+# Observability (src/telemetry.py, src/metrics.py). All optional at runtime:
+# with no OTEL_* endpoint configured the SDK is never started and the code
+# degrades to in-process counters. prometheus-client renders the webhook's
+# /metrics and pushes the sync's metrics to an optional Pushgateway;
+# the OpenTelemetry trio exports traces + metrics over OTLP/HTTP. The three
+# are released in lock-step (the exporter pins the SDK), so they share one
+# minor-version ceiling; raise it deliberately.
+prometheus-client>=0.26.0,<1.0
+opentelemetry-api>=1.44.0,<1.45
+opentelemetry-sdk>=1.44.0,<1.45
+opentelemetry-exporter-otlp-proto-http>=1.44.0,<1.45

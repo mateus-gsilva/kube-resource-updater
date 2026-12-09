@@ -1,0 +1,30 @@
+{{- if .Values.observability.dashboard.enabled -}}
+{{- /*
+Dashboard JSON in a ConfigMap, for a dashboard sidecar to pick up. The same JSON
+is shipped as dashboards/kube-resource-updater.json at the repo root for
+provisioning anywhere else; files/dashboard.json here is a byte-identical copy
+(enforced by the QA suite). The datasource is a dashboard variable.
+
+Labels/annotations/namespace are values because sidecars select on their own
+label and watch their own namespace: set them to match yours.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "kube-resource-updater.fullname" . }}-dashboard
+  namespace: {{ default .Release.Namespace .Values.observability.dashboard.namespace | quote }}
+  labels:
+    {{- include "kube-resource-updater.labels" . | nindent 4 }}
+    {{- range $k, $v := .Values.observability.dashboard.labels }}
+    {{- if $v }}
+    {{ $k }}: {{ $v | quote }}
+    {{- end }}
+    {{- end }}
+  {{- with .Values.observability.dashboard.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  kube-resource-updater.json: |-
+    {{- .Files.Get "files/dashboard.json" | nindent 4 }}
+{{- end }}

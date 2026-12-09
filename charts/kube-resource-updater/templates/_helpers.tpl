@@ -304,3 +304,123 @@ default, so the in-process reconciler owns the field).
 {{- .Values.webhook.caBundle | default "" -}}
 {{- end -}}
 {{- end }}
+
+{{/*
+Observability environment for one component. Call with
+  (dict "ctx" . "component" "sync")   or   (dict "ctx" . "component" "webhook")
+Emits container `env` list items (no indentation context: pipe through nindent),
+or nothing at all when no signal is configured — so a default install carries
+no OTEL_* / KRU_* variable.
+
+OpenTelemetry uses the standard OTEL_* contract; the OTLP exporter in the image
+is HTTP/protobuf only. Sync-only switches (Pushgateway, per-container gauges,
+decision records) are never rendered for the webhook.
+*/}}
+{{- define "kube-resource-updater.observability.env" -}}
+{{- $o := .ctx.Values.observability -}}
+{{- $otel := $o.otel -}}
+{{- if $otel.endpoint }}
+- name: OBS_POD_NAMESPACE
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.namespace
+- name: OTEL_EXPORTER_OTLP_ENDPOINT
+  value: {{ $otel.endpoint | quote }}
+- name: OTEL_EXPORTER_OTLP_PROTOCOL
+  value: http/protobuf
+{{- with $otel.serviceName }}
+- name: OTEL_SERVICE_NAME
+  value: {{ . | quote }}
+{{- end }}
+{{- $attrs := list (printf "service.version=%s" (.ctx.Chart.AppVersion | default "")) "k8s.namespace.name=$(OBS_POD_NAMESPACE)" }}
+{{- range $k := keys ($otel.resourceAttributes | default dict) | sortAlpha }}
+{{- $attrs = append $attrs (printf "%s=%v" $k (index $otel.resourceAttributes $k)) }}
+{{- end }}
+- name: OTEL_RESOURCE_ATTRIBUTES
+  value: {{ join "," $attrs | quote }}
+{{- if not $otel.traces.enabled }}
+- name: OTEL_TRACES_EXPORTER
+  value: none
+{{- end }}
+{{- if not $otel.metrics.enabled }}
+- name: OTEL_METRICS_EXPORTER
+  value: none
+{{- end }}
+{{- with $otel.tracesSampler }}
+- name: OTEL_TRACES_SAMPLER
+  value: {{ . | quote }}
+{{- end }}
+{{- with $otel.tracesSamplerArg }}
+- name: OTEL_TRACES_SAMPLER_ARG
+  value: {{ . | quote }}
+{{- end }}
+{{- with $otel.timeoutMs }}
+- name: OTEL_EXPORTER_OTLP_TIMEOUT
+  value: {{ . | quote }}
+{{- end }}
+{{- if $otel.headersSecret.name }}
+- name: OTEL_EXPORTER_OTLP_HEADERS
+  valueFrom:
+    secretKeyRef:
+      name: {{ $otel.headersSecret.name | quote }}
+      key: {{ $otel.headersSecret.key | default "headers" | quote }}
+{{- else if $otel.headers }}
+{{- $hs := list }}
+{{- range $k := keys $otel.headers | sortAlpha }}
+{{- $hs = append $hs (printf "%s=%v" $k (index $otel.headers $k)) }}
+{{- end }}
+- name: OTEL_EXPORTER_OTLP_HEADERS
+  value: {{ join "," $hs | quote }}
+{{- end }}
+{{- end }}
+{{- if eq .component "sync" }}
+{{- with $o.pushgateway }}
+{{- if .url }}
+- name: KRU_PUSHGATEWAY_URL
+  value: {{ .url | quote }}
+- name: KRU_PUSHGATEWAY_JOB
+  value: {{ .job | default "kube-resource-updater" | quote }}
+- name: KRU_PUSHGATEWAY_TIMEOUT_SECONDS
+  value: {{ .timeoutSeconds | default 5 | quote }}
+{{- /*
+Grouping key of the run's group on the gateway. Always release name + release
+namespace, so two installs (or two clusters pushing to one gateway) never replace
+each other's metrics; `cluster` and free-form `grouping` labels are added on top.
+`release_namespace` (not `namespace`): a grouping label may not clash with a
+metric label, and the sync's metrics have a `namespace` label.
+*/ -}}
+{{- $g := dict "release" $.ctx.Release.Name "release_namespace" $.ctx.Release.Namespace }}
+{{- with .cluster }}{{- $_ := set $g "cluster" . }}{{- end }}
+{{- range $k, $v := .grouping }}{{- $_ := set $g $k $v }}{{- end }}
+{{- $gs := list }}
+{{- range $k := keys $g | sortAlpha }}
+{{- $gs = append $gs (printf "%s=%v" $k (index $g $k)) }}
+{{- end }}
+- name: KRU_PUSHGATEWAY_GROUPING
+  value: {{ join "," $gs | quote }}
+{{- if .existingSecret }}
+- name: KRU_PUSHGATEWAY_USERNAME
+  valueFrom:
+    secretKeyRef:
+      name: {{ .existingSecret | quote }}
+      key: {{ .usernameKey | default "username" | quote }}
+- name: KRU_PUSHGATEWAY_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ .existingSecret | quote }}
+      key: {{ .passwordKey | default "password" | quote }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if $o.metrics.perContainer.enabled }}
+- name: KRU_METRICS_PER_CONTAINER
+  value: "true"
+- name: KRU_METRICS_PER_CONTAINER_MAX
+  value: {{ ternary 2000 ($o.metrics.perContainer.maxSeries | int) (kindIs "invalid" $o.metrics.perContainer.maxSeries) | quote }}
+{{- end }}
+{{- if $o.decisionRecords.enabled }}
+- name: KRU_DECISION_RECORDS
+  value: "true"
+{{- end }}
+{{- end }}
+{{- end }}

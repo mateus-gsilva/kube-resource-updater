@@ -225,6 +225,9 @@ spec:
                 - name: OOM_FLOOR_ENABLED
                   value: {{ if kindIs "invalid" .Values.config.oomFloorEnabled }}"true"{{ else }}{{ include "kube-resource-updater.bool" .Values.config.oomFloorEnabled | default "false" | quote }}{{ end }}
                 {{- end }}
+                {{- with (include "kube-resource-updater.observability.env" (dict "ctx" . "component" "sync") | trim) }}
+                {{- . | nindent 16 }}
+                {{- end }}
                 {{- with .Values.extraEnvVars }}
                 {{- toYaml . | nindent 16 }}
                 {{- end }}

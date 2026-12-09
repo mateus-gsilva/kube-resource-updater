@@ -1,0 +1,251 @@
+"""`explain`: why does this workload get these resources? Read-only.
+
+Runs the sync's own computation for ONE workload — the same discovery,
+annotation resolution, live-CR baseline, OOM scan and `_build_containers_payload`
+pipeline — and prints the decision records it produces. It never writes: no
+git, no apply, no status patch, no event, and no telemetry run is started
+(no spans, no push). The only I/O is reads of the cluster API and Prometheus.
+
+    python main.py explain <namespace>/<workload>
+    python main.py explain <namespace>/<kind>/<workload> --json
+
+`<kind>` (deployment, statefulset, daemonset, cronjob) is only needed when two
+workloads of different kinds share a name.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from typing import Any, TextIO
+
+from kubernetes.client.rest import ApiException
+
+from src import decisions as _decisions
+from src.overrides import (
+    is_namespace_enabled,
+    is_workload_skipped,
+    resolve_for_workload,
+    resolve_skip_containers,
+)
+from src.workload import list_workloads
+from src.writeback_webhook import (
+    CR_NAME_MAX,
+    _build_containers_payload,
+    cr_name_collisions,
+    cr_name_for,
+    detect_oom_events,
+    fetch_oom_state,
+    resolve_workload_policy,
+)
+
+KINDS = ("deployment", "statefulset", "daemonset", "cronjob")
+
+
+def parse_target(target: str) -> tuple[str, str | None, str] | None:
+    """`ns/name` or `ns/kind/name` -> (namespace, kind|None, name); None when malformed."""
+    parts = [p for p in (target or "").split("/")]
+    if len(parts) == 2 and all(parts):
+        return parts[0], None, parts[1]
+    if len(parts) == 3 and all(parts) and parts[1].lower() in KINDS:
+        return parts[0], parts[1].lower(), parts[2]
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Computation                                                                  #
+# --------------------------------------------------------------------------- #
+
+def run_explain(target: str, cfg, *, apps_api, batch_api, core_api, custom_api,
+                as_json: bool = False, out: TextIO | None = None, err: TextIO | None = None) -> int:
+    """Compute and print the decision for `target`. Returns a process exit code.
+
+    Results go to `out`; errors and warnings to `err` (stderr), so `--json` on
+    stdout stays machine-readable. A cluster read that fails is an error, never
+    a guess: a baseline that could not be read is not "no CR yet".
+    """
+    out = out or sys.stdout
+    err = err or sys.stderr
+    parsed = parse_target(target)
+    if parsed is None:
+        print(f"explain: bad target {target!r}; use <namespace>/<workload> "
+              f"or <namespace>/<kind>/<workload> (kind: {', '.join(KINDS)})", file=err)
+        return 2
+    namespace, kind, name = parsed
+
+    try:
+        ns_obj = core_api.read_namespace(namespace)
+    except ApiException as exc:
+        print(f"explain: could not read namespace {namespace}: {exc.status} {exc.reason}", file=err)
+        return 1
+    ns_annotations = dict(getattr(getattr(ns_obj, "metadata", None), "annotations", None) or {})
+    notes: list[str] = []
+    if not is_namespace_enabled(ns_annotations):
+        notes.append(f"namespace {namespace} is not opted in "
+                     "(kube-resource-updater.enabled != \"true\"): a sync would skip it; "
+                     "this is what it WOULD compute")
+
+    failed: set[str] = set()
+    everything = list_workloads(apps_api, [namespace], batch_api=batch_api, failed_namespaces=failed)
+    if failed:
+        print(f"explain: could not list the workloads of {namespace} (see the log above); "
+              "refusing to answer from a partial list", file=err)
+        return 1
+    found = [w for w in everything
+             if w.target_name == name and (kind is None or w.target_kind.lower() == kind)]
+    if not found:
+        print(f"explain: workload {namespace}/{name} not found "
+              "(Deployment, StatefulSet, DaemonSet or CronJob)", file=err)
+        return 1
+    if len(found) > 1:
+        kinds = ", ".join(sorted(w.target_kind for w in found))
+        print(f"explain: {namespace}/{name} exists as more than one kind ({kinds}); "
+              f"say which with {namespace}/<kind>/{name}", file=err)
+        return 1
+    rec = found[0]
+
+    # The CR the sync would read and write for this workload: same naming as `_build_entries`.
+    cr_name = cr_name_for(rec, cr_name_collisions(everything))
+    if len(cr_name) > CR_NAME_MAX:
+        print(f"explain: {namespace}/{name}: the CR name {cr_name!r} is {len(cr_name)} characters, over the "
+              f"{CR_NAME_MAX} limit: a sync SKIPS this workload (cr_name_too_long); nothing is computed. "
+              "Rename the workload to fit.", file=out)
+        return 0
+
+    if is_workload_skipped(rec.annotations):
+        notes.append("the workload carries kube-resource-updater.skip=true: a sync skips it")
+
+    eff = resolve_for_workload(cfg, ns_annotations, rec.annotations,
+                               namespace_name=namespace, workload_name=rec.target_name)
+    rec.skip_containers = resolve_skip_containers(cfg.skip_containers, ns_annotations, rec.annotations)
+
+    live_failed: set[str] = set()
+    state = fetch_oom_state(custom_api, [namespace], failed_namespaces=live_failed)
+    if live_failed:
+        print(f"explain: could not read the ResourceOverrides of {namespace} (RBAC or API error, see the log "
+              "above); refusing to guess the current values or call this a first write", file=err)
+        return 1
+    oom_state = state.get((namespace, cr_name))
+
+    policy = resolve_workload_policy(cfg, ns_annotations, rec.annotations)
+    events: dict = {}
+    if cfg.resource.oom_detection_enabled:
+        oom_failed: set[str] = set()
+        found_events = detect_oom_events(core_api, [namespace], {(namespace, rec.target_name)},
+                                         failed_namespaces=oom_failed)
+        if oom_failed:
+            print(f"explain: could not scan the pods of {namespace} for OOM kills (see the log above); "
+                  "the OOM inputs would be wrong, so no answer is given", file=err)
+            return 1
+        events = {c: ev for (ns, wl, c), ev in found_events.items()
+                  if (ns, wl) == (namespace, rec.target_name)}
+
+    for note in notes:
+        print(f"NOTE: {note}", file=err if as_json else out)
+    with _decisions.capture() as records:
+        _build_containers_payload(
+            rec, eff,
+            oom_state=oom_state, oom_events=events, oom_eligible=policy.oom_eligible,
+            oom_floor_enabled=policy.oom_floor_enabled, oom_floor_reset=policy.oom_floor_reset,
+            health_gate_enabled=policy.health_gate_enabled,
+        )
+    records = list(records)
+
+    if as_json:
+        for record in records:
+            print(json.dumps(record, separators=(",", ":"), default=str), file=out)
+        return 0
+    print(render(rec, eff, records, [], live=oom_state is not None), file=out)
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# Rendering                                                                    #
+# --------------------------------------------------------------------------- #
+
+def _fmt(value: Any, resource: str) -> str:
+    if value is None:
+        return "—"
+    if resource == "cpu":
+        return f"{value}m"
+    gi, mi = 1 << 30, 1 << 20
+    if value >= gi and value % gi == 0:
+        return f"{value // gi}Gi"
+    return f"{round(value / mi)}Mi"
+
+
+def _pair(d: dict | None, resource: str) -> str:
+    d = d or {}
+    return f"request {_fmt(d.get('request'), resource)}  limit {_fmt(d.get('limit'), resource)}"
+
+
+def _stage_line(st: dict, resource: str) -> str:
+    name = f"{st['stage']:<17}"
+    if not st["evaluated"]:
+        return f"      {name} not evaluated"
+    detail = st.get("detail") or {}
+    if st["stage"] == "health_gate":
+        return f"      {name} {'HELD: ' + str(detail.get('reason')) if st['fired'] else 'passed'}"
+    if st["stage"] == "source":
+        return f"      {name} {detail.get('source')}: {_pair(st.get('after'), resource)}"
+    b, a = st.get("before") or {}, st.get("after") or {}
+    if not st["fired"]:
+        return f"      {name} no change"
+    moves = []
+    for field in ("request", "limit"):
+        if b.get(field) != a.get(field):
+            moves.append(f"{field} {_fmt(b.get(field), resource)} -> {_fmt(a.get(field), resource)}")
+    extra = {k: v for k, v in detail.items() if v not in (None, False)}
+    note = f"   ({', '.join(f'{k}={v}' for k, v in extra.items())})" if extra else ""
+    return f"      {name} FIRED  {'; '.join(moves)}{note}"
+
+
+def render(rec, eff, records: list[dict], notes: list[str], *, live: bool) -> str:
+    lines = [f"kube-resource-updater explain: {rec.namespace}/{rec.target_name} ({rec.target_kind})",
+             "Read-only: nothing is written; this is the decision a sync would make now."]
+    lines += [f"NOTE: {n}" for n in notes]
+    if not live:
+        lines.append("No live ResourceOverride yet: every value below would be a first write.")
+    if not records:
+        lines.append("No container produced a decision (all skipped by skipContainers, or the "
+                     "workload was skipped by a config check; see the warnings above).")
+        return "\n".join(lines)
+    containers = list(dict.fromkeys(r["container"] for r in records))
+    for container in containers:
+        lines += ["", f"Container {container}"]
+        for r in [x for x in records if x["container"] == container]:
+            res = r["resource"]
+            unit = "millicores" if res == "cpu" else "bytes, shown as Mi/Gi"
+            lines.append(f"  {res} ({unit})")
+            cur = r["inputs"].get("current")
+            lines.append(f"    live CR          {_pair(cur, res) if cur else 'none (first write)'}")
+            prom = r["inputs"]["prometheus"]
+            raw, am, margins = prom.get("raw") or {}, prom.get("after_margin") or {}, prom.get("margins") or {}
+            cfg = r["config"]
+            pct = cfg.get("cpu_percentile" if res == "cpu" else "mem_percentile")
+            rw = cfg.get("cpu_request_window" if res == "cpu" else "mem_request_window")
+            lw = cfg.get("cpu_limit_window" if res == "cpu" else "mem_limit_window")
+            lines.append(f"    Prometheus raw   request {_fmt(raw.get('request'), res)} (p{round((pct or 0) * 100)} "
+                         f"over {rw})  limit {_fmt(raw.get('limit'), res)} (max over {lw})")
+            if am:
+                rm, lm = margins.get("request"), margins.get("limit")
+                lines.append(f"    after margin     request {_fmt(am.get('request'), res)} "
+                             f"(+{round((rm or 0) * 100)}%)  limit {_fmt(am.get('limit'), res)} "
+                             f"(+{round((lm or 0) * 100)}%)")
+            health = r["inputs"].get("health") or {}
+            if health.get("restarts") is not None or health.get("cpu_samples") is not None:
+                lines.append(f"    sample quality   restarts {health.get('restarts')}/"
+                             f"{health.get('max_restarts')}  samples cpu {health.get('cpu_samples')}/"
+                             f"{health.get('cpu_expected')} mem {health.get('mem_samples')}/"
+                             f"{health.get('mem_expected')}")
+            lines.append("    guards, in order:")
+            lines += [_stage_line(st, res) for st in r["stages"]]
+            em = r.get("emitted")
+            outcome = r["outcome"] + (f" ({r['reason']})" if r["reason"] else "")
+            if r["outcome"] == "omitted":
+                lines.append(f"    result           {outcome}: nothing would be written for this container")
+            else:
+                verdict = "changed vs live CR" if r["changed"] else "same as live CR"
+                written = f"{em['request'] or '—'} / {em['limit'] or '—'}" if em else "—"
+                lines.append(f"    result           {_pair({'request': r['recommended_request'], 'limit': r['recommended_limit']}, res)}"
+                             f"  [{outcome}, {verdict}]  written: request/limit = {written}")
+    return "\n".join(lines)

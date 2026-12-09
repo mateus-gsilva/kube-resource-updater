@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import random
 import threading
+import time
 from dataclasses import dataclass, field
 from collections.abc import Callable, Iterable
 
@@ -28,6 +29,7 @@ from kubernetes import client, watch
 
 from src import log as _log_module
 from src.namespaces import NamespacePolicy
+from src import metrics as _metrics
 from src.overrides import is_namespace_enabled
 
 _log = _log_module.get(__name__)
@@ -143,6 +145,19 @@ class ResourceOverrideCache:
         # Receives the full CR list after every (re)list, after any synthetic
         # events — consumers record it as last-known state (no side effects).
         self._seed_callback = seed_callback
+        # Wall-clock time of the last completed full list (bootstrap or
+        # reconnect); feeds the cache_age_seconds metric.
+        self._last_list_at: float | None = None
+        self._last_event_at: float | None = None
+
+    def stats(self) -> tuple[int, float | None]:
+        """`(objects cached, unix time of the last full list or None)` — for metrics."""
+        with self._lock:
+            return sum(len(idx.overrides) for idx in self._index.values()), self._last_list_at
+
+    def last_event_at(self) -> float | None:
+        """Unix time of the last watch event or full list (whichever is later) — for metrics."""
+        return self._last_event_at
 
     # ------------------------------------------------------------------ #
     # Lifecycle                                                            #
@@ -228,6 +243,8 @@ class ResourceOverrideCache:
                 # Re-list from scratch on any unexpected error. The watch API itself
                 # signals 410 Gone via a normal stream end; we re-list with the new RV.
                 _log.warning("resource-override watch interrupted; re-listing", exc_info=True)
+                _metrics.inc("resource_updater_webhook_watch_reconnects_total",
+                             cache="resourceoverrides")
                 try:
                     self._initial_list()
                     consecutive_fail = 0
@@ -279,6 +296,7 @@ class ResourceOverrideCache:
                 for name, ro in idx.overrides.items()
             }
             self._index = new_index
+            self._last_list_at = self._last_event_at = time.time()
         self._ready.set()
 
         cr_count = sum(len(idx.overrides) for idx in new_index.values())
@@ -327,6 +345,7 @@ class ResourceOverrideCache:
             w.stop()
 
     def _apply_event(self, event: dict) -> None:
+        self._last_event_at = time.time()
         kind = event.get("type")
         obj = event.get("object") or {}
         ro = _parse(obj)
@@ -486,6 +505,17 @@ class NamespaceCache:
         self._ready = threading.Event()
         self._thread: threading.Thread | None = None
         self._resource_version: str | None = None
+        self._last_list_at: float | None = None
+        self._last_event_at: float | None = None
+
+    def stats(self) -> tuple[int, float | None]:
+        """`(namespaces cached, unix time of the last full list or None)` — for metrics."""
+        with self._lock:
+            return len(self._namespaces), self._last_list_at
+
+    def last_event_at(self) -> float | None:
+        """Unix time of the last watch event or full list (whichever is later) — for metrics."""
+        return self._last_event_at
 
     # ------------------------------------------------------------------ #
     # Lifecycle                                                            #
@@ -573,6 +603,7 @@ class NamespaceCache:
                 consecutive_fail = 0
             except Exception:
                 _log.warning("namespace watch interrupted; re-listing", exc_info=True)
+                _metrics.inc("resource_updater_webhook_watch_reconnects_total", cache="namespaces")
                 try:
                     self._initial_list()
                     consecutive_fail = 0
@@ -602,6 +633,7 @@ class NamespaceCache:
             new_index[meta.name] = dict(meta.annotations or {})
         with self._lock:
             self._namespaces = new_index
+            self._last_list_at = self._last_event_at = time.time()
         self._ready.set()
         annotated = sum(1 for ann in new_index.values() if is_namespace_enabled(ann))
         selected = sum(1 for name, ann in new_index.items() if self._policy.is_enabled(name, ann))
@@ -624,6 +656,7 @@ class NamespaceCache:
             w.stop()
 
     def _apply_event(self, event: dict) -> None:
+        self._last_event_at = time.time()
         kind = event.get("type")
         obj = event.get("object")
         if obj is None:

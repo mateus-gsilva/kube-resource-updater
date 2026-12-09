@@ -12,6 +12,7 @@ import requests
 
 from . import log as _log_module
 from .config import DEFAULT_SANITY_QUERY
+from . import runstats as _runstats
 
 _log = _log_module.get(__name__)
 
@@ -173,6 +174,29 @@ def _escape_label_regex(s: str) -> str:
     """
     # Escape regex specials first using re.escape, then label-string-escape.
     return _escape_label_value(re.escape(s))
+
+
+def _instant_query(prometheus_url: str, query: str, kind: str, namespace: str,
+                   container: str) -> list:
+    """Run one instant query and return its `data.result` list.
+
+    Raises on any transport / HTTP / body error; callers decide what a failure
+    means. Every call is one `kru.prometheus.query` span and one timing sample
+    in the run's metrics (`kind` names the query: cpu_request, cpu_limit,
+    mem_request, mem_limit, restarts, cpu_samples, mem_samples).
+    """
+    obs = _runstats.observe_query(kind, namespace, container, query)
+    try:
+        # `_get`: the configured headers / credentials, and no redirect following.
+        resp = _get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
+        resp.raise_for_status()
+        results = resp.json().get("data", {}).get("result", [])
+    except BaseException as exc:
+        obs.finish(error=exc)
+        raise
+    obs.finish(series=len(results))
+    return results
+
 
 _cache: dict[tuple, int | None] = {}
 _mem_cache: dict[tuple, int | None] = {}
@@ -419,9 +443,7 @@ def query_cpu_max_m(
         f"[{window}:{step}])"
     )
     try:
-        resp = _get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
-        resp.raise_for_status()
-        results = resp.json().get("data", {}).get("result", [])
+        results = _instant_query(prometheus_url, query, "cpu_limit", namespace, container)
         if not results:
             _log.warning("[prometheus] no CPU limit data for %s/%s (url: %s)", namespace, container, prometheus_url)
             _cache[key] = None
@@ -465,9 +487,7 @@ def query_memory_max_bytes(
         f'{{namespace="{ns_e}",container="{c_e}"{pod_filter}}}[{window}])'
     )
     try:
-        resp = _get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
-        resp.raise_for_status()
-        results = resp.json().get("data", {}).get("result", [])
+        results = _instant_query(prometheus_url, query, "mem_limit", namespace, container)
         if not results:
             _log.warning("[prometheus] no working set data for %s/%s (url: %s)", namespace, container, prometheus_url)
             _mem_cache[key] = None
@@ -524,9 +544,7 @@ def query_cpu_request_m(
         f")[{window}:1m])"
     )
     try:
-        resp = _get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
-        resp.raise_for_status()
-        results = resp.json().get("data", {}).get("result", [])
+        results = _instant_query(prometheus_url, query, "cpu_request", namespace, container)
         if not results:
             _log.warning("[prometheus] no CPU request data for %s/%s (url: %s)", namespace, container, prometheus_url)
             _req_cpu_cache[key] = None
@@ -573,9 +591,7 @@ def query_mem_request_bytes(
         f")[{window}:5m])"
     )
     try:
-        resp = _get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
-        resp.raise_for_status()
-        results = resp.json().get("data", {}).get("result", [])
+        results = _instant_query(prometheus_url, query, "mem_request", namespace, container)
         if not results:
             _log.warning("[prometheus] no memory request data for %s/%s (url: %s)", namespace, container, prometheus_url)
             _req_mem_cache[key] = None
@@ -637,9 +653,7 @@ def query_restart_count(
     last_exc: Exception | None = None
     for _attempt in range(2):
         try:
-            resp = _get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
-            resp.raise_for_status()
-            results = resp.json().get("data", {}).get("result", [])
+            results = _instant_query(prometheus_url, query, "restarts", namespace, container)
         except Exception as exc:
             last_exc = exc
             continue
@@ -752,10 +766,9 @@ def _run_sample_count_query(
     produces no request/limit values, so the existing "no Prom data" path
     already skips it — the coverage gate does not need to duplicate that.
     """
+    kind = f"{cache_key[0]}_samples"
     try:
-        resp = _get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
-        resp.raise_for_status()
-        results = resp.json().get("data", {}).get("result", [])
+        results = _instant_query(prometheus_url, query, kind, namespace, container)
         if not results:
             _sample_count_cache[cache_key] = None
             return None
