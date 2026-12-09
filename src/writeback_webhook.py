@@ -1471,13 +1471,21 @@ def _build_containers_payload(
             continue
         payload.append(entry)
         if rc.apply_thresholds_enabled:
-            wanted = _enforce_floors(res_wanted, bounds)
+            # Same bounds pass as step 5, so the held and the written path
+            # resolve a floor-vs-ceiling conflict identically (the ceiling
+            # caps OOM growth) and consecutive syncs agree.
+            wanted = _enforce_floors(_clamp_to_ceilings(res_wanted, bounds), bounds)
             if not rc.emit_cpu_limits:
                 wanted = _drop_cpu_limit(wanted)
-            floor_b = prior_floor.get(c.container_name) if oom_floor_enabled else 0
-            old_lim = ((old_res or {}).get("limits") or {}).get("memory")
-            oom_driven = bump_took_effect or bool(
-                floor_b and (not old_lim or _parse_memory_bytes(old_lim) < floor_b))
+            # OOM-driven only when the bump / sticky floor actually raises the
+            # EMITTED memory (after policy, cap and bounds) above the live CR;
+            # a floor that cannot land (shrinkOnly, freeze, ceiling) must not
+            # exempt the workload from the deadband every sync.
+            floor_b = prior_floor.get(c.container_name, 0) if oom_floor_enabled else 0
+            live_lim = ((old_res or {}).get("limits") or {}).get("memory")
+            floor_lands = bool(floor_b) and (
+                not live_lim or _parse_memory_bytes(live_lim) < floor_b)
+            oom_driven = (bump_took_effect or floor_lands) and _memory_above(res, old_res)
             threshold_rows.append((c.container_name, wanted, oom_driven))
 
     # ── (7) Apply thresholds (deadband) ───────────────────────────────────
@@ -1501,9 +1509,14 @@ def _build_containers_payload(
                 old = prev_res_lookup[p["name"]]
                 kept_res = {"requests": dict(old.get("requests") or {}),
                             "limits": dict(old.get("limits") or {})}
+                # Same steps (3), (4), (5), (5b) as the written path, so both
+                # resolve policy and bounds conflicts identically.
                 floor_b = prior_floor.get(p["name"]) if oom_floor_enabled else 0
                 if floor_b:
                     kept_res = _apply_oom_floor(kept_res, floor_b, rc.memory_limit_multiplier)
+                if cfg.grow_only or cfg.shrink_only:
+                    kept_res = _apply_grow_shrink(kept_res, old_res=old, grow_only=cfg.grow_only,
+                                                  shrink_only=cfg.shrink_only)
                 kept_res = _enforce_floors(_clamp_to_ceilings(kept_res, bounds), bounds)
                 if not rc.emit_cpu_limits:
                     kept_res = _drop_cpu_limit(kept_res)
@@ -1778,6 +1791,16 @@ def _payload_entry(name: str, res: dict, emit_cpu_limits: bool) -> dict | None:
         # limits sub-tree; an absent key would leave a template CPU limit.
         entry["limits"] = {}
     return entry
+
+
+def _memory_above(res: dict, live: dict | None) -> bool:
+    """True when `res` emits a memory request or limit above the live one."""
+    for section in ("limits", "requests"):
+        new_v = (res.get(section) or {}).get("memory")
+        old_v = ((live or {}).get(section) or {}).get("memory")
+        if new_v and (not old_v or _parse_memory_bytes(new_v) > _parse_memory_bytes(old_v)):
+            return True
+    return False
 
 
 def _change_passes(new_v: str, old_v: str, is_cpu: bool, rc) -> bool:

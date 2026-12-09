@@ -115,6 +115,7 @@ Run:
 #   section_direct_delete_paths                   direct mode — every delete re-checks managed-by on the object
 #   section_gitops_unreadable_live_state          gitops — unreadable live CRs leave that namespace's file untouched
 #   section_apply_thresholds                      Apply thresholds — unit AND percent deadband per resource
+#   section_apply_threshold_oom_and_policies      Apply thresholds — OOM floors, ceilings, cooldown, policies
 #   section_goal_presets                          Goal presets — cpuGoal / memGoal precedence
 #   section_ceilings_on_kept_values               Ceilings re-applied to values kept from the live CR
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
@@ -13054,6 +13055,208 @@ def section_apply_thresholds() -> None:
            out["app"]["requests"]["cpu"], "101m")
 
 
+def section_apply_threshold_oom_and_policies() -> None:
+    """Apply thresholds vs OOM floors, ceilings, cooldown, grow/shrink and holds.
+
+    - Floor vs ceiling resolves the same way on the written and the held path
+      (the ceiling caps OOM growth), so two syncs in a row give the same CR.
+    - A container counts as OOM-driven only when the bump / sticky floor
+      actually raises the EMITTED memory limit above the live one after every
+      clamp; a floor that cannot land (shrinkOnly, freeze, ceiling) does not
+      let its siblings bypass the deadband.
+    - Every exemption is paired with a control where the same small move is
+      held, so the asserts fail if the exemption (or the feature) is removed.
+    """
+    _section("Apply thresholds — OOM floors, ceilings, cooldown, policies")
+
+    import datetime as _dt
+    from types import SimpleNamespace
+    from src.health import HoldVerdict
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback_webhook import LAST_CHANGED_ANNOTATION, OomEvent, _build_containers_payload
+
+    M = 1024 * 1024
+    G = 1024 * M
+
+    def _cfg(**rc_attrs):
+        cfg = _base_config()
+        cfg.prometheus_url = "http://prom:9090"
+        cfg.resource.min_cpu_change_m = 10
+        cfg.resource.min_cpu_change_percent = 10
+        cfg.resource.min_memory_change_mi = 64
+        cfg.resource.min_memory_change_percent = 10
+        for k, v in rc_attrs.items():
+            setattr(cfg.resource, k, v)
+        return cfg
+
+    def _prom(cpu_req, mem_req_mi, cpu_lim, mem_lim_mi):
+        return SimpleNamespace(cpu_request_m=cpu_req, memory_request_bytes=mem_req_mi * M,
+                               cpu_limit_m=cpu_lim, memory_limit_bytes=mem_lim_mi * M)
+
+    def _res(rc_, rm, lc, lm):
+        return {"requests": {"cpu": rc_, "memory": rm}, "limits": {"cpu": lc, "memory": lm}}
+
+    def _build(cfg, prom_by, live, floor=None, events=None, anns=None, held=()):
+        rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                    containers=[_CRec(container_name=n) for n in prom_by])
+        state = {"containers": {n: {"requests": dict(r["requests"]), "limits": dict(r["limits"])}
+                                for n, r in live.items()},
+                 "floor": dict(floor or {}), "annotations": dict(anns or {})}
+
+        def _gate(_url, _ns, container, *_a, **_k):
+            if container in held:
+                return HoldVerdict(True, "crash-loop", "held for test")
+            from src.health import NOT_HELD
+            return NOT_HELD
+        with patch("src.writeback_webhook.assess_container", side_effect=_gate), \
+                patch("src.writeback_webhook._query_prom_values",
+                      side_effect=lambda c, *_a, **_k: prom_by[c.container_name]):
+            payload, _a, _h = _build_containers_payload(
+                rec, cfg, oom_state=state, oom_events=events or {}, oom_eligible=True,
+                health_gate_enabled=bool(held),
+            )
+        return {p["name"]: {"requests": p.get("requests", {}), "limits": p.get("limits", {})}
+                for p in payload}
+
+    # ── (1) floor vs ceiling: identical on both paths, stable across syncs ──
+    cfg = _cfg(max_memory_limit_mi=2048)
+    prom = {"app": _prom(101, 1024, 400, 2048)}
+    live1 = {"app": _res("100m", "1Gi", "400m", "3Gi")}
+    s1 = _build(cfg, prom, live1, floor={"app": 3 * G})
+    s2 = _build(cfg, prom, s1, floor={"app": 3 * G})
+    s3 = _build(cfg, prom, s2, floor={"app": 3 * G})
+    _check("[floor-vs-ceiling] maxMemoryLimitMi caps the sticky OOM floor",
+           s1["app"]["limits"]["memory"], "2Gi")
+    _check("[floor-vs-ceiling] second sync reproduces the first (no flip-flop)", s2, s1)
+    _check("[floor-vs-ceiling] third sync too", s3, s2)
+    cfg = _cfg(max_memory_request_mi=512)
+    live1 = {"app": _res("100m", "1Gi", "400m", "3Gi")}
+    s1 = _build(cfg, prom, live1, floor={"app": 3 * G})
+    s2 = _build(cfg, prom, s1, floor={"app": 3 * G})
+    _check("[floor-vs-ceiling] maxMemoryRequestMi caps the floor-scaled request",
+           s1["app"]["requests"]["memory"], "512Mi")
+    _check("[floor-vs-ceiling] request variant stable across syncs", s2, s1)
+
+    # ── (2) sticky floor: OOM-driven only when it lands ────────────────────
+    two_prom = {"app": _prom(101, 1024, 400, 2048), "side": _prom(102, 256, 200, 512)}
+    two_live = {"app": _res("100m", "1Gi", "400m", "2Gi"),
+                "side": _res("100m", "256Mi", "200m", "512Mi")}
+    out = _build(_cfg(), two_prom, two_live, floor={"app": 3 * G})
+    _check("[sticky-floor] floor above the live limit lands and is written",
+           out["app"]["limits"]["memory"], "3Gi")
+    _check("[sticky-floor] ...and carries the sibling's small move (OOM-driven exemption)",
+           out["side"]["requests"]["cpu"], "102m")
+    out = _build(_cfg(), two_prom, two_live)
+    _check("[sticky-floor control] without the floor the same moves are held",
+           (out["app"]["requests"]["cpu"], out["side"]["requests"]["cpu"]), ("100m", "100m"))
+    # Under shrinkOnly the sibling's small move is a DECREASE (allowed by
+    # the policy), so only the deadband can hold it.
+    shrink_prom = {"app": _prom(99, 1024, 400, 2048), "side": _prom(98, 256, 200, 512)}
+    cfg = _cfg()
+    cfg.shrink_only = True
+    out = _build(cfg, shrink_prom, two_live, floor={"app": 3 * G})
+    _check("[stuck-floor] shrinkOnly blocks the floor → sibling's small decrease held",
+           (out["app"]["limits"]["memory"], out["side"]["requests"]["cpu"]), ("2Gi", "100m"))
+    cfg = _cfg(min_cpu_change_m=0, min_cpu_change_percent=0, min_memory_change_mi=0,
+               min_memory_change_percent=0)
+    cfg.shrink_only = True
+    out = _build(cfg, shrink_prom, two_live, floor={"app": 3 * G})
+    _check("[stuck-floor control] the same decrease is written with thresholds off",
+           out["side"]["requests"]["cpu"], "98m")
+    cfg = _cfg()
+    cfg.grow_only = cfg.shrink_only = True
+    out = _build(cfg, two_prom, two_live, floor={"app": 3 * G})
+    _check("[stuck-floor] freeze (growOnly+shrinkOnly) → no OOM bypass, all held",
+           (out["app"]["limits"]["memory"], out["side"]["requests"]["cpu"]), ("2Gi", "100m"))
+    out = _build(_cfg(max_memory_limit_mi=2048), two_prom, two_live, floor={"app": 3 * G})
+    _check("[stuck-floor] floor capped back to the live limit by the ceiling → held",
+           out["side"]["requests"]["cpu"], "100m")
+
+    # ── fresh OOM bump vs control ─────────────────────────────────────────
+    ev = OomEvent(namespace="ns", workload_name="api", container="app",
+                  finished_at="2026-12-01T00:00:00Z", trap_limit_bytes=2 * G)
+    out = _build(_cfg(), two_prom, two_live, events={"app": ev})
+    _check("[oom-bump] fresh bump written with the sibling's small move",
+           (out["app"]["limits"]["memory"], out["side"]["requests"]["cpu"]), ("3Gi", "102m"))
+    cfg = _cfg()
+    cfg.shrink_only = True
+    out = _build(cfg, shrink_prom, two_live, events={"app": ev})
+    _check("[oom-bump] bump suppressed by shrinkOnly does not bypass the deadband",
+           out["side"]["requests"]["cpu"], "100m")
+
+    # ── cooldown ───────────────────────────────────────────────────────────
+    now = _dt.datetime(2026, 12, 9, 12, 0, 0, tzinfo=_dt.timezone.utc)
+    recent = {LAST_CHANGED_ANNOTATION: "2026-12-09T11:00:00Z"}
+    big = {"app": _prom(300, 2048, 1200, 4096), "side": _prom(300, 1024, 600, 2048)}
+    with patch("src.writeback_webhook._utcnow", return_value=now):
+        out = _build(_cfg(cooldown_hours=24), big, two_live, anns=recent)
+        _check("[cooldown] in cooldown a large wanted move is not written",
+               (out["app"]["requests"]["cpu"], out["side"]["requests"]["cpu"]), ("100m", "100m"))
+        out = _build(_cfg(cooldown_hours=24), big, two_live, anns=recent, events={"app": ev})
+        _check("[cooldown] a fresh OOM in cooldown is still written",
+               out["app"]["limits"]["memory"], "3Gi")
+        _check("[cooldown] ...siblings keep their cooled live values",
+               out["side"]["requests"]["cpu"], "100m")
+
+    # ── growOnly / shrinkOnly ────────────────────────────────────────────
+    down = {"app": _prom(50, 512, 200, 1024), "side": _prom(50, 128, 100, 256)}
+    cfg = _cfg()
+    cfg.grow_only = True
+    out = _build(cfg, down, two_live)
+    _check("[growOnly] a large decrease blocked by growOnly leaves live values",
+           out, {n: dict(r) for n, r in two_live.items()})
+    up = {"app": _prom(300, 1024, 400, 2048), "side": _prom(102, 256, 200, 512)}
+    cfg = _cfg()
+    cfg.shrink_only = True
+    out = _build(cfg, up, two_live)
+    _check("[shrinkOnly] a large increase blocked by shrinkOnly is not a passing change",
+           (out["app"]["requests"]["cpu"], out["side"]["requests"]["cpu"]), ("100m", "100m"))
+    cfg = _cfg()
+    cfg.grow_only = True
+    out = _build(cfg, up, two_live)
+    _check("[growOnly control] the same increase under growOnly passes",
+           (out["app"]["requests"]["cpu"], out["side"]["requests"]["cpu"]), ("300m", "102m"))
+
+    # ── sample-quality hold ──────────────────────────────────────────────
+    out = _build(_cfg(), {"app": _prom(300, 1024, 400, 2048), "side": _prom(102, 256, 200, 512)},
+                 two_live, held=("app",))
+    _check("[health-hold] held container's ignored move does not pass for its sibling",
+           (out["app"]["requests"]["cpu"], out["side"]["requests"]["cpu"]), ("100m", "100m"))
+
+    # ── hold path with floor + ceiling ───────────────────────────────────
+    out = _build(_cfg(min_cpu_request_m=105, max_cpu_limit_m=395),
+                 {"app": _prom(101, 1024, 400, 2048)},
+                 {"app": _res("100m", "1Gi", "400m", "2Gi")})
+    _check("[hold-path] held values raised to a floor and lowered to a ceiling",
+           (out["app"]["requests"]["cpu"], out["app"]["limits"]["cpu"]), ("105m", "395m"))
+
+    # ── discriminating exemptions (paired controls) ──────────────────────
+    small = {"app": _prom(101, 1024, 400, 2048)}
+    live_app = {"app": _res("100m", "1Gi", "400m", "2Gi")}
+    _check("[control] with a live CR the 1m move is held",
+           _build(_cfg(), small, live_app)["app"]["requests"]["cpu"], "100m")
+    rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                containers=[_CRec(container_name="app")])
+    with _no_health_gate(), patch("src.writeback_webhook._query_prom_values",
+                                  return_value=small["app"]):
+        p, _a, _h = _build_containers_payload(rec, _cfg(), oom_state=None, oom_events={},
+                                              oom_eligible=True, health_gate_enabled=False)
+    _check("[no-cr] the same 1m move with no live CR is written (exemption)",
+           p[0]["requests"]["cpu"], "101m")
+    out = _build(_cfg(), {"app": _prom(101, 1024, 400, 2048), "new": _prom(50, 64, 100, 128)},
+                 live_app)
+    _check("[structural] the same 1m move is written when a container is added",
+           out["app"]["requests"]["cpu"], "101m")
+    cfg = _cfg()
+    cfg.resource.emit_cpu_limits = False
+    _check("[structural] ...and when limits.cpu is dropped",
+           _build(cfg, small, live_app)["app"]["requests"]["cpu"], "101m")
+    _check("[disabled] the same 1m move with every threshold 0 is written",
+           _build(_cfg(min_cpu_change_m=0, min_cpu_change_percent=0, min_memory_change_mi=0,
+                       min_memory_change_percent=0), small, live_app)["app"]["requests"]["cpu"],
+           "101m")
+
+
 def section_goal_presets() -> None:
     """`cpuGoal` / `memGoal` — savings | balanced | reliability presets.
 
@@ -13653,6 +13856,7 @@ def main() -> int:
     section_direct_delete_paths()
     section_gitops_unreadable_live_state()
     section_apply_thresholds()
+    section_apply_threshold_oom_and_policies()
     section_goal_presets()
     section_ceilings_on_kept_values()
     section_overrides_unit_file()

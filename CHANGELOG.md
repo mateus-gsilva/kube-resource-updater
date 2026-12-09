@@ -40,6 +40,12 @@ unchanged; values files that set a percentile keep it.
   final bounds pass now clamps to the ceilings, lowers a request above a
   clamped limit so `limits >= requests` holds, then applies the `min*` floors,
   which still win.
+- Apply thresholds: a sticky OOM floor above a lowered `maxMemoryLimitMi` (or a
+  floor-scaled request above `maxMemoryRequestMi`) no longer alternates
+  between the held and the written value on consecutive syncs, and a floor
+  that cannot land (shrinkOnly, freeze, ceiling) no longer exempts the whole
+  workload from the deadband every sync. The held path now applies
+  growOnly/shrinkOnly like the written one.
 
 ---
 

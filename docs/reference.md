@@ -940,7 +940,7 @@ Every key in `config:` of [`values.yaml`](../charts/kube-resource-updater/values
 | `kube-resource-updater.memoryLimitMultiplier` | float | Same for memory |
 | `kube-resource-updater.minCpuRequestM` | int | Floor in millicores |
 | `kube-resource-updater.minMemoryRequestMi` | int | Floor in MiB |
-| `kube-resource-updater.maxMemoryLimitMi` | int | Hard ceiling, also caps OOM bumps |
+| `kube-resource-updater.maxMemoryLimitMi` | int | Hard ceiling, also caps OOM bumps and sticky OOM floors |
 | `kube-resource-updater.coldStartCpuFloorM` | int | Cold-start CPU floor (millicores) for a freshly-OOMed container with no Prometheus history; avoids the sub-10m CFS throttle trap. Default `10` |
 | `kube-resource-updater.growOnly` | bool | Only allow resources to increase this sync |
 | `kube-resource-updater.shrinkOnly` | bool | Only allow resources to decrease |
@@ -1103,11 +1103,18 @@ container writes the whole workload, small moves of its siblings included.
   similar to commercial rightsizers: `10m` / `10%` and `64Mi` / `10%`.
 - **Always written:** the first CR of a workload (no live CR), a container or
   a field added or removed (including `limits.cpu` dropped by
-  `emitCpuLimits: false`), and OOM-driven memory growth (a fresh bump that
-  took effect, or a sticky OOM floor above the live limit).
-- **Hard invariants still win.** Kept values go through the sticky OOM floor,
-  the `max*` ceilings and the `min*` floors again, so a newly tightened bound
-  applies even when the recommendation is held.
+  `emitCpuLimits: false`), and OOM-driven memory growth: a fresh bump that
+  took effect, or a sticky OOM floor above the live limit, **and** the memory
+  actually written is above the live value after growOnly/shrinkOnly, the
+  change cap and the bounds. A floor that cannot land (shrinkOnly, a freeze,
+  a `maxMemoryLimitMi` at or below the live limit) does not exempt the
+  workload, so its other containers stay under the deadband.
+- **Hard invariants still win, the same way on both paths.** Kept values go
+  through the sticky OOM floor, growOnly/shrinkOnly, the `max*` ceilings and
+  the `min*` floors again, so a newly tightened bound applies even when the
+  recommendation is held. The ceiling caps OOM growth (as it caps a fresh
+  bump), and the wanted value is compared after the same bounds, so two syncs
+  in a row produce the same CR.
 - **vs `maxChangePercent`.** The thresholds are a minimum move, the cap is a
   maximum one. The threshold compares the value the sync *wants* (before the
   cap) with the live CR, so a cap smaller than the threshold (e.g.
