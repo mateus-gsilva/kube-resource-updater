@@ -174,6 +174,12 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`. Every
 | `config.emitCpuLimits` | Write limits.cpu into the CR (false = requests-only CPU) | `true` |
 | `config.maxChangePercent` | Max % a value may move per sync vs its current value (0 = disabled) | `0` |
 | `config.cooldownHours` | Minimum hours between non-OOM changes of one workload (0 = disabled) | `0` |
+| `config.hpaMode` | How to treat an autoscaler on a Utilization target: adjust, preserve, preserveUnlessUnderProvisioned or ignore | `adjust` |
+| `config.hpaTargetMin` | Lowest target (percent) the tool will write to an autoscaler | `50` |
+| `config.hpaTargetMax` | Highest target (percent) the tool will write to an autoscaler | `90` |
+| `config.hpaSkipScaledResources` | Never rightsize the resources an autoscaler scales on | `false` |
+| `config.hpaScalePointHeadroom` | Fraction above observed usage the scale point must keep when the needed target is out of bounds | `0.2` |
+| `config.hpaAdapters` | Scaler adapter ids to look for besides plain HPAs (e.g. `[keda]`); each enabled id adds a read grant and, with `webhook.hpa.enabled`, a webhook rule | `[]` |
 | `config.oomDetectionEnabled` | Detect OOMKilled and bump memory at sync time | `true` |
 | `config.oomBumpFactor` | Multiplier on the limit at OOM time (1.5 = +50% headroom). Bumped value also stamped as the CR's `oom-floor` annotation. | `1.5` |
 | `config.oomFloorEnabled` | Make OOM bumps sticky via `oom-floor.<container>` annotation | `true` |
@@ -306,6 +312,7 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`. Every
 | `webhook.resources.limits` | CPU/memory limits for the webhook pod | `{"cpu":"200m","memory":"256Mi"}` |
 | `webhook.caBundle` | Optional base64-encoded CA bundle for the webhook TLS cert (default empty → in-process reconciler owns it) | `""` |
 | `webhook.validating.enabled` | Reject CR creates/updates whose selector + container set overlaps an existing CR in the same namespace. | `true` |
+| `webhook.hpa.enabled` | Mutate autoscaler targets at admission from ResourceOverride `spec.hpa` (separate webhook entry, `failurePolicy: Ignore`). GitOps engines see drift on `spec.metrics`: see docs/reference.md | `false` |
 | `webhook.autoRollout.enabled` | Cluster-wide default for the auto-rollout hierarchy. Per-workload / per-namespace annotations override this. | `false` |
 | `webhook.autoRollout.debounceSeconds` | How long to wait after the last CR change before patching the workload's PodTemplate. | `30` |
 | `webhook.autoRollout.maxConcurrent` | Max workload rollouts in progress at once (0 = unlimited) | `1` |

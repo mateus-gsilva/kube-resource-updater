@@ -4,6 +4,56 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## Unreleased
+
+**Added — HPA-aware rightsizing.** A HorizontalPodAutoscaler on a `Utilization`
+target scales on a percentage of the pod's request, so lowering a request alone
+makes the workload scale out earlier. The sync now reads the autoscalers that
+target each workload (autoscaling/v2 HPAs; `Resource` and `ContainerResource`
+cpu/memory metrics) and keeps the scale point `request x target` where it was:
+`new_target = round(current_request x current_target / new_request)`, computed
+on the pod-level sum of container requests (one container for container-scoped
+metrics). `AverageValue` and external metrics need no adjustment; the workload
+is rightsized as before.
+
+- `config.hpaMode` — `adjust` (default; out-of-bounds target is set to the
+  nearest bound of `hpaTargetMin` / `hpaTargetMax`, default 50 / 90, and the
+  lower scale point is accepted only while it stays `hpaScalePointHeadroom`,
+  default 0.2, above observed usage — otherwise the request is raised just
+  enough, so an idle HPA keeps its target untouched), `preserve` (clamp the
+  request instead), `preserveUnlessUnderProvisioned` (preserve, but allow
+  request increases when the HPA is saturated at maxReplicas) and `ignore`.
+  `hpaSkipScaledResources` leaves the resources an autoscaler scales on alone.
+  All overridable per namespace / workload (`kube-resource-updater.hpa*`),
+  with malformed annotations dropped with a warning.
+- The HPA step runs last in the pipeline (after OOM, growOnly / shrinkOnly,
+  `maxChangePercent`, cooldown and floors); the hard invariants (min / max
+  request, `limits >= requests`) are re-applied after it and the target is
+  derived from the request that ends up in the CR.
+- New optional `spec.hpa` on `ResourceOverride` (autoscaler `ref` + target
+  `averageUtilization` per metric), written in gitops and direct mode. The sync
+  never patches an autoscaler. Logs and the MR description show old / new target
+  and the scale-point math, and call out targets that must change while webhook
+  mutation is off.
+- `webhook.hpa.enabled` (default `false`): a separate webhook entry
+  (`failurePolicy: Ignore`, CREATE / UPDATE) rewrites the matching `Utilization`
+  targets of an admitted HPA from the CR named by `spec.hpa.ref`. Minimal and
+  idempotent; AverageValue metrics, generated HPAs and objects already at the
+  target are left alone. The new target reaches the autoscaler the next time it
+  is created or updated. GitOps drift on `spec.metrics`: Argo CD
+  `ignoreDifferences` + `RespectIgnoreDifferences=true`, Flux and `kubectl`
+  notes in the reference.
+- Optional scaler adapters (`config.hpaAdapters`, none by default): scalers
+  that generate an HPA from their own object plug in through
+  `src/hpa_adapters.py`; `keda` (ScaledObject cpu / memory triggers) ships. An
+  adapter whose CRD is absent is skipped. The chart grants read access and
+  webhook rules only for the adapters you enable.
+- Chart: `config.hpa*` values + schema, `spec.hpa` in the CRD, read-only
+  `horizontalpodautoscalers` RBAC (not rendered with `hpaMode: ignore`),
+  `webhook.hpa.enabled`, render-time validation.
+
+---
+
 ## 0.2.0 — Direct write-back and change guardrails (2026-10-15)
 
 **Added — `config.writebackMode: direct`.** The sync can server-side apply the
