@@ -4,6 +4,61 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## Unreleased
+
+**Added — apply thresholds (`config.minCpuChangeM`, `minCpuChangePercent`,
+`minMemoryChangeMi`, `minMemoryChangePercent`).** A deadband against noisy
+MRs: a workload's `ResourceOverride` changes only when, for at least one
+container, a CPU request/limit moves by at least the unit **and** the percent
+threshold, or a memory request/limit does (inclusive; the percent is of the
+larger of the live and new values, so a move and its reverse count alike);
+otherwise every container keeps its live values. Always written: a workload's
+first CR, a container or field added or removed, OOM-driven memory growth.
+Measured on the value the sync wants before `maxChangePercent`, so a cap
+smaller than the threshold still converges in capped steps. Kept values still
+pass the sticky OOM floor, the `max*` ceilings and the `min*` floors. All `0`
+by default (disabled); per-namespace / per-workload annotations, where a
+negative or non-numeric value is ignored with a warning.
+
+**Added — goal presets (`config.cpuGoal`, `config.memGoal`).** `savings`,
+`balanced` or `reliability` set a resource's request percentile and request
+margin (CPU p80/+5%, p90/+10%, p95/+20%; memory p85/+5%, p90/+10%,
+p99/+20%; `balanced` matches the defaults while `marginFraction` stays
+`0.10`). An explicit percentile / request margin wins over the goal at the
+same layer; a more specific layer wins whichever it sets, including a
+`marginFraction` over a less specific goal's margin; `cpuGoal: ""` (or
+`none`) clears an inherited goal. Unknown goals fail startup (and the chart schema) and are
+ignored with a warning in annotations.
+
+**Changed — the chart renders `config.cpuPercentile` / `memPercentile` as
+`""`.** Empty means "the goal's value, else `0.90`" — the effective default is
+unchanged; values files that set a percentile keep it.
+
+**Fixed:**
+
+- `max*` ceilings were not re-applied to values kept from the live CR. growOnly
+  keeping an old value, a cooldown, or a sample-quality hold could write a
+  request/limit above a `maxCpu*` / `maxMemory*` ceiling lowered since (e.g.
+  live `limits.cpu: 400m` stayed at `400m` under `maxCpuLimitM: 300`). The
+  final bounds pass now clamps to the ceilings, lowers a request above a
+  clamped limit so `limits >= requests` holds, then applies the `min*` floors,
+  which still win.
+- Apply thresholds: a sticky OOM floor above a lowered `maxMemoryLimitMi` (or a
+  floor-scaled request above `maxMemoryRequestMi`) no longer alternates
+  between the held and the written value on consecutive syncs, and a floor
+  that cannot land (shrinkOnly, freeze, ceiling) no longer exempts the whole
+  workload from the deadband every sync. The held path now applies
+  growOnly/shrinkOnly like the written one.
+- `nan` / `inf` were accepted for float settings (an apply threshold of `nan`
+  held a workload forever, an `inf` change cap disabled it): they now fail
+  startup and are ignored with a warning in annotations. Percent thresholds
+  above 100 are rejected the same way. A startup warning names the resource
+  left ungated when only CPU or only memory thresholds are set.
+- The per-workload `[override]` log line now shows the apply thresholds and
+  the effective request margins (including goal-derived ones).
+
+---
+
 ## 0.2.0 — Direct write-back and change guardrails (2026-10-15)
 
 **Added — `config.writebackMode: direct`.** The sync can server-side apply the

@@ -154,8 +154,10 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`. Every
 | `config.logLevel` | Log level: DEBUG, INFO, WARNING, ERROR | `INFO` |
 | `config.logFormat` | Log format: text or json | `text` |
 | `config.logColor` | ANSI-color output for text logs: auto (color when text format), always, never. Default "auto" emits muted 256-color escapes tuned for white-bg log viewers (Argo CD, GitLab Job logs, xterm-light). Set "never" to drop the escape sequences entirely (e.g. when piping through a non-ANSI-aware aggregator). JSON format already strips ANSI regardless. | `auto` |
-| `config.cpuPercentile` | Percentile for CPU request estimation (prometheus source) | `0.90` |
-| `config.memPercentile` | Percentile for memory request estimation (prometheus source) | `0.90` |
+| `config.cpuGoal` | CPU recommendation goal preset (savings \| balanced \| reliability; empty = none) | `""` |
+| `config.memGoal` | Memory recommendation goal preset (savings \| balanced \| reliability; empty = none) | `""` |
+| `config.cpuPercentile` | Percentile for CPU request estimation (empty = cpuGoal preset, else 0.90) | `""` |
+| `config.memPercentile` | Percentile for memory request estimation (empty = memGoal preset, else 0.90) | `""` |
 | `config.cpuRequestWindow` | Lookback window for CPU request percentile | `3d` |
 | `config.memRequestWindow` | Lookback window for memory request percentile | `8d` |
 | `config.cpuLimitWindow` | Lookback window for CPU limit (max_over_time) | `7d` |
@@ -174,6 +176,10 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`. Every
 | `config.emitCpuLimits` | Write limits.cpu into the CR (false = requests-only CPU) | `true` |
 | `config.maxChangePercent` | Max % a value may move per sync vs its current value (0 = disabled) | `0` |
 | `config.cooldownHours` | Minimum hours between non-OOM changes of one workload (0 = disabled) | `0` |
+| `config.minCpuChangeM` | Minimum CPU change in millicores worth writing (0 = no unit threshold) | `0` |
+| `config.minCpuChangePercent` | Minimum CPU change in percent of max(current, new) worth writing (0 = no percent threshold, at most 100) | `0` |
+| `config.minMemoryChangeMi` | Minimum memory change in MiB worth writing (0 = no unit threshold) | `0` |
+| `config.minMemoryChangePercent` | Minimum memory change in percent of max(current, new) worth writing (0 = no percent threshold, at most 100) | `0` |
 | `config.oomDetectionEnabled` | Detect OOMKilled and bump memory at sync time | `true` |
 | `config.oomBumpFactor` | Multiplier on the limit at OOM time (1.5 = +50% headroom). Bumped value also stamped as the CR's `oom-floor` annotation. | `1.5` |
 | `config.oomFloorEnabled` | Make OOM bumps sticky via `oom-floor.<container>` annotation | `true` |

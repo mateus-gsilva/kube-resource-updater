@@ -145,6 +145,8 @@ def _log_effective_overrides(rec: WorkloadRecommendation, eff: Config, base: Con
     rc, brc = eff.resource, base.resource
     parts: list[str] = []
     for name, val, dval, fmt in [
+        ("cpuGoal",          rc.cpu_goal,                 brc.cpu_goal,                str),
+        ("memGoal",          rc.mem_goal,                 brc.mem_goal,                str),
         ("cpuPercentile",    rc.cpu_percentile,           brc.cpu_percentile,          lambda v: f"{round(v*100)}%"),
         ("memPercentile",    rc.mem_percentile,           brc.mem_percentile,          lambda v: f"{round(v*100)}%"),
         ("cpuRequestWindow", rc.cpu_request_window,       brc.cpu_request_window,      str),
@@ -152,6 +154,12 @@ def _log_effective_overrides(rec: WorkloadRecommendation, eff: Config, base: Con
         ("cpuLimitWindow",   rc.cpu_limit_window,         brc.cpu_limit_window,        str),
         ("memLimitWindow",   rc.mem_limit_window,         brc.mem_limit_window,        str),
         ("marginFraction",   rc.margin_fraction,          brc.margin_fraction,         lambda v: f"{round(v*100)}%"),
+        # Effective request margins: shows a goal-derived or per-type margin
+        # that marginFraction alone would not reveal.
+        ("cpuReqMargin",     rc.effective_cpu_request_margin, brc.effective_cpu_request_margin,
+         lambda v: f"{round(v*100)}%"),
+        ("memReqMargin",     rc.effective_mem_request_margin, brc.effective_mem_request_margin,
+         lambda v: f"{round(v*100)}%"),
         ("cpuLimitMult",     rc.cpu_limit_multiplier,     brc.cpu_limit_multiplier,    lambda v: f"{v:.1f}x"),
         ("memLimitMult",     rc.memory_limit_multiplier,  brc.memory_limit_multiplier, lambda v: f"{v:.1f}x"),
         ("growOnly",         eff.grow_only,               base.grow_only,              str),
@@ -161,6 +169,10 @@ def _log_effective_overrides(rec: WorkloadRecommendation, eff: Config, base: Con
         ("emitCpuLimits",    rc.emit_cpu_limits,          brc.emit_cpu_limits,         str),
         ("maxChangePct",     rc.max_change_percent,       brc.max_change_percent,      lambda v: f"{v:g}%"),
         ("cooldownHours",    rc.cooldown_hours,           brc.cooldown_hours,          lambda v: f"{v:g}h"),
+        ("minCpuChange",     (rc.min_cpu_change_m, rc.min_cpu_change_percent),
+         (brc.min_cpu_change_m, brc.min_cpu_change_percent), lambda v: f"{v[0]}m/{v[1]:g}%"),
+        ("minMemoryChange",  (rc.min_memory_change_mi, rc.min_memory_change_percent),
+         (brc.min_memory_change_mi, brc.min_memory_change_percent), lambda v: f"{v[0]}Mi/{v[1]:g}%"),
     ]:
         if val != dval:
             parts.append(f"{name}={fmt(val)}")

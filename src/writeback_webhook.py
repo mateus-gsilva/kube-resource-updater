@@ -1131,6 +1131,8 @@ def _build_containers_payload(
 
     payload: list[dict] = []
     held: dict[str, str] = {}
+    # (container, wanted values, oom_driven) for the apply-threshold step.
+    threshold_rows: list[tuple[str, dict, bool]] = []
     for c in kept:
         cooled = prev_res_lookup.get(c.container_name) if in_cooldown else None
         # ── (0) Sample-quality gates ──────────────────────────────────────
@@ -1251,9 +1253,15 @@ def _build_containers_payload(
         #    by grow/shrink below — that's intentional, operator policy wins).
         # 3. Sticky OOM floor from prior bumps.
         # 4. grow/shrink vs apiserver-source old_res.
-        # 5. Final floors/ceilings pass (hard invariants always win over policy).
+        # 4b. Per-sync change cap (maxChangePercent).
+        # 5. Final ceilings then floors pass (hard invariants always win over
+        #    policy; floors last).
+        # 5b. CPU-limit emission policy.
         # 6. Detect "bump was reverted by policy": don't update oom_floor
         #    annotation, advance last_event for dedupe, log clear warning.
+        # 7. (whole workload, after the loop) Apply thresholds: no container
+        #    moved enough → every container keeps its live-CR values, which
+        #    still pass the sticky OOM floor, floors/ceilings and 5b.
         # ─────────────────────────────────────────────────────────────────
 
         # Snapshot pre-bump for the suppression detector at the end.
@@ -1348,6 +1356,11 @@ def _build_containers_payload(
                 rec, c.container_name, res_pre_clamp, res, cfg.grow_only, cfg.shrink_only,
             )
 
+        # The apply-threshold comparison (step 7) uses the value this sync
+        # WANTS, before the change cap: a cap smaller than the threshold must
+        # not hold a large wanted change forever — the capped step goes out.
+        res_wanted = res
+
         # ── (4b) Per-sync change cap vs the current baseline ──────────────
         # Baseline = live CR (what pods are admitted with), else the pod
         # template, else nothing to compare against. OOM-driven memory growth
@@ -1373,10 +1386,16 @@ def _build_containers_payload(
                         rc.max_change_percent, _res_brief(res_pre_cap), _res_brief(res),
                     )
 
-        # ── (5) Final floors/ceilings pass ─────────────────────────────────
-        # Hard invariants always win. If grow/shrink kept a value below the
-        # floor or above the ceiling, this clamps it back into bounds.
-        res = _enforce_floors(res, bounds)
+        # ── (5) Final ceilings + floors pass ───────────────────────────────
+        # Hard invariants always win. Step 1 applied the bounds to the
+        # Prometheus values only; values carried over from the live CR
+        # (growOnly/shrinkOnly, cooldown, sample-quality hold) never passed
+        # them, so a ceiling lowered since is re-applied here first, then the
+        # floors. Floors run last and win: a min* floor above a max* ceiling
+        # of the other dimension (minCpuRequestM > maxCpuLimitM) raises the
+        # limit back to the floored request. Same-dimension min > max is
+        # rejected earlier (workload skipped).
+        res = _enforce_floors(_clamp_to_ceilings(res, bounds), bounds)
 
         # ── (5b) CPU-limit emission policy ────────────────────────────────
         # Applied last so no earlier step (Prometheus, cold-start synthesis,
@@ -1385,6 +1404,7 @@ def _build_containers_payload(
             res = _drop_cpu_limit(res)
 
         # ── (6) OOM bump suppression detection ────────────────────────────
+        bump_took_effect = False
         # Did the OOM bump's intended lim survive grow/shrink + final floors?
         # If not (typically because shrink_only reverted the growth), the
         # bump did NOT take effect on the actual CR limit. Don't record an
@@ -1446,21 +1466,66 @@ def _build_containers_payload(
                     _fmt_memory(str(final_lim_bytes)),
                 )
 
-        requests = res.get("requests") or {}
-        limits = res.get("limits") or {}
-        if not requests and not limits:
+        entry = _payload_entry(c.container_name, res, rc.emit_cpu_limits)
+        if entry is None:
             continue
-
-        entry: dict = {"name": c.container_name}
-        if requests:
-            entry["requests"] = dict(requests)
-        if limits:
-            entry["limits"] = dict(limits)
-        elif not rc.emit_cpu_limits:
-            # Explicit empty `limits` tells the webhook to REMOVE the pod's
-            # limits sub-tree; an absent key would leave a template CPU limit.
-            entry["limits"] = {}
         payload.append(entry)
+        if rc.apply_thresholds_enabled:
+            # Same bounds pass as step 5, so the held and the written path
+            # resolve a floor-vs-ceiling conflict identically (the ceiling
+            # caps OOM growth) and consecutive syncs agree.
+            wanted = _enforce_floors(_clamp_to_ceilings(res_wanted, bounds), bounds)
+            if not rc.emit_cpu_limits:
+                wanted = _drop_cpu_limit(wanted)
+            # OOM-driven only when the bump / sticky floor actually raises the
+            # EMITTED memory (after policy, cap and bounds) above the live CR;
+            # a floor that cannot land (shrinkOnly, freeze, ceiling) must not
+            # exempt the workload from the deadband every sync.
+            floor_b = prior_floor.get(c.container_name, 0) if oom_floor_enabled else 0
+            live_lim = ((old_res or {}).get("limits") or {}).get("memory")
+            floor_lands = bool(floor_b) and (
+                not live_lim or _parse_memory_bytes(live_lim) < floor_b)
+            oom_driven = (bump_took_effect or floor_lands) and _memory_above(res, old_res)
+            threshold_rows.append((c.container_name, wanted, oom_driven))
+
+    # ── (7) Apply thresholds (deadband) ───────────────────────────────────
+    # Whole-workload decision: one container moving enough writes them all.
+    # Exempt: no live CR yet (first write), a container or field added or
+    # removed, OOM-driven memory growth.
+    if threshold_rows and prev_res_lookup:
+        passing = _apply_threshold_reason(
+            threshold_rows, prev_res_lookup, {p["name"] for p in payload}, rc)
+        if passing is None:
+            _log.info(
+                "  [apply-threshold] %s/%s: no container change reaches the apply "
+                "thresholds (cpu >= %dm and >= %g%%, memory >= %dMi and >= %g%%) — "
+                "keeping current values",
+                rec.namespace, rec.target_name,
+                rc.min_cpu_change_m, rc.min_cpu_change_percent,
+                rc.min_memory_change_mi, rc.min_memory_change_percent,
+            )
+            held_payload: list[dict] = []
+            for p in payload:
+                old = prev_res_lookup[p["name"]]
+                kept_res = {"requests": dict(old.get("requests") or {}),
+                            "limits": dict(old.get("limits") or {})}
+                # Same steps (3), (4), (5), (5b) as the written path, so both
+                # resolve policy and bounds conflicts identically.
+                floor_b = prior_floor.get(p["name"]) if oom_floor_enabled else 0
+                if floor_b:
+                    kept_res = _apply_oom_floor(kept_res, floor_b, rc.memory_limit_multiplier)
+                if cfg.grow_only or cfg.shrink_only:
+                    kept_res = _apply_grow_shrink(kept_res, old_res=old, grow_only=cfg.grow_only,
+                                                  shrink_only=cfg.shrink_only)
+                kept_res = _enforce_floors(_clamp_to_ceilings(kept_res, bounds), bounds)
+                if not rc.emit_cpu_limits:
+                    kept_res = _drop_cpu_limit(kept_res)
+                kept_entry = _payload_entry(p["name"], kept_res, rc.emit_cpu_limits)
+                held_payload.append(kept_entry if kept_entry is not None else p)
+            payload = held_payload
+        else:
+            _log.debug("  [apply-threshold] %s/%s: written (%s)",
+                       rec.namespace, rec.target_name, passing)
 
     # Build the per-container annotation map. Only emit annotations for
     # containers that have non-empty state. The rules are:
@@ -1707,6 +1772,111 @@ def _apply_max_change(
         lim = (out.get("limits") or {}).get(key)
         if req and lim and parse(lim) < parse(req):
             out["limits"][key] = req
+    return out
+
+
+def _payload_entry(name: str, res: dict, emit_cpu_limits: bool) -> dict | None:
+    """One `spec.containers[]` item from computed resources (None when empty)."""
+    requests = res.get("requests") or {}
+    limits = res.get("limits") or {}
+    if not requests and not limits:
+        return None
+    entry: dict = {"name": name}
+    if requests:
+        entry["requests"] = dict(requests)
+    if limits:
+        entry["limits"] = dict(limits)
+    elif not emit_cpu_limits:
+        # Explicit empty `limits` tells the webhook to REMOVE the pod's
+        # limits sub-tree; an absent key would leave a template CPU limit.
+        entry["limits"] = {}
+    return entry
+
+
+def _memory_above(res: dict, live: dict | None) -> bool:
+    """True when `res` emits a memory request or limit above the live one."""
+    for section in ("limits", "requests"):
+        new_v = (res.get(section) or {}).get("memory")
+        old_v = ((live or {}).get(section) or {}).get("memory")
+        if new_v and (not old_v or _parse_memory_bytes(new_v) > _parse_memory_bytes(old_v)):
+            return True
+    return False
+
+
+def _change_passes(new_v: str, old_v: str, is_cpu: bool, rc) -> bool:
+    """True when one field's move reaches BOTH thresholds of its resource.
+
+    A resource whose two thresholds are 0 is not gated: any real change
+    passes. Both comparisons are inclusive (exactly at a threshold passes).
+    """
+    if is_cpu:
+        new_n, old_n = _parse_cpu_m(new_v), _parse_cpu_m(old_v)
+        unit_thr, pct_thr = rc.min_cpu_change_m, rc.min_cpu_change_percent
+    else:
+        new_n = _parse_memory_bytes(new_v) / _MIB
+        old_n = _parse_memory_bytes(old_v) / _MIB
+        unit_thr, pct_thr = rc.min_memory_change_mi, rc.min_memory_change_percent
+    delta = abs(new_n - old_n)
+    if delta == 0:
+        return False
+    # Percent of the LARGER of the two values: symmetric, so a move and its
+    # reverse are judged alike (relative-to-old lets 100→110 pass at 10% but
+    # holds 110→100 at 9.1%, ratcheting values up). Always within (0, 100].
+    # Rounded to drop float noise (9.999999 %) so the boundary is exact.
+    pct = round(delta * 100.0 / max(old_n, new_n), 9)
+    return round(delta, 9) >= unit_thr and pct >= pct_thr
+
+
+def _apply_threshold_reason(
+    rows: list[tuple[str, dict, bool]],
+    live: dict[str, dict],
+    payload_names: set[str],
+    rc,
+) -> str | None:
+    """Why the workload's change is worth writing, or None to keep live values.
+
+    `rows` holds `(container, wanted resources, oom_driven)`; `live` is the
+    live CR's per-container resources.
+    """
+    if set(live) != payload_names:
+        return "container set changed"
+    for name, wanted, oom_driven in rows:
+        if oom_driven:
+            return f"{name}: OOM-driven"
+        old = live.get(name) or {}
+        for section in ("requests", "limits"):
+            new_s = wanted.get(section) or {}
+            old_s = old.get(section) or {}
+            if set(new_s) != set(old_s):
+                return f"{name}: {section} fields changed"
+            for key in ("cpu", "memory"):
+                if key in new_s and _change_passes(new_s[key], old_s[key], key == "cpu", rc):
+                    return f"{name}: {section}.{key}"
+    return None
+
+
+def _clamp_to_ceilings(res: dict, bounds: ResourceBounds) -> dict:
+    """Lower every request/limit above its configured maximum (0 = unset).
+
+    Restores `limits >= requests` afterwards by LOWERING the request to a
+    clamped limit, so the result never exceeds any ceiling. Floors are the
+    caller's next step (`_enforce_floors`) and win over this.
+    """
+    out = {s: dict(res.get(s) or {}) for s in ("requests", "limits") if res.get(s) is not None}
+    for (section, key), attr in _MAX_BOUND_ATTR.items():
+        max_v = getattr(bounds, attr, 0)
+        val = (out.get(section) or {}).get(key)
+        if not max_v or not val:
+            continue
+        if key == "cpu" and _parse_cpu_m(val) > max_v:
+            out[section][key] = f"{max_v}m"
+        elif key == "memory" and _parse_memory_bytes(val) > max_v * _MIB:
+            out[section][key] = _fmt_memory(str(max_v * _MIB))
+    for key, parse in (("cpu", _parse_cpu_m), ("memory", _parse_memory_bytes)):
+        req = (out.get("requests") or {}).get(key)
+        lim = (out.get("limits") or {}).get(key)
+        if req and lim and parse(lim) < parse(req):
+            out["requests"][key] = lim
     return out
 
 

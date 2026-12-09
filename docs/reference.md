@@ -622,6 +622,58 @@ cpu_lim  = cpu_lim_raw  × (1 + effective_cpu_limit_margin)
 mem_lim  = mem_lim_raw  × (1 + effective_mem_limit_margin)
 ```
 
+### Goal presets
+
+`cpuGoal` / `memGoal` pick a request percentile and a per-type request margin
+for one resource in a single word. Empty (the default) means no preset.
+
+| Goal | CPU request | Memory request |
+|---|---|---|
+| `savings` | p80 + 5% | p85 + 5% |
+| `balanced` | p90 + 10% | p90 + 10% |
+| `reliability` | p95 + 20% | p99 + 20% |
+
+Rationale:
+
+- `balanced` matches the built-in defaults (p90, +10%) as long as
+  `marginFraction` stays at its default `0.10`. With another `marginFraction`
+  it is not a no-op: it pins the request margin at +10% (the goal wins over
+  `marginFraction` at the same layer). To return to plain defaults under an
+  inherited goal, clear it with `cpuGoal: ""` instead.
+- CPU is compressible: usage above the request is throttled (or borrowed from
+  idle capacity), not killed, so `savings` can sit at p80. Memory is not, so
+  its `savings` stays at p85 and `reliability` goes to p99.
+- The margin grows with the goal because the percentile alone does not cover
+  growth between syncs; +20% at `reliability` absorbs a step change in traffic
+  until the next sync reacts.
+- Limits are not touched: they come from `max_over_time`, the limit margins,
+  the limit multipliers and the OOM path, which already cover the peak.
+
+Precedence, per knob (percentile, request margin):
+
+1. At one layer (helm values, a Namespace, a workload), an explicit
+   `cpuPercentile` / `cpuRequestMargin` (or the `mem*` pair) wins over that
+   layer's goal.
+2. A more specific layer (workload > namespace > helm) wins over a less
+   specific one, whether it sets a goal or an explicit value. A workload's
+   `cpuGoal: savings` overrides a namespace's `cpuPercentile: "0.70"`, and a
+   workload's `cpuPercentile` overrides only the percentile of a namespace's
+   goal (the goal's margin still applies).
+3. A goal sets the per-type request margin. At the same layer it wins over
+   `marginFraction`; a `marginFraction` set at a MORE specific layer wins over
+   a less specific layer's goal margin (an explicit `cpuRequestMargin` still
+   wins over any `marginFraction`, as before). `marginFraction` stays the
+   fallback for whatever nothing else sets (the limit margins).
+4. `cpuGoal: ""` (or `"none"`) at a layer clears the goals of less specific
+   layers; their explicit percentile / margin values still apply, otherwise
+   the built-in default does.
+
+Since presets need an unset percentile to apply at the helm layer, the chart
+renders `cpuPercentile` / `memPercentile` as `""` (unset → the goal's value,
+else `0.90`). An unknown goal is rejected at startup in helm values (and by
+`values.schema.json`), and ignored with a warning in an annotation; `""` and
+`none` mean "no goal" everywhere.
+
 ### Step 3 — Fallback to multiplier
 
 When Prometheus has no data for a value (returns `None`), limits fall back to:
@@ -689,14 +741,29 @@ metadata:
 
 Modes apply independently to each container, request and limit dimension.
 
-**Operation order** — relative to OOM-aware and bounds:
+**Operation order** — relative to OOM-aware, guardrails and bounds:
 
 ```
-1. compute_from_prom()        — raw recommendation
+0. cooldown / sample-quality hold — start from the live CR values instead of
+                                    Prometheus (steps 2-6 still run)
+1. compute_from_prom()        — raw recommendation, with floors and ceilings
 2. apply_oom_bump()            — if fresh OOMKilled event detected
 3. apply_sticky_floor()        — prior OOM floor
 4. apply_grow_shrink(old_res)  — operator POLICY clamp vs apiserver-source CR
-5. enforce_floors_and_ceilings — hard INVARIANTS always win (min*/max*)
+   (the value wanted for step 7 is taken here, before the cap)
+4b. maxChangePercent           — per-sync step cap; OOM memory growth exempt
+5. ceilings, then floors       — hard INVARIANTS always win (max*, then min*);
+                                 values kept from the live CR are clamped to a
+                                 lowered ceiling too, a limit ceiling below the
+                                 request lowers the request, and floors run
+                                 last (a min* floor above the other
+                                 dimension's max* raises the limit to it)
+5b. emitCpuLimits=false        — drop limits.cpu
+6. OOM suppression detection   — floor/history only for bumps that survived
+7. apply thresholds (workload) — no container's wanted change reaches the
+                                 thresholds → every container keeps its live
+                                 CR values (re-passed through the sticky OOM
+                                 floor, ceilings, floors and 5b)
 ```
 
 > **Interaction with OOM-aware:** `shrinkOnly` is **absolute** — even when the slow-path detects a fresh OOMKilled event, the bump is computed but reverted by `shrinkOnly` (operator policy beats kernel signal, the tool doesn't second-guess). The pod will continue OOMing. A clear WARNING is logged:
@@ -882,7 +949,7 @@ Every key in `config:` of [`values.yaml`](../charts/kube-resource-updater/values
 | `kube-resource-updater.memoryLimitMultiplier` | float | Same for memory |
 | `kube-resource-updater.minCpuRequestM` | int | Floor in millicores |
 | `kube-resource-updater.minMemoryRequestMi` | int | Floor in MiB |
-| `kube-resource-updater.maxMemoryLimitMi` | int | Hard ceiling, also caps OOM bumps |
+| `kube-resource-updater.maxMemoryLimitMi` | int | Hard ceiling, also caps OOM bumps and sticky OOM floors |
 | `kube-resource-updater.coldStartCpuFloorM` | int | Cold-start CPU floor (millicores) for a freshly-OOMed container with no Prometheus history; avoids the sub-10m CFS throttle trap. Default `10` |
 | `kube-resource-updater.growOnly` | bool | Only allow resources to increase this sync |
 | `kube-resource-updater.shrinkOnly` | bool | Only allow resources to decrease |
@@ -891,6 +958,9 @@ Every key in `config:` of [`values.yaml`](../charts/kube-resource-updater/values
 | `kube-resource-updater.minSampleCoverage` | float | Fraction of the window's evaluation points that must carry data before a percentile is trusted. Default `"0.25"`; `0` disables the gate |
 | `kube-resource-updater.maxChangePercent` | float | Per-sync change cap in percent of the current value; `0` disables. See [Guardrails](#guardrails) |
 | `kube-resource-updater.cooldownHours` | float | Minimum hours between non-OOM changes of this workload; `0` disables |
+| `kube-resource-updater.cpuGoal` / `memGoal` | enum | `savings`, `balanced` or `reliability` — percentile + request margin preset. See [Goal presets](#goal-presets). An unknown value is ignored with a warning |
+| `kube-resource-updater.minCpuChangeM` / `minCpuChangePercent` | int / float | CPU apply thresholds; `0` disables each. See [Apply thresholds](#apply-thresholds). Negative or non-numeric values (e.g. `"10m"`) are ignored with a warning |
+| `kube-resource-updater.minMemoryChangeMi` / `minMemoryChangePercent` | int / float | Memory apply thresholds; same rules |
 | `kube-resource-updater.emitCpuLimits` | bool | `"false"` = never write `limits.cpu` (requests-only CPU) |
 
 Unknown keys log a typo warning at sync time listing the known set. A malformed value (e.g. `oomBumpFactor: "yes"`) falls through to the next layer of the hierarchy rather than crashing.
@@ -946,8 +1016,10 @@ One install serves one cluster; per-namespace / per-workload tuning goes through
 
 | Config key | Env var (deprecated) | Default | Description |
 |---|---|---|---|
-| `cpuPercentile` | `CPU_PERCENTILE` | `0.90` | Percentile for CPU request estimation (`0.0`–`1.0`) |
-| `memPercentile` | `MEM_PERCENTILE` | `0.90` | Percentile for memory request estimation |
+| `cpuGoal` | `CPU_GOAL` | `""` | `savings`, `balanced` or `reliability` — sets the CPU request percentile and `cpuRequestMargin`. See [Goal presets](#goal-presets) |
+| `memGoal` | `MEM_GOAL` | `""` | Same for memory |
+| `cpuPercentile` | `CPU_PERCENTILE` | `""` (→ `0.90`) | Percentile for CPU request estimation (`0.0`–`1.0`). Empty = the goal's value, else `0.90`; an explicit value wins over the goal |
+| `memPercentile` | `MEM_PERCENTILE` | `""` (→ `0.90`) | Percentile for memory request estimation; same rules |
 | `cpuRequestWindow` | `CPU_REQUEST_WINDOW` | `3d` | Lookback window for CPU request percentile query |
 | `memRequestWindow` | `MEM_REQUEST_WINDOW` | `8d` | Lookback window for memory request percentile query |
 | `cpuLimitWindow` | `CPU_LIMIT_WINDOW` | `7d` | Lookback window for CPU limit max query |
@@ -1017,7 +1089,63 @@ Held workloads keep the values already committed to their `ResourceOverride`; th
 | `maxChangePercent` | `MAX_CHANGE_PERCENT` | `0` | Each request/limit moves at most N% of its current value per sync. Baseline: the live CR; else the workload's pod-template value; else no clamp. OOM-driven memory growth (fresh bump or sticky floor) is exempt upward but still respects `maxMemoryLimitMi`; the max bounds win over the cap's lower edge. Per-workload override. |
 | `cooldownHours` | `COOLDOWN_HOURS` | `0` | A workload whose CR `last-changed` is younger than N hours keeps its current values (Prometheus is not queried for it); a fresh OOM still bumps memory on top. In gitops mode `last-changed` is the render time, not the merge time. Per-workload override. |
 | `emitCpuLimits` | `EMIT_CPU_LIMITS` | `true` | `false` never writes `limits.cpu` and drops one an existing CR carries on the next sync. The webhook replaces each patched container's `limits` with the CR's, so the pod ends up with no CPU limit (one from the workload spec is removed too) — keep `true` where a ResourceQuota requires `limits.cpu`. Per-workload override. |
+| `minCpuChangeM` | `MIN_CPU_CHANGE_M` | `0` | CPU apply threshold in millicores. See [Apply thresholds](#apply-thresholds). Per-workload override. |
+| `minCpuChangePercent` | `MIN_CPU_CHANGE_PERCENT` | `0` | CPU apply threshold in percent of max(live, new), 0–100. Per-workload override. |
+| `minMemoryChangeMi` | `MIN_MEMORY_CHANGE_MI` | `0` | Memory apply threshold in MiB. Per-workload override. |
+| `minMemoryChangePercent` | `MIN_MEMORY_CHANGE_PERCENT` | `0` | Memory apply threshold in percent of max(live, new), 0–100. Per-workload override. |
 | `cronjob.suspend` (chart) | — | `false` | Kill switch: suspends the sync CronJob; the webhook keeps applying existing CRs. |
+
+#### Apply thresholds
+
+A deadband against noisy MRs: a workload's `ResourceOverride` changes only
+when, for at least one container, a CPU request or limit moves by at least
+`minCpuChangeM` **and** `minCpuChangePercent`, or a memory request or limit
+moves by at least `minMemoryChangeMi` **and** `minMemoryChangePercent`. Both
+comparisons are inclusive (a move exactly at a threshold is written). The
+percent is `|new − live| / max(new, live)`, so a move and its reverse are
+judged alike (90m → 100m and 100m → 90m are both 10%); measuring against the
+live value alone would let 100m → 110m (10%) pass while 110m → 100m (9.1%) is
+held, so values could go up but not come back down. It is always at most 100%.
+When no container passes, every container keeps its live values. One passing
+container writes the whole workload, small moves of its siblings included.
+
+- **Gate both resources.** A resource whose two thresholds are both `0` is
+  **not gated**: any move of it, however small, writes the whole workload. So
+  setting only the memory thresholds still lets CPU noise through (and the
+  other way round). A startup WARNING names the ungated resource when only
+  one of them is set at the helm level. To gate on only the unit or only the
+  percent of a resource, set that one and leave the other `0`.
+- **Off by default.** All four at `0` keeps the previous behaviour.
+- **Valid values.** Each threshold is a finite number `>= 0`; the percents are
+  at most `100` (the change percent never exceeds it, so a larger value would
+  hold the workload forever). `nan` / `inf` or an out-of-range value fails
+  startup in helm values / env, and is ignored with a warning in an
+  annotation. Every other float setting rejects `nan` / `inf` the same way. A reasonable
+  starting point: `10m` / `10%` and `64Mi` / `10%`.
+- **Always written:** the first CR of a workload (no live CR), a container or
+  a field added or removed (including `limits.cpu` dropped by
+  `emitCpuLimits: false`), and OOM-driven memory growth: a fresh bump that
+  took effect, or a sticky OOM floor above the live limit, **and** the memory
+  actually written is above the live value after growOnly/shrinkOnly, the
+  change cap and the bounds. A floor that cannot land (shrinkOnly, a freeze,
+  a `maxMemoryLimitMi` at or below the live limit) does not exempt the
+  workload, so its other containers stay under the deadband.
+- **Hard invariants still win, the same way on both paths.** Kept values go
+  through the sticky OOM floor, growOnly/shrinkOnly, the `max*` ceilings and
+  the `min*` floors again, so a newly tightened bound applies even when the
+  recommendation is held. The ceiling caps OOM growth (as it caps a fresh
+  bump), and the wanted value is compared after the same bounds, so two syncs
+  in a row produce the same CR.
+- **vs `maxChangePercent`.** The thresholds are a minimum move, the cap is a
+  maximum one. The threshold compares the value the sync *wants* (before the
+  cap) with the live CR, so a cap smaller than the threshold (e.g.
+  `maxChangePercent: 5` with `minCpuChangePercent: 10`) still converges in
+  capped steps instead of holding forever; once the wanted value is within
+  the threshold of the live one, the workload stays put.
+- **vs `cooldownHours`.** A workload in cooldown already keeps its live
+  values, so it has no non-OOM change for the thresholds to judge; an OOM bump
+  in cooldown is written. A held workload is not "changed", so it does not
+  refresh `last-changed` or restart the cooldown.
 
 ### Other
 
