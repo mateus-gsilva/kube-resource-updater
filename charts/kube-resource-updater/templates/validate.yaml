@@ -312,3 +312,21 @@ syntactically; runtime `Config.validate` rejects them; we mirror here.
     {{- end }}
   {{- end }}
 {{- end }}
+
+{{- /*
+HPA-aware rightsizing. hpaMode / hpaAdapters are checked here (the schema
+cannot know the adapter table); the runtime Config.validate mirrors all of
+it for hand-edited ConfigMap drift.
+*/}}
+{{- if and .Values.webhook.hpa.enabled (not .Values.webhook.enabled) }}
+{{- fail "webhook.hpa.enabled=true needs webhook.enabled=true — the autoscaler target mutation is served by the webhook Deployment." }}
+{{- end }}
+{{- $hpaTable := include "kube-resource-updater.hpa.adapters" . | fromYaml }}
+{{- range ((.Values.config).hpaAdapters | default list) }}
+{{- if not (hasKey $hpaTable (. | toString | lower)) }}
+{{- fail (printf "config.hpaAdapters contains %q, which is not a known scaler adapter. Known: %s." (. | toString) (keys $hpaTable | sortAlpha | join ", ")) }}
+{{- end }}
+{{- end }}
+{{- if gt (.Values.config.hpaTargetMin | default 50 | int) (.Values.config.hpaTargetMax | default 90 | int) }}
+{{- fail (printf "config.hpaTargetMin (%v) > config.hpaTargetMax (%v) — no autoscaler target would ever be in bounds." .Values.config.hpaTargetMin .Values.config.hpaTargetMax) }}
+{{- end }}

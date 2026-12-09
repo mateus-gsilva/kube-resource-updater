@@ -239,6 +239,50 @@ config:
   ## @param config.cooldownHours Minimum hours between non-OOM changes of one workload (0 = disabled)
   cooldownHours: "0"
 
+  ## HPA-aware rightsizing. A HorizontalPodAutoscaler with a `Utilization`
+  ## target scales on a percentage of the pod's REQUEST (scale point =
+  ## request x target), so lowering a request without touching the target
+  ## makes the workload scale out earlier. The sync reads the autoscalers
+  ## that target each workload (autoscaling/v2 HPAs; other scalers through
+  ## the optional adapters below) and keeps the scale point in place.
+  ##
+  ##   adjust (default)  recompute the target; when the needed target is out
+  ##                     of [hpaTargetMin, hpaTargetMax] keep it at the nearest
+  ##                     bound and accept the lower scale point only while it
+  ##                     stays hpaScalePointHeadroom above observed usage,
+  ##                     else raise the request until it does
+  ##   preserve          never move the scale point: clamp the request so the
+  ##                     needed target stays in bounds
+  ##   preserveUnlessUnderProvisioned
+  ##                     preserve, but let requests grow when the HPA is
+  ##                     saturated at maxReplicas
+  ##   ignore            size as if no autoscaler existed
+  ##
+  ## Targets reach the autoscaler through the ResourceOverride's `spec.hpa`
+  ## and the webhook (`webhook.hpa.enabled`, off by default); without it the
+  ## sync logs and the MR description show the target to set by hand.
+  ## Per-workload / per-namespace overrides: `kube-resource-updater.hpaMode`,
+  ## `hpaTargetMin`, `hpaTargetMax`, `hpaSkipScaledResources`,
+  ## `hpaScalePointHeadroom`.
+  ## @param config.hpaMode How to treat an autoscaler on a Utilization target: adjust, preserve, preserveUnlessUnderProvisioned or ignore
+  hpaMode: adjust
+  ## @param config.hpaTargetMin Lowest target (percent) the tool will write to an autoscaler
+  hpaTargetMin: "50"
+  ## @param config.hpaTargetMax Highest target (percent) the tool will write to an autoscaler
+  hpaTargetMax: "90"
+  ## @param config.hpaSkipScaledResources Never rightsize the resources an autoscaler scales on
+  hpaSkipScaledResources: false
+  ## @param config.hpaScalePointHeadroom Fraction above observed usage the scale point must keep when the needed target is out of bounds
+  hpaScalePointHeadroom: "0.2"
+  ## Optional scaler adapters: scalers that generate an HPA from their own
+  ## object, so the target must be adjusted on that object. Nothing is
+  ## enabled by default; an enabled adapter whose CRD is absent is skipped.
+  ## Known ids: `keda` (keda.sh ScaledObject cpu/memory triggers). Enabling an
+  ## id grants the sync (and, with webhook.hpa.enabled, the webhook rule)
+  ## read access to that scaler's objects.
+  ## @param config.hpaAdapters Scaler adapter ids to look for besides plain HPAs (e.g. [keda])
+  hpaAdapters: []
+
   ## OOM-aware. Detects `OOMKilled` events on opted-in
   ## workloads at sync time (slow-path only — 's webhook
   ## fast-path was removed; see ROADMAP). When the most recent OOM
@@ -732,6 +776,19 @@ webhook:
   ## "no validation runs", same as having the chart toggle off. Audit-
   ## strict shops or clusters that don't want any extra admission
   ## webhook flip this to false.
+  ## Autoscaler target mutation (HPA-aware rightsizing). Opt-in. When on, the
+  ## webhook rewrites the cpu/memory `Utilization` targets of an HPA (and of
+  ## the objects of the adapters in `config.hpaAdapters`) at admission from the
+  ## matching ResourceOverride's `spec.hpa`. A separate webhook entry with
+  ## `failurePolicy: Ignore` (always — an outage must never block autoscaler
+  ## changes), matched by namespace + ref. The new target reaches an
+  ## autoscaler the next time it is created or updated; GitOps engines see the
+  ## difference in `spec.metrics` as drift (see docs/reference.md for the
+  ## Argo CD / Flux / kubectl handling).
+  hpa:
+    ## @param webhook.hpa.enabled Mutate autoscaler targets at admission from ResourceOverride spec.hpa
+    enabled: false
+
   validating:
     ## @param webhook.validating.enabled Reject CR creates/updates whose selector + container set overlaps an existing CR in the same namespace.
     enabled: true

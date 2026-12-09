@@ -466,14 +466,14 @@ def cmd_sync(args: argparse.Namespace) -> int:
             _log.warning("[direct] workload discovery incomplete in %s — no orphan deletion "
                          "there this sync", ", ".join(sorted(discovery_failed)))
 
-        # Autoscalers (HPA / KEDA ScaledObject) that scale the workloads: the
+        # Autoscalers (HPAs, plus any optional scaler adapters) that scale the workloads: the
         # requests this sync recommends move their scale point. Only
         # namespaces holding a workload that is not on `hpaMode: ignore` are read.
         from src.hpa import discover_for_workloads
         hpa_failed: set[str] = set()
         hpa_lookup = discover_for_workloads(co_api, pairs, hpa_failed)
         if hpa_lookup:
-            _log.info("[hpa] %d workload(s) are scaled by an HPA / ScaledObject",
+            _log.info("[hpa] %d workload(s) are scaled by an autoscaler",
                       len(hpa_lookup))
 
         provider = None if cfg.is_direct else build_provider(

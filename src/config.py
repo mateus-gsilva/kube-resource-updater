@@ -169,7 +169,7 @@ class ResourceConfig:
     # measured from the CR's `last-changed` annotation. 0 disables.
     cooldown_hours: float = 0.0
     # ── HPA-aware rightsizing (see src/hpa.py) ───────────────────────────
-    # How to treat an HPA / KEDA ScaledObject that scales the workload on a
+    # How to treat an autoscaler (HPA) that scales the workload on a
     # `Utilization` target (a percentage of the pod's request): `adjust`
     # (default) moves the target so the scale point request x target stays
     # put; `preserve` clamps the request instead; `preserveUnlessUnder-
@@ -403,6 +403,9 @@ class Config:
     # of logs / MR text (a target change is "applied at admission" vs "must
     # be applied by hand"); the sync never patches an autoscaler itself.
     hpa_webhook_enabled: bool = False
+    # HPA-aware: ids of optional scaler adapters (src/hpa_adapters.py) to
+    # look for besides plain HPAs. Empty = HPAs only.
+    hpa_adapters: list[str] = field(default_factory=list)
 
     @property
     def is_direct(self) -> bool:
@@ -525,7 +528,7 @@ class Config:
             )
 
         from src.hpa import config_errors as _hpa_config_errors
-        errors.extend(_hpa_config_errors(rc))
+        errors.extend(_hpa_config_errors(rc, self.hpa_adapters))
 
         # Per-type margins (optional fields; None = inherit marginFraction).
         for attr, label in [
@@ -853,6 +856,7 @@ class Config:
             writeback_mode=str(cfg.get("writebackMode", "gitops") or "gitops").strip().lower(),
             direct_adopt_foreign_crs=_bool((cfg.get("direct") or {}).get("adoptForeignCRs", False)),
             hpa_webhook_enabled=_bool(cfg.get("hpaWebhookEnabled", False)),
+            hpa_adapters=[a.lower() for a in _parse_csv(cfg.get("hpaAdapters", ""))],
         )
 
     @classmethod
@@ -924,6 +928,7 @@ class Config:
             writeback_mode=(os.environ.get("WRITEBACK_MODE", "gitops") or "gitops").strip().lower(),
             direct_adopt_foreign_crs=os.environ.get("DIRECT_ADOPT_FOREIGN_CRS", "false").lower() in ("1", "true", "yes"),
             hpa_webhook_enabled=os.environ.get("HPA_WEBHOOK_ENABLED", "false").lower() in ("1", "true", "yes"),
+            hpa_adapters=[a.lower() for a in _parse_csv(os.environ.get("HPA_ADAPTERS", ""))],
         )
 
     @classmethod

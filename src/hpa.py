@@ -1,8 +1,7 @@
 """
 HPA-aware rightsizing.
 
-An HorizontalPodAutoscaler (or a KEDA ScaledObject, whose generated HPA is
-equivalent) with a `Utilization` target scales on a percentage of the pod's
+A HorizontalPodAutoscaler (autoscaling/v2) with a `Utilization` target scales on a percentage of the pod's
 **request**: the scale point is `request x target%`. Lowering a request
 without touching the target moves that point down and the workload scales out
 earlier — the rightsizing then costs replicas instead of saving resources.
@@ -10,9 +9,10 @@ earlier — the rightsizing then costs replicas instead of saving resources.
 This module holds everything the sync needs to stay correct around an
 autoscaler, with no write path of its own:
 
-  * **Discovery** (`discover_autoscalers`): reads autoscaling/v2 HPAs and
-    keda.sh ScaledObjects from the API, one `Autoscaler` per object that
-    targets a workload. A missing KEDA CRD (404) is not an error.
+  * **Discovery** (`discover_autoscalers`): reads autoscaling/v2 HPAs from
+    the API, one `Autoscaler` per object that targets a workload. Scalers
+    that generate HPAs from their own objects plug in as optional adapters
+    (`src/hpa_adapters.py`); one whose CRD is absent is skipped, not an error.
   * **Planning** (`plan_autoscaler` / `finalize_plan`): pure arithmetic. Given
     the workload's current and recommended requests it decides, per resource
     the autoscaler scales on, the new target and — in the `preserve` modes —
@@ -23,8 +23,8 @@ autoscaler, with no write path of its own:
   * **Config helpers**: the mode names and their startup validation.
 
 The result is carried on the ResourceOverride CR as `spec.hpa`; the admission
-webhook (opt-in, `webhook.hpa.enabled`) applies it to the HPA / ScaledObject
-when that object is admitted. Nothing here ever patches an autoscaler.
+webhook (opt-in, `webhook.hpa.enabled`) applies it to the HPA (or the adapter's
+object) when that object is admitted. Nothing here ever patches an autoscaler.
 
 Units: CPU in millicores, memory in bytes, targets in percent (integers).
 """
@@ -55,9 +55,17 @@ def normalize_mode(raw: str) -> str | None:
     return _MODE_BY_LOWER.get(str(raw).strip().lower())
 
 
-def config_errors(rc) -> list[str]:
-    """Startup validation messages for the HPA fields of a ResourceConfig."""
+def config_errors(rc, adapter_ids=()) -> list[str]:
+    """Startup validation messages for the HPA fields of a ResourceConfig and
+    the configured adapter ids."""
+    from src.hpa_adapters import known_ids
     errors: list[str] = []
+    for aid in adapter_ids or []:
+        if aid not in known_ids():
+            errors.append(
+                f"config.hpaAdapters contains {aid!r}, which is not a known scaler adapter. "
+                f"Known adapters: {', '.join(known_ids()) or '(none)'}."
+            )
     if rc.hpa_mode not in HPA_MODES:
         errors.append(
             f"config.hpaMode = {rc.hpa_mode!r} is not a valid mode. Allowed values: "
@@ -88,8 +96,6 @@ def config_errors(rc) -> list[str]:
 
 HPA_KIND = "HorizontalPodAutoscaler"
 HPA_API_VERSION = "autoscaling/v2"
-SCALED_OBJECT_KIND = "ScaledObject"
-SCALED_OBJECT_API_VERSION = "keda.sh/v1alpha1"
 
 UTILIZATION = "Utilization"
 AVERAGE_VALUE = "AverageValue"
@@ -107,8 +113,9 @@ class HpaMetric:
 
 @dataclass
 class Autoscaler:
-    """An HPA or ScaledObject and what it needs to be sized around."""
-    kind: str                     # HPA_KIND | SCALED_OBJECT_KIND
+    """An HPA, or the object of an optional scaler adapter that generates one,
+    and what it needs to be sized around."""
+    kind: str                     # HPA_KIND, or the adapter's object kind
     name: str
     namespace: str
     target_kind: str              # scaleTargetRef.kind (Deployment, StatefulSet, ...)
@@ -119,10 +126,12 @@ class Autoscaler:
     min_replicas: int | None = None
     max_replicas: int | None = None
     current_replicas: int | None = None
-
-    @property
-    def api_version(self) -> str:
-        return HPA_API_VERSION if self.kind == HPA_KIND else SCALED_OBJECT_API_VERSION
+    api_version: str = HPA_API_VERSION
+    # `(kind, name)` of the controller that generates this HPA, when one does.
+    # Such an HPA cannot hold a patched target — its owner rewrites it — so
+    # the target is adjusted on the owner's own object (via an adapter), or
+    # not at all.
+    owner: tuple[str, str] | None = None
 
     @property
     def saturated(self) -> bool:
@@ -179,6 +188,8 @@ def parse_hpa(obj: dict) -> Autoscaler | None:
         if m is not None:
             metrics.append(m)
     status = obj.get("status") or {}
+    owner = next(((o.get("kind"), o.get("name")) for o in meta.get("ownerReferences") or []
+                  if o.get("kind") and o.get("name")), None)
     return Autoscaler(
         kind=HPA_KIND, name=meta["name"], namespace=meta.get("namespace", ""),
         target_kind=ref["kind"], target_name=ref["name"], metrics=metrics,
@@ -186,50 +197,8 @@ def parse_hpa(obj: dict) -> Autoscaler | None:
         min_replicas=_int_or_none(spec.get("minReplicas", 1)),
         max_replicas=_int_or_none(spec.get("maxReplicas")),
         current_replicas=_int_or_none(status.get("currentReplicas")),
+        owner=owner,
     )
-
-
-def parse_scaled_object(obj: dict, generated_hpa: dict | None = None) -> Autoscaler | None:
-    """Parse a keda.sh ScaledObject dict. `generated_hpa` is the HPA KEDA
-    created for it (owned by the ScaledObject); it supplies the live replica
-    count and the effective maxReplicas, which the ScaledObject itself lacks."""
-    meta, spec = obj.get("metadata") or {}, obj.get("spec") or {}
-    ref = spec.get("scaleTargetRef") or {}
-    if not meta.get("name") or not ref.get("name"):
-        return None
-    metrics: list[HpaMetric] = []
-    other = False
-    for trig in spec.get("triggers") or []:
-        trig = trig or {}
-        ttype = str(trig.get("type") or "").lower()
-        if ttype not in _RESOURCES:
-            other = True
-            continue
-        md = trig.get("metadata") or {}
-        # `metricType` is current; `metadata.type` is the deprecated spelling.
-        mtype = str(trig.get("metricType") or md.get("type") or UTILIZATION).lower()
-        container = md.get("containerName") or None
-        if mtype == UTILIZATION.lower():
-            metrics.append(HpaMetric(ttype, UTILIZATION, _int_or_none(md.get("value")), container))
-        else:
-            metrics.append(HpaMetric(ttype, AVERAGE_VALUE, None, container))
-    gen_spec = (generated_hpa or {}).get("spec") or {}
-    gen_status = (generated_hpa or {}).get("status") or {}
-    return Autoscaler(
-        kind=SCALED_OBJECT_KIND, name=meta["name"], namespace=meta.get("namespace", ""),
-        target_kind=ref.get("kind") or "Deployment", target_name=ref["name"],
-        metrics=metrics, has_other_metrics=other,
-        min_replicas=_int_or_none(spec.get("minReplicaCount", 0)),
-        max_replicas=_int_or_none(gen_spec.get("maxReplicas", spec.get("maxReplicaCount"))),
-        current_replicas=_int_or_none(gen_status.get("currentReplicas")),
-    )
-
-
-def _owned_by_scaled_object(hpa: dict) -> str | None:
-    for owner in (hpa.get("metadata") or {}).get("ownerReferences") or []:
-        if owner.get("kind") == SCALED_OBJECT_KIND:
-            return owner.get("name")
-    return None
 
 
 def _status_of(exc: Exception) -> int | None:
@@ -240,17 +209,20 @@ def discover_autoscalers(
     custom_objects_api,
     namespaces: list[str],
     failed_namespaces: "set[str] | None" = None,
+    adapters=(),
 ) -> dict[tuple[str, str, str], list[Autoscaler]]:
     """Autoscalers targeting workloads, keyed by `(namespace, kind, name)`.
 
-    HPAs that KEDA generated are not listed on their own: the ScaledObject
-    stands for them (and borrows their replica counts). A missing KEDA CRD
-    (404) just means there are no ScaledObjects. Any other list failure marks
-    the namespace in `failed_namespaces` — its autoscalers are then unknown,
-    which is not the same as absent.
+    The core is autoscaling/v2 HPAs. `adapters` (see `src/hpa_adapters.py`)
+    add scalers that generate HPAs from their own objects: such an HPA is not
+    listed on its own — the adapter's object stands for it and borrows its
+    replica counts. An adapter whose CRD is not installed (404) or that RBAC
+    does not let us list (403) is skipped for the whole run; any other list
+    failure marks the namespace in `failed_namespaces` — its autoscalers are
+    then unknown, which is not the same as absent.
     """
     out: dict[tuple[str, str, str], list[Autoscaler]] = {}
-    keda_present = True
+    available = {a.id: True for a in adapters}
     for ns in sorted(set(namespaces)):
         try:
             hpas = custom_objects_api.list_namespaced_custom_object(
@@ -262,34 +234,42 @@ def discover_autoscalers(
             if failed_namespaces is not None:
                 failed_namespaces.add(ns)
             continue
-        generated: dict[str, dict] = {}
+        generated: dict[tuple[str, str], dict] = {}
         found: list[Autoscaler] = []
         for h in hpas:
-            owner = _owned_by_scaled_object(h)
-            if owner:
-                generated[owner] = h
+            owned = next(((ad.id, ad.owns_hpa(h)) for ad in adapters if ad.owns_hpa(h)), None)
+            if owned:
+                generated[owned] = h
                 continue
             a = parse_hpa(h)
             if a is not None:
                 found.append(a)
-        if keda_present:
+        for ad in adapters:
+            if not available[ad.id]:
+                continue
             try:
-                scaled = custom_objects_api.list_namespaced_custom_object(
-                    group="keda.sh", version="v1alpha1", namespace=ns,
-                    plural="scaledobjects").get("items") or []
+                objs = custom_objects_api.list_namespaced_custom_object(
+                    group=ad.group, version=ad.version, namespace=ns,
+                    plural=ad.plural).get("items") or []
             except Exception as exc:
-                if _status_of(exc) == 404:
-                    keda_present = False
-                    _log.info("[hpa] KEDA ScaledObject CRD not installed — only HPAs are considered")
-                    scaled = []
+                status = _status_of(exc)
+                if status == 404:
+                    available[ad.id] = False
+                    _log.info("[hpa] adapter %r: %s CRD not installed — skipped", ad.id, ad.kind)
+                elif status == 403:
+                    available[ad.id] = False
+                    _log.warning("[hpa] adapter %r: not allowed to list %s (RBAC) — skipped; "
+                                 "workloads it scales are sized without target adjustment",
+                                 ad.id, ad.plural)
                 else:
-                    _log.warning("[hpa] failed to list ScaledObjects in %s: %s — autoscalers "
-                                 "there are unknown this sync", ns, exc)
+                    _log.warning("[hpa] adapter %r: failed to list %s in %s: %s — autoscalers "
+                                 "there are unknown this sync", ad.id, ad.plural, ns, exc)
                     if failed_namespaces is not None:
                         failed_namespaces.add(ns)
-                    scaled = []
-            for so in scaled:
-                a = parse_scaled_object(so, generated.get((so.get("metadata") or {}).get("name")))
+                continue
+            for obj in objs:
+                name = (obj.get("metadata") or {}).get("name")
+                a = ad.parse(obj, generated.get((ad.id, name)))
                 if a is not None:
                     found.append(a)
         for a in found:
@@ -302,11 +282,15 @@ def discover_for_workloads(custom_objects_api, pairs, failed_namespaces: "set[st
     """Discovery limited to the namespaces that hold a workload whose
     effective config is not `hpaMode: ignore`. With every workload on
     `ignore` the API is not touched at all. `pairs` is the sync's
-    `[(WorkloadRecommendation, Config)]`."""
+    `[(WorkloadRecommendation, Config)]`; the adapters come from its
+    `hpa_adapters` (the same for every pair)."""
+    from src.hpa_adapters import adapters_for
     namespaces = sorted({rec.namespace for rec, cfg in pairs if cfg.resource.hpa_mode != IGNORE})
     if not namespaces:
         return {}
-    return discover_autoscalers(custom_objects_api, namespaces, failed_namespaces)
+    ids = pairs[0][1].hpa_adapters if pairs else []
+    return discover_autoscalers(custom_objects_api, namespaces, failed_namespaces,
+                                adapters_for(ids))
 
 
 # --------------------------------------------------------------------------- #

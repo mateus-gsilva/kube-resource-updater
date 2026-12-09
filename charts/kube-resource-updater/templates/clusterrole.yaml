@@ -59,6 +59,19 @@ rules:
   - apiGroups: ["kube-resource-updater.io"]
     resources: ["resourceoverrides"]
     verbs: ["get", "list"]
+  {{- if ne (.Values.config.hpaMode | default "adjust") "ignore" }}
+  # HPA-aware rightsizing reads the autoscalers that target each workload
+  # (read-only; the sync never patches one — the webhook does, if enabled).
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list", "watch"]
+  {{- range (include "kube-resource-updater.hpa.enabledAdapters" . | fromYamlArray) }}
+  # Optional scaler adapter `{{ .id }}` (config.hpaAdapters).
+  - apiGroups: [{{ .group | quote }}]
+    resources: [{{ .resource | quote }}]
+    verbs: ["get", "list", "watch"]
+  {{- end }}
+  {{- end }}
   {{- if eq (.Values.config.writebackMode | default "gitops") "direct" }}
   # Direct write-back (`config.writebackMode: direct`): server-side apply of
   # each CR, cleanup of tool-owned CRs no longer wanted, and one Event per

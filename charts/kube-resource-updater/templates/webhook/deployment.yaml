@@ -142,6 +142,11 @@ spec:
             # the webhook does not have the verb to patch Deployments /
             # StatefulSets anyway. Same toggle/tuning split as status
             # writer above.
+            # Autoscaler target mutation (webhook.hpa.enabled). Always
+            # injected; with it off the /mutate-hpa route admits untouched
+            # and the chart does not register it with the apiserver.
+            - name: WEBHOOK_HPA_ENABLED
+              value: {{ .Values.webhook.hpa.enabled | quote }}
             - name: WEBHOOK_AUTO_ROLLOUT_ENABLED
               value: {{ .Values.webhook.autoRollout.enabled | quote }}
             {{- if .Values.webhook.autoRollout.enabled }}

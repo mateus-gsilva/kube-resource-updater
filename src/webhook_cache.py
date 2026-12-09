@@ -76,10 +76,6 @@ class ContainerOverride:
     limits_set: bool = False
 
 
-# Autoscaler kinds a CR's `spec.hpa.ref` may name.
-HPA_REF_KINDS = ("HorizontalPodAutoscaler", "ScaledObject")
-
-
 @dataclass(frozen=True)
 class HpaMetricOverride:
     """One target utilization the CR wants an autoscaler metric to carry."""
@@ -91,7 +87,7 @@ class HpaMetricOverride:
 @dataclass(frozen=True)
 class HpaOverride:
     """The CR's `spec.hpa`: which autoscaler, and the targets to apply to it."""
-    kind: str                      # one of HPA_REF_KINDS
+    kind: str                      # HorizontalPodAutoscaler or a scaler adapter's kind
     name: str
     metrics: tuple[HpaMetricOverride, ...]
 
@@ -468,11 +464,12 @@ def _parse_hpa(namespace: str, name: str, raw) -> HpaOverride | None:
     if not isinstance(raw, dict):
         _log.warning("%s is not an object — ignoring", where)
         return None
+    from src.hpa_adapters import ref_kinds
     ref = raw.get("ref") or {}
     kind, ref_name = ref.get("kind"), ref.get("name")
-    if kind not in HPA_REF_KINDS or not ref_name:
+    if kind not in ref_kinds() or not ref_name:
         _log.warning("%s.ref needs kind (one of %s) and name — ignoring spec.hpa",
-                     where, ", ".join(HPA_REF_KINDS))
+                     where, ", ".join(ref_kinds()))
         return None
     metrics: list[HpaMetricOverride] = []
     for entry in raw.get("metrics") or []:

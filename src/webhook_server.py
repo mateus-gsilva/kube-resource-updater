@@ -63,7 +63,7 @@ class _Metrics:
         # ValidatingWebhookConfiguration).
         self.validations_total = 0
         self.validations_rejected = 0
-        # HPA / ScaledObject admission (webhook.hpa.enabled).
+        # Autoscaler admission (webhook.hpa.enabled).
         self.hpa_admissions_total = 0
         self.hpa_admissions_patched = 0
 
@@ -96,10 +96,10 @@ class _Metrics:
             "# HELP resource_updater_webhook_validations_rejected_total ResourceOverride validations that returned Allowed=false (selector/container overlap).\n"
             "# TYPE resource_updater_webhook_validations_rejected_total counter\n"
             f"resource_updater_webhook_validations_rejected_total {self.validations_rejected}\n"
-            "# HELP resource_updater_webhook_hpa_admissions_total HPA / ScaledObject admission requests received.\n"
+            "# HELP resource_updater_webhook_hpa_admissions_total Autoscaler (HPA / adapter object) admission requests received.\n"
             "# TYPE resource_updater_webhook_hpa_admissions_total counter\n"
             f"resource_updater_webhook_hpa_admissions_total {self.hpa_admissions_total}\n"
-            "# HELP resource_updater_webhook_hpa_admissions_patched_total HPA / ScaledObject admissions where a target was rewritten.\n"
+            "# HELP resource_updater_webhook_hpa_admissions_patched_total Autoscaler admissions where a target was rewritten.\n"
             "# TYPE resource_updater_webhook_hpa_admissions_patched_total counter\n"
             f"resource_updater_webhook_hpa_admissions_patched_total {self.hpa_admissions_patched}\n"
         )
@@ -261,8 +261,8 @@ def _make_mutate_hpa_handler(
     metrics: _Metrics,
     enabled: bool,
 ):
-    """AdmissionReview handler for HorizontalPodAutoscaler / ScaledObject
-    CREATE and UPDATE: rewrites the target utilization from the CR whose
+    """AdmissionReview handler for HorizontalPodAutoscaler (and scaler-adapter
+    object) CREATE and UPDATE: rewrites the target utilization from the CR whose
     `spec.hpa.ref` names the object (matched by namespace + kind + name).
 
     Opt-in (`webhook.hpa.enabled`): with it off the handler admits everything
@@ -290,9 +290,9 @@ def _make_mutate_hpa_handler(
             return web.json_response(_allow_response(uid))
         if is_workload_skipped(meta.get("annotations") or {}):
             return web.json_response(_allow_response(uid))
-        # The HPA KEDA generates is owned by its ScaledObject, which is the
-        # object the CR names; patching the generated one would be undone.
-        if any((o or {}).get("kind") == "ScaledObject" for o in meta.get("ownerReferences") or []):
+        # An HPA a scaler generated is owned by that scaler's object, which is
+        # what the CR names (via its adapter); the owner would undo a patch.
+        if meta.get("ownerReferences"):
             return web.json_response(_allow_response(uid))
         try:
             override = cr_cache.lookup_hpa(namespace, obj.get("kind", ""), meta.get("name", ""))
@@ -464,7 +464,7 @@ def run(
         "/mutate-pod",
         _make_mutate_handler(cr_cache, ns_cache, metrics, status_updater),
     )
-    # HPA / ScaledObject target mutation. The route always exists; with
+    # Autoscaler target mutation. The route always exists; with
     # `hpa_enabled` off (webhook.hpa.enabled) it admits without touching
     # anything, and the chart does not register it with the apiserver at all.
     admission_app.router.add_post(

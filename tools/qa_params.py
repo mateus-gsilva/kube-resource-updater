@@ -13243,6 +13243,29 @@ def section_hpa_config() -> None:
     _check("[validate] hpaMode ignore with odd bounds is fine (bounds unused)",
            _rejected(hpa_mode="ignore"), False)
 
+    # Optional scaler adapters: none by default, named by id, validated.
+    _check("[adapters] none by default (HPAs only)", _base_config().hpa_adapters, [])
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        f.write("config:\n  hpaAdapters: [Keda]\n  prometheusUrl: http://p\n")
+    _check("[adapters] hpaAdapters list read from the ConfigMap (ids lower-cased)",
+           Config.from_file(f.name).hpa_adapters, ["keda"])
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        f.write("config:\n  hpaAdapters: keda, \n  prometheusUrl: http://p\n")
+    _check("[adapters] ...or as a CSV string", Config.from_file(f.name).hpa_adapters, ["keda"])
+    with patch.dict(os.environ, {"HPA_ADAPTERS": "keda"}):
+        _check("[adapters] HPA_ADAPTERS read from the environment", Config.from_env().hpa_adapters, ["keda"])
+    cfg = _base_config()
+    cfg.prometheus_url = "http://prom:9090"
+    cfg.create_mr = False
+    cfg.hpa_adapters = ["nope"]
+    try:
+        cfg.validate()
+        bad_adapter = False
+    except SystemExit:
+        bad_adapter = True
+    _check("[adapters] an unknown adapter id is rejected at startup", bad_adapter, True)
+
 
 def _hpa_cfg(**kw):
     """ResourceConfig with HPA fields overridden — the planner's `rc`."""
@@ -13304,6 +13327,7 @@ def section_hpa_discovery() -> None:
     _section("HPA-aware — discovery (HPA, KEDA ScaledObject, absent CRD)")
 
     from src import hpa as H
+    from src import hpa_adapters as A
 
     # ── metric kinds ────────────────────────────────────────────────────
     a = H.parse_hpa(_hpa_obj(metrics=[
@@ -13343,7 +13367,7 @@ def section_hpa_discovery() -> None:
     _check("[hpa] unknown currentReplicas is not saturated", H.parse_hpa(nostatus).saturated, False)
 
     # ── KEDA ────────────────────────────────────────────────────────────
-    so = H.parse_scaled_object(_scaled_object(triggers=[
+    so = A.KEDA.parse(_scaled_object(triggers=[
         {"type": "cpu", "metricType": "Utilization", "metadata": {"value": "65", "containerName": "app"}},
         {"type": "memory", "metadata": {"type": "AverageValue", "value": "300Mi"}},
         {"type": "kafka", "metadata": {"topic": "t"}},
@@ -13357,7 +13381,7 @@ def section_hpa_discovery() -> None:
            (len(so.metrics), so.has_other_metrics, so.kind, so.target_kind),
            (2, True, "ScaledObject", "Deployment"))
     gen = _hpa_obj(name="keda-hpa-web", max_r=10, current=10, owner="web")
-    so2 = H.parse_scaled_object(_scaled_object(), gen)
+    so2 = A.KEDA.parse(_scaled_object(), gen)
     _check("[keda] generated HPA supplies replica counts for saturation", so2.saturated, True)
     _check("[keda] ref points at the ScaledObject",
            so2.ref, {"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject", "name": "web"})
@@ -13368,7 +13392,7 @@ def section_hpa_discovery() -> None:
                                   _hpa_obj(name="other", target="db", target_kind="StatefulSet")]},
                    scaled={"acme": [_scaled_object(name="job", target="job")]})
     failed: set = set()
-    found = H.discover_autoscalers(api, ["acme"], failed)
+    found = H.discover_autoscalers(api, ["acme"], failed, adapters=[A.KEDA])
     _check("[discover] HPA indexed by (ns, kind, name) of its target",
            [x.name for x in found[("acme", "Deployment", "web")]], ["web"])
     _check("[discover] StatefulSet target indexed under its kind",
@@ -13382,22 +13406,81 @@ def section_hpa_discovery() -> None:
     api = _hpa_api(hpas={"acme": [_hpa_obj()], "globex": [_hpa_obj(name="g", target="g")]},
                    keda_status=404)
     failed = set()
-    found = H.discover_autoscalers(api, ["acme", "globex"], failed)
+    found = H.discover_autoscalers(api, ["acme", "globex"], failed, adapters=[A.KEDA])
     _check("[keda-absent] 404 on the ScaledObject CRD is not a failure", failed, set())
     _check("[keda-absent] HPAs are still discovered", sorted(k[2] for k in found), ["g", "web"])
     _check("[keda-absent] the missing CRD is asked about only once",
            sum(1 for c in api.calls if c[0] == "scaledobjects"), 1)
 
-    api = _hpa_api(keda_status=403)
+    api = _hpa_api(hpas={"acme": [_hpa_obj()], "globex": [_hpa_obj(name="g", target="g")]},
+                   keda_status=403)
     failed = set()
-    H.discover_autoscalers(api, ["acme"], failed)
-    _check("[keda-denied] a 403 on ScaledObjects marks the namespace unknown", failed, {"acme"})
+    with _LogCapture("src.hpa") as cap:
+        found = H.discover_autoscalers(api, ["acme", "globex"], failed, adapters=[A.KEDA])
+    _check("[keda-denied] a 403 skips the adapter loudly, once; HPAs are still discovered",
+           (failed, sorted(k[2] for k in found), cap.text.count("not allowed to list")),
+           (set(), ["g", "web"], 1))
+    api = _hpa_api(hpas={"acme": [_hpa_obj()]})
+    H.discover_autoscalers(api, ["acme"], set())
+    _check("[no-adapters] no adapter configured: the ScaledObject API is never asked",
+           [c[0] for c in api.calls], ["horizontalpodautoscalers"])
+    owned_only = _hpa_api(hpas={"acme": [_hpa_obj(name="keda-hpa-job", target="job", owner="job")]})
+    found = H.discover_autoscalers(owned_only, ["acme"], set())
+    gen = found[("acme", "Deployment", "job")][0]
+    _check("[no-adapters] an HPA a scaler generates is kept, flagged with its owner (not adjustable)",
+           (gen.name, gen.owner), ("keda-hpa-job", ("ScaledObject", "job")))
+    api = _hpa_api(hpas={"acme": [_hpa_obj()]}, scaled={"acme": [{"metadata": {}, "spec": {}}]},
+                   keda_status=500)
+    failed = set()
+    H.discover_autoscalers(api, ["acme"], failed, adapters=[A.KEDA])
+    _check("[keda-error] any other adapter list failure marks the namespace unknown", failed, {"acme"})
 
     api = _hpa_api(hpa_error=500)
     failed = set()
     found = H.discover_autoscalers(api, ["acme", "globex"], failed)
     _check("[hpa-error] a failed HPA list marks the namespace unknown, not empty",
            (found, failed), ({}, {"acme", "globex"}))
+
+    # ── adapter registry: other scalers plug in without touching the core ──
+    _check("[registry] the HPA kind and every adapter kind may be referenced by a CR",
+           A.ref_kinds(), ("HorizontalPodAutoscaler", "ScaledObject"))
+    _check("[registry] adapters_for ignores unknown ids and duplicates",
+           [x.id for x in A.adapters_for(["keda", "nope", "keda"])], ["keda"])
+    _check("[registry] known ids", A.known_ids(), ("keda",))
+
+    def _fake_parse(obj, generated):
+        return H.Autoscaler(kind="FleetScaler", name=obj["metadata"]["name"], namespace="acme",
+                            target_kind="Deployment", target_name=obj["spec"]["target"],
+                            metrics=[H.HpaMetric("cpu", "Utilization", obj["spec"]["cpuTarget"])],
+                            api_version="scale.example.com/v1")
+    fake = A.ScalerAdapter(
+        id="fleet", kind="FleetScaler", api_version="scale.example.com/v1", group="scale.example.com",
+        version="v1", plural="fleetscalers", parse=_fake_parse,
+        owns_hpa=lambda h: None,
+        patch_ops=lambda obj, ov: [("replace", "/spec/cpuTarget", ov.metrics[0].average_utilization)])
+    api = _hpa_api()
+    real = api.list_namespaced_custom_object.side_effect
+
+    def _list(group, version, namespace, plural, **kw):
+        if plural == "fleetscalers":
+            return {"items": [{"metadata": {"name": "f"}, "spec": {"target": "web", "cpuTarget": 60}}]}
+        return real(group, version, namespace, plural, **kw)
+    api.list_namespaced_custom_object.side_effect = _list
+    found = H.discover_autoscalers(api, ["acme"], set(), adapters=[fake])
+    _check("[registry] a new adapter is discovered through the same path",
+           [(x.kind, x.metrics[0].target) for x in found[("acme", "Deployment", "web")]],
+           [("FleetScaler", 60)])
+    from src.webhook_cache import _parse
+    from src.webhook_hpa import build_hpa_patches
+    with patch.dict(A.ADAPTERS, {"fleet": fake}):
+        ro = _parse(_cr_doc_with_hpa(kind="FleetScaler", ref_name="f"))
+        ops = build_hpa_patches({"kind": "FleetScaler", "metadata": {"name": "f"},
+                                 "spec": {"cpuTarget": 60}}, ro.hpa, "acme/web")
+    _check("[registry] ...parsed from a CR and patched through the same webhook path",
+           (ro.hpa.kind, [(o.op, o.path, o.value) for o in ops][0]),
+           ("FleetScaler", ("replace", "/spec/cpuTarget", 88)))
+    _check("[registry] outside the registry an unknown kind is rejected again",
+           _parse(_cr_doc_with_hpa(kind="FleetScaler", ref_name="f")).hpa, None)
 
 
 def _hc(name, base=None, new=None, usage=None):
@@ -13689,7 +13772,8 @@ def _autoscaler(metrics=None, kind="HorizontalPodAutoscaler", name="web", target
     return H.Autoscaler(
         kind=kind, name=name, namespace="acme", target_kind=target_kind, target_name=target,
         metrics=metrics if metrics is not None else [H.HpaMetric("cpu", "Utilization", 70)],
-        min_replicas=2, max_replicas=10, current_replicas=10 if saturated else 3)
+        min_replicas=2, max_replicas=10, current_replicas=10 if saturated else 3,
+        api_version="keda.sh/v1alpha1" if kind == "ScaledObject" else "autoscaling/v2")
 
 
 def section_hpa_writeback() -> None:
@@ -13870,6 +13954,16 @@ def section_hpa_writeback() -> None:
            e.containers[0]["limits"]["cpu"], "1000m")
     _check("[skip] no spec.hpa", e.hpa, None)
 
+    # ── an HPA a scaler generates cannot hold a patched target ──────────
+    owned = _autoscaler(name="keda-hpa-web")
+    owned.owner = ("ScaledObject", "web")
+    with _LogCapture("src.writeback_webhook") as cap:
+        entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(800)},
+                                   hpa_lookup=_hpa_lookup(owned))
+    _check("[owned] a generated HPA with no adapter: warned, never given spec.hpa, request still rightsized",
+           (entries[0].hpa, "config.hpaAdapters" in cap.text, entries[0].containers[0]["requests"]["cpu"]),
+           (None, True, "800m"))
+
     # ── cases the planner cannot decide ─────────────────────────────────
     entries, *_ = _hpa_entries(
         containers=[_CRec(container_name="app")],
@@ -13985,6 +14079,12 @@ def section_hpa_writeback() -> None:
     H.discover_for_workloads(api, [mk("acme", "ignore"), mk("globex", "adjust")], set())
     _check("[scope] only namespaces with a non-ignore workload are listed",
            sorted({c[1] for c in api.calls}), ["globex"])
+    api = _hpa_api()
+    pairs = [mk("globex", "adjust")]
+    pairs[0][1].hpa_adapters = ["keda"]
+    H.discover_for_workloads(api, pairs, set())
+    _check("[scope] the adapters named in the config are the ones asked about",
+           sorted({c[0] for c in api.calls}), ["horizontalpodautoscalers", "scaledobjects"])
 
     # ── Config plumbing ─────────────────────────────────────────────────
     import main as _main
@@ -14288,6 +14388,160 @@ def section_hpa_webhook() -> None:
            and "resource_updater_webhook_hpa_admissions_patched_total" in m.render(), True)
 
 
+def section_hpa_chart() -> None:
+    """Chart wiring for HPA-aware rightsizing: config keys, RBAC, CRD schema,
+    the opt-in MutatingWebhookConfiguration entry, env, validation."""
+    _section("HPA-aware — chart (values, RBAC, CRD, webhook config, validation)")
+
+    import shutil
+    import subprocess
+    import yaml as _yaml
+    helm = shutil.which("helm")
+    if not helm:
+        print(f"  [{_SKIP}] helm CLI not installed locally — skipping chart render checks")
+        return
+    chart_dir = _chart_dir()
+    if not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] chart dir not found at {chart_dir}")
+        return
+
+    base = ("config.crWriteback.repoUrl=https://example/repo.git,config.crWriteback.path=overrides,"
+            "config.prometheusUrl=http://qa-prom:9090,gitlab.token=qa-fake-token,"
+            "webhook.enabled=true,rbac.create=true,cronjob.enabled=true")
+
+    def _render(extra: str, show: str):
+        r = subprocess.run([helm, "template", "kru", chart_dir, "--set", base + (("," + extra) if extra else ""),
+                            "--show-only", show], capture_output=True, text=True)
+        return r.returncode, r.stdout, r.stderr
+
+    def _docs(extra: str, show: str):
+        rc, out, err = _render(extra, show)
+        if rc != 0:
+            return None
+        return [d for d in _yaml.safe_load_all(out) if d]
+
+    rc, out, err = _render("", "templates/configmap.yaml")
+    if rc != 0:
+        print(f"  [{_SKIP}] helm render failed (likely missing `common` dep): {err.splitlines()[:1]}")
+        return
+    cfg = _yaml.safe_load(_yaml.safe_load(out)["data"]["config.yaml"])["config"]
+    _check("[values] hpaMode defaults to adjust", cfg.get("hpaMode"), "adjust")
+    _check("[values] bounds default to 50 / 90",
+           (str(cfg.get("hpaTargetMin")), str(cfg.get("hpaTargetMax"))), ("50", "90"))
+    _check("[values] hpaScalePointHeadroom defaults to 0.2", str(cfg.get("hpaScalePointHeadroom")), "0.2")
+    _check("[values] hpaSkipScaledResources defaults to false",
+           str(cfg.get("hpaSkipScaledResources")).lower(), "false")
+    _check("[values] the sync is told the webhook does NOT mutate HPAs by default",
+           str(cfg.get("hpaWebhookEnabled")).lower(), "false")
+    docs = _docs("webhook.hpa.enabled=true", "templates/configmap.yaml")
+    cfg_on = _yaml.safe_load(docs[0]["data"]["config.yaml"])["config"]
+    _check("[values] webhook.hpa.enabled reaches the sync's ConfigMap",
+           str(cfg_on.get("hpaWebhookEnabled")).lower(), "true")
+    docs = _docs("webhook.hpa.enabled=true,webhook.enabled=false", "templates/configmap.yaml")
+    _check("[values] ...but only when the webhook is deployed (webhook.enabled=false -> false)",
+           docs is None or str(_yaml.safe_load(docs[0]["data"]["config.yaml"])["config"]
+                               .get("hpaWebhookEnabled")).lower(), True if docs is None else "false")
+
+    # RBAC
+    docs = _docs("", "templates/clusterrole.yaml")
+    rules = [r for r in docs[0]["rules"] if "autoscaling" in r["apiGroups"] or "keda.sh" in r["apiGroups"]]
+    by_group = {r["apiGroups"][0]: r for r in rules}
+    _check("[rbac] sync reads autoscaling HPAs (get/list/watch)",
+           (by_group["autoscaling"]["resources"], sorted(by_group["autoscaling"]["verbs"])),
+           (["horizontalpodautoscalers"], ["get", "list", "watch"]))
+    _check("[rbac] nothing vendor-specific is granted by default", sorted(by_group), ["autoscaling"])
+    docs = _docs("config.hpaAdapters={keda}", "templates/clusterrole.yaml")
+    rules = {r["apiGroups"][0]: r for r in docs[0]["rules"]
+             if "autoscaling" in r["apiGroups"] or "keda.sh" in r["apiGroups"]}
+    _check("[rbac] an enabled adapter adds its own read grant (get/list/watch)",
+           (rules["keda.sh"]["resources"], sorted(rules["keda.sh"]["verbs"])),
+           (["scaledobjects"], ["get", "list", "watch"]))
+    docs = _docs("config.hpaMode=ignore,config.hpaAdapters={keda}", "templates/clusterrole.yaml")
+    _check("[rbac] hpaMode ignore: no autoscaler grants are rendered",
+           [r for r in docs[0]["rules"] if "autoscaling" in r["apiGroups"] or "keda.sh" in r["apiGroups"]], [])
+    rc, out, err = _render("", "templates/webhook/rbac.yaml")
+    _check("[rbac] the webhook gets no autoscaling grants (the object arrives in the request)",
+           "autoscaling" in out or "keda.sh" in out, False)
+
+    # CRD
+    docs = _docs("", "templates/webhook/crd.yaml")
+    spec = docs[0]["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+    hpa = spec.get("hpa") or {}
+    _check("[crd] spec.hpa is part of the schema (optional)",
+           (bool(hpa), "hpa" in docs[0]["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]
+            ["spec"].get("required", [])), (True, False))
+    ref = (hpa.get("properties") or {}).get("ref") or {}
+    _check("[crd] ref kind is a plain string (the adapters decide which kinds exist)",
+           (ref.get("properties", {}).get("kind", {}).get("type"),
+            "enum" in ref.get("properties", {}).get("kind", {})), ("string", False))
+    _check("[crd] ref requires kind and name", sorted(ref.get("required", [])), ["kind", "name"])
+    item = ((hpa.get("properties") or {}).get("metrics") or {}).get("items") or {}
+    _check("[crd] metric entries: resource enum, positive integer utilization, optional container",
+           (item.get("properties", {}).get("resource", {}).get("enum"),
+            item.get("properties", {}).get("averageUtilization", {}).get("type"),
+            item.get("properties", {}).get("averageUtilization", {}).get("minimum"),
+            sorted(item.get("required", []))),
+           (["cpu", "memory"], "integer", 1, ["averageUtilization", "resource"]))
+    _check("[crd] metrics is a bounded atomic list",
+           (((hpa.get("properties") or {}).get("metrics") or {}).get("maxItems"),
+            ((hpa.get("properties") or {}).get("metrics") or {}).get("x-kubernetes-list-type")),
+           (16, "atomic"))
+
+    # MutatingWebhookConfiguration opt-in
+    docs = _docs("", "templates/webhook/mutatingwebhookconfiguration.yaml")
+    _check("[mwc] default: only the pod webhook is registered",
+           [w["name"] for w in docs[0]["webhooks"]], ["pods.kube-resource-updater.io"])
+    docs = _docs("webhook.hpa.enabled=true", "templates/webhook/mutatingwebhookconfiguration.yaml")
+    names = [w["name"] for w in docs[0]["webhooks"]]
+    _check("[mwc] webhook.hpa.enabled registers the autoscaler webhook",
+           names, ["pods.kube-resource-updater.io", "autoscalers.kube-resource-updater.io"])
+    wh = docs[0]["webhooks"][1]
+    _check("[mwc] failurePolicy Ignore, side-effect free, equivalent-match",
+           (wh["failurePolicy"], wh["sideEffects"], wh["matchPolicy"]), ("Ignore", "None", "Equivalent"))
+    _check("[mwc] path /mutate-hpa", wh["clientConfig"]["service"]["path"], "/mutate-hpa")
+    _check("[mwc] default rules: autoscaling/v2 HPAs only, CREATE+UPDATE only",
+           [(r["apiGroups"][0], r["apiVersions"][0], r["resources"][0], tuple(r["operations"]))
+            for r in wh["rules"]],
+           [("autoscaling", "v2", "horizontalpodautoscalers", ("CREATE", "UPDATE"))])
+    _check("[mwc] the webhook's own namespace is excluded like for pods",
+           any(e.get("key") == "kubernetes.io/metadata.name" for e in
+               wh["namespaceSelector"]["matchExpressions"]), True)
+    docs = _docs("webhook.hpa.enabled=true,config.hpaAdapters={keda}",
+                 "templates/webhook/mutatingwebhookconfiguration.yaml")
+    _check("[mwc] an enabled adapter adds its resource to the same webhook",
+           sorted((r["apiGroups"][0], r["apiVersions"][0], r["resources"][0])
+                  for r in docs[0]["webhooks"][1]["rules"]),
+           [("autoscaling", "v2", "horizontalpodautoscalers"), ("keda.sh", "v1alpha1", "scaledobjects")])
+    docs = _docs("webhook.hpa.enabled=true,webhook.failurePolicy=Fail,webhook.replicaCount=2",
+                 "templates/webhook/mutatingwebhookconfiguration.yaml")
+    _check("[mwc] the autoscaler webhook stays Ignore even when the pod webhook is set to Fail",
+           [w["failurePolicy"] for w in docs[0]["webhooks"]], ["Fail", "Ignore"])
+
+    # Deployment env
+    def _env(extra):
+        docs = _docs(extra, "templates/webhook/deployment.yaml")
+        cont = docs[0]["spec"]["template"]["spec"]["containers"][0]
+        return {e["name"]: e.get("value") for e in cont["env"]}
+    _check("[env] WEBHOOK_HPA_ENABLED false by default", _env("").get("WEBHOOK_HPA_ENABLED"), "false")
+    _check("[env] WEBHOOK_HPA_ENABLED true when enabled",
+           _env("webhook.hpa.enabled=true").get("WEBHOOK_HPA_ENABLED"), "true")
+
+    # validation
+    def _fails(extra, needle):
+        rc, out, err = _render(extra, "templates/configmap.yaml")
+        return rc != 0 and needle in err
+    _check("[validate] webhook.hpa.enabled needs webhook.enabled",
+           _fails("webhook.hpa.enabled=true,webhook.enabled=false", "webhook.hpa.enabled"), True)
+    _check("[validate] unknown config.hpaMode fails the render",
+           _fails("config.hpaMode=sideways", "hpaMode"), True)
+    _check("[validate] hpaTargetMin > hpaTargetMax fails the render",
+           _fails("config.hpaTargetMin=95,config.hpaTargetMax=60", "hpaTargetMin"), True)
+    _check("[validate] an unknown adapter id fails the render",
+           _fails("config.hpaAdapters={nope}", "hpaAdapters"), True)
+    rc, out, err = _render("config.hpaMode=preserveUnlessUnderProvisioned", "templates/configmap.yaml")
+    _check("[validate] every documented mode renders", rc, 0)
+
+
 def main() -> int:
     section_grow_shrink()
     section_floors()
@@ -14382,6 +14636,7 @@ def main() -> int:
     section_hpa_planning()
     section_hpa_writeback()
     section_hpa_webhook()
+    section_hpa_chart()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

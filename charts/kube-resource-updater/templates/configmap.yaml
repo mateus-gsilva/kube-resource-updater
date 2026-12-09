@@ -45,6 +45,8 @@ data:
       config.gitProvider is NOT re-emitted here — it is already serialised as
       part of `.Values.config | toYaml` above (it lives in config:, not git:).
       */}}
+      {{/* HPA-aware: only changes the wording of the sync's logs / MR text. */}}
+      hpaWebhookEnabled: {{ and .Values.webhook.enabled .Values.webhook.hpa.enabled | ternary "true" "false" }}
       {{- $gitApiUrl := .Values.git.apiUrl | default "" }}
       {{- if $gitApiUrl }}
       gitApiUrl: {{ $gitApiUrl | quote }}

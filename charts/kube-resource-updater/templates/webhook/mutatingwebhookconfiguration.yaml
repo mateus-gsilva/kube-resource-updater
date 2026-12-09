@@ -78,4 +78,59 @@ webhooks:
         namespace: {{ .Release.Namespace }}
         port: 443
         path: /mutate-pod
+{{- if .Values.webhook.hpa.enabled }}
+  {{- /*
+  Autoscaler target mutation (webhook.hpa.enabled). Its own webhook entry so
+  the pod webhook's rules and failure policy are untouched. failurePolicy is
+  Ignore regardless of webhook.failurePolicy: an outage of this webhook must
+  never block an HPA create/update. matchPolicy Equivalent converts an
+  autoscaling/v1 request to the v2 the webhook reads. Optional scaler
+  adapters (config.hpaAdapters) add their resource to the same entry.
+  */}}
+  - name: autoscalers.kube-resource-updater.io
+    admissionReviewVersions: ["v1"]
+    sideEffects: {{ .Values.webhook.sideEffects }}
+    failurePolicy: Ignore
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+    reinvocationPolicy: Never
+    matchPolicy: Equivalent
+    rules:
+      - apiGroups: ["autoscaling"]
+        apiVersions: ["v2"]
+        resources: ["horizontalpodautoscalers"]
+        operations: ["CREATE", "UPDATE"]
+        scope: "Namespaced"
+      {{- range (include "kube-resource-updater.hpa.enabledAdapters" . | fromYamlArray) }}
+      - apiGroups: [{{ .group | quote }}]
+        apiVersions: [{{ .version | quote }}]
+        resources: [{{ .resource | quote }}]
+        operations: ["CREATE", "UPDATE"]
+        scope: "Namespaced"
+      {{- end }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - {{ .Release.Namespace }}
+        {{- with .Values.webhook.namespaceSelector.matchExpressions }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.webhook.namespaceSelector.matchLabels }}
+        {{- range $k, $v := . }}
+        - key: {{ $k }}
+          operator: In
+          values: [{{ $v | quote }}]
+        {{- end }}
+        {{- end }}
+    clientConfig:
+      {{- if .Values.webhook.caBundle }}
+      caBundle: {{ .Values.webhook.caBundle | quote }}
+      {{- end }}
+      service:
+        name: {{ include "kube-resource-updater.webhook.fullname" . }}
+        namespace: {{ .Release.Namespace }}
+        port: 443
+        path: /mutate-hpa
+{{- end }}
 {{- end }}

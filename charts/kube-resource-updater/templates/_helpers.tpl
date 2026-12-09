@@ -271,3 +271,32 @@ and dials the apiserver to patch the MWC/VWC caBundle. The Secret name
 and DNS SANs are computed inside the Python code from `POD_NAMESPACE`
 + the webhook fullname helper, not from chart templates.
 */}}
+
+{{/*
+Optional scaler adapters (src/hpa_adapters.py): id -> the API resource the
+adapter reads (sync RBAC) and the webhook intercepts. Nothing here is on by
+default; `config.hpaAdapters` lists the ids to enable. Add a scaler by adding
+an entry here and an adapter in the code.
+*/}}
+{{- define "kube-resource-updater.hpa.adapters" -}}
+keda:
+  group: keda.sh
+  version: v1alpha1
+  resource: scaledobjects
+{{- end }}
+
+{{/*
+The enabled adapters as a YAML list of {id, group, version, resource}.
+*/}}
+{{- define "kube-resource-updater.hpa.enabledAdapters" -}}
+{{- $table := include "kube-resource-updater.hpa.adapters" . | fromYaml -}}
+{{- $out := list -}}
+{{- range ((.Values.config).hpaAdapters | default list) -}}
+{{- $id := . | toString | lower -}}
+{{- $spec := get $table $id -}}
+{{- if $spec -}}
+{{- $out = append $out (merge (dict "id" $id) $spec) -}}
+{{- end -}}
+{{- end -}}
+{{- $out | toYaml -}}
+{{- end }}

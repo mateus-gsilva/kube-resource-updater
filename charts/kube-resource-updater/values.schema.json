@@ -103,6 +103,12 @@
         "emitCpuLimits": { "type": ["boolean", "string"] },
         "maxChangePercent": { "type": ["string", "number"] },
         "cooldownHours": { "type": ["string", "number"] },
+        "hpaMode": { "type": "string", "enum": ["adjust", "preserve", "preserveUnlessUnderProvisioned", "ignore"] },
+        "hpaTargetMin": { "type": ["string", "number"] },
+        "hpaTargetMax": { "type": ["string", "number"] },
+        "hpaSkipScaledResources": { "type": ["boolean", "string"] },
+        "hpaScalePointHeadroom": { "type": ["string", "number"] },
+        "hpaAdapters": { "type": ["array", "string"], "items": { "type": "string" } },
         "oomDetectionEnabled": { "type": ["boolean", "string"] },
         "oomBumpFactor": { "type": ["string", "number"] },
         "oomFloorEnabled": { "type": ["boolean", "string"] },
@@ -267,6 +273,12 @@
         "namespaceSelector": { "type": "object" },
         "objectSelector": { "type": "object" },
         "validating": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" }
+          }
+        },
+        "hpa": {
           "type": "object",
           "properties": {
             "enabled": { "type": "boolean" }
