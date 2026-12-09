@@ -332,3 +332,32 @@ ambiguous; a basic-auth username needs its password.
 {{- fail "prometheus.basicAuthPasswordKey is set without prometheus.basicAuthUsernameKey — basic auth needs both." }}
 {{- end }}
 {{- end }}
+
+{{- /*
+Webhook TLS mode. `existingSecret` needs the Secret name and the CA that signed
+its cert (apiserver would otherwise fail the handshake silently — failurePolicy
+Ignore admits pods unpatched). `self` must not carry the existingSecret-only
+values, which would be ignored without a word.
+*/}}
+{{- if .Values.webhook.enabled }}
+{{- $tlsMode := include "kube-resource-updater.webhook.tlsMode" . }}
+{{- $tls := .Values.webhook.tls | default dict }}
+{{- if not (has $tlsMode (list "self" "existingSecret")) }}
+{{- fail (printf "webhook.tls.mode = %q is not valid. Allowed values: 'self' (in-process cert reconciler) or 'existingSecret' (operator-provided kubernetes.io/tls Secret)." $tlsMode) }}
+{{- end }}
+{{- if eq $tlsMode "existingSecret" }}
+{{- if not $tls.secretName }}
+{{- fail "webhook.tls.mode=existingSecret requires webhook.tls.secretName — the kubernetes.io/tls Secret (tls.crt + tls.key) to mount, e.g. produced by cert-manager." }}
+{{- end }}
+{{- if not $tls.caBundle }}
+{{- fail "webhook.tls.mode=existingSecret requires webhook.tls.caBundle — the base64-encoded PEM of the CA that signed the serving cert; without it the apiserver cannot verify the webhook." }}
+{{- end }}
+{{- if not (contains "-----BEGIN CERTIFICATE-----" (b64dec $tls.caBundle)) }}
+{{- fail "webhook.tls.caBundle is not a base64-encoded PEM certificate (expected base64 of text starting with -----BEGIN CERTIFICATE-----)." }}
+{{- end }}
+{{- else }}
+{{- if or $tls.secretName $tls.caBundle }}
+{{- fail "webhook.tls.secretName / webhook.tls.caBundle only apply with webhook.tls.mode=existingSecret; in mode 'self' the in-process reconciler owns the Secret and the caBundle. Set the mode or remove them." }}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -159,7 +159,7 @@ spec:
             # string short-circuits every VWC code path; the chart only
             # sets it when webhook.validating.enabled is true and the
             # ValidatingWebhookConfiguration template renders.
-            {{- if .Values.webhook.validating.enabled }}
+            {{- if and .Values.webhook.validating.enabled (eq (include "kube-resource-updater.webhook.tlsMode" .) "self") }}
             - name: WEBHOOK_VWC
               value: {{ include "kube-resource-updater.webhook.fullname" . | quote }}
             {{- end }}
@@ -167,6 +167,17 @@ spec:
             # webhook cert SAN matches the apiserver-dialed DNS suffix on
             # clusters with custom clusterDomain (e.g. `cluster.foo.com`).
             # Default `cluster.local` keeps every existing deployment working.
+            # Serving-cert source: `self` = in-process reconciler (Secret +
+            # caBundle), `existingSecret` = operator-provided kubernetes.io/tls
+            # Secret mounted below, caBundle from the chart. In the latter the
+            # process makes no API call for TLS and hot-reloads a rotated
+            # mounted cert (kubelet refreshes the volume by itself).
+            - name: WEBHOOK_TLS_MODE
+              value: {{ include "kube-resource-updater.webhook.tlsMode" . | quote }}
+            {{- if eq (include "kube-resource-updater.webhook.tlsMode" .) "existingSecret" }}
+            - name: WEBHOOK_TLS_RELOAD_INTERVAL_SECONDS
+              value: {{ (.Values.webhook.tls).reloadIntervalSeconds | default 30 | quote }}
+            {{- end }}
             - name: WEBHOOK_CLUSTER_DOMAIN
               value: {{ .Values.clusterDomain | default "cluster.local" | quote }}
             {{- with .Values.extraEnvVars }}
@@ -181,6 +192,9 @@ spec:
             # about nested mountPaths).
             - name: cert
               mountPath: /var/run/kube-resource-updater/cert
+              {{- if eq (include "kube-resource-updater.webhook.tlsMode" .) "existingSecret" }}
+              readOnly: true
+              {{- end }}
             - name: tmp
               mountPath: /tmp
             # Same ConfigMap the CronJob mounts. Mounting it removes the
@@ -191,7 +205,16 @@ spec:
               readOnly: true
       volumes:
         - name: cert
+          {{- if eq (include "kube-resource-updater.webhook.tlsMode" .) "existingSecret" }}
+          secret:
+            secretName: {{ .Values.webhook.tls.secretName | quote }}
+            {{- if .Values.podSecurityContext.enabled }}
+            # Private key readable by owner + fsGroup only.
+            defaultMode: 0440
+            {{- end }}
+          {{- else }}
           emptyDir: {}
+          {{- end }}
         - name: tmp
           emptyDir: {}
         - name: config

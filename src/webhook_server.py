@@ -318,6 +318,7 @@ def run(
     auto_rollout_max_concurrent: int = 1,
     auto_rollout_min_interval_seconds: int = 0,
     auto_rollout_timeout_seconds: int = 600,
+    cert_reloader=None,
 ) -> None:
     """Start the webhook server. Blocks until SIGTERM/SIGINT.
 
@@ -415,6 +416,10 @@ def run(
 
     ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     ssl_ctx.load_cert_chain(cert_file, key_file)
+    if cert_reloader is not None:
+        # existingSecret TLS mode: a rotated mounted cert is reloaded into
+        # this live context by the cert watcher instead of restarting the pod.
+        cert_reloader.attach_ssl_context(ssl_ctx)
 
     _log.info("webhook listening on :%d (TLS) and ops on :%d", port, metrics_port)
 

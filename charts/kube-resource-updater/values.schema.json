@@ -279,6 +279,15 @@
         "sideEffects": { "type": "string" },
         "resources": { "type": "object" },
         "caBundle": { "type": "string" },
+        "tls": {
+          "type": "object",
+          "properties": {
+            "mode": { "type": "string", "enum": ["self", "existingSecret"] },
+            "secretName": { "type": "string" },
+            "caBundle": { "type": "string" },
+            "reloadIntervalSeconds": { "type": "integer", "minimum": 1 }
+          }
+        },
         "namespaceSelector": { "type": "object" },
         "objectSelector": { "type": "object" },
         "validating": {

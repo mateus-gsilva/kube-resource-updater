@@ -586,7 +586,9 @@ def cmd_webhook(args: argparse.Namespace) -> int:
     cert on first start, writes them to the cert-dir for aiohttp, patches the
     MutatingWebhookConfiguration's caBundle, and rotates ahead of expiry.
     Invoked here before the aiohttp server binds — `run_once_blocking()` only
-    returns once the cert materials exist on disk.
+    returns once the cert materials exist on disk. With `WEBHOOK_TLS_MODE=
+    existingSecret` (chart `webhook.tls.mode`) the cert is operator-provided and
+    mounted instead; the reconciler then only validates and hot-reloads it.
     """
     cfg = Config.load()
     _log_module.setup(level=cfg.log_level, fmt=cfg.log_format, color=cfg.log_color)
@@ -616,16 +618,31 @@ def cmd_webhook(args: argparse.Namespace) -> int:
     # clusters with custom `clusterDomain` set the chart value and the
     # template wires it through this env var.
     cluster_domain = os.environ.get("WEBHOOK_CLUSTER_DOMAIN", "cluster.local")
+    # `self` (default): the in-process reconciler owns the serving-cert Secret
+    # and the caBundle. `existingSecret`: the operator mounts a kubernetes.io/tls
+    # Secret and supplies the caBundle through the chart — the reconciler then
+    # makes no API call and only watches the mounted files (hot reload).
+    tls_mode = os.environ.get("WEBHOOK_TLS_MODE", "self").strip() or "self"
+    try:
+        reload_interval = float(os.environ.get("WEBHOOK_TLS_RELOAD_INTERVAL_SECONDS", "30"))
+    except ValueError:
+        reload_interval = 30.0
 
-    reconciler = CertReconciler(
-        secret_name=secret_name,
-        namespace=namespace,
-        service_name=service_name,
-        webhook_configuration_name=mwc_name,
-        validating_webhook_configuration_name=vwc_name,
-        cluster_domain=cluster_domain,
-        cert_dir=args.cert_dir,
-    )
+    try:
+        reconciler = CertReconciler(
+            mode=tls_mode,
+            reload_interval_seconds=reload_interval,
+            secret_name=secret_name,
+            namespace=namespace,
+            service_name=service_name,
+            webhook_configuration_name=mwc_name,
+            validating_webhook_configuration_name=vwc_name,
+            cluster_domain=cluster_domain,
+            cert_dir=args.cert_dir,
+        )
+    except ValueError as exc:
+        _log.error("[webhook-cert] %s (env WEBHOOK_TLS_MODE)", exc)
+        return 2
     reconciler.run_once_blocking()
     reconciler.start()
 
@@ -668,6 +685,7 @@ def cmd_webhook(args: argparse.Namespace) -> int:
         auto_rollout_max_concurrent=auto_rollout_max_concurrent,
         auto_rollout_min_interval_seconds=auto_rollout_min_interval,
         auto_rollout_timeout_seconds=auto_rollout_timeout,
+        cert_reloader=reconciler if tls_mode == "existingSecret" else None,
     )
     return 0
 

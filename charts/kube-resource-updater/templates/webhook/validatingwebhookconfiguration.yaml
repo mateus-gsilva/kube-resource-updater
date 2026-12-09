@@ -37,8 +37,8 @@ webhooks:
         operations: ["CREATE", "UPDATE"]
         scope: "Namespaced"
     clientConfig:
-      {{- if .Values.webhook.caBundle }}
-      caBundle: {{ .Values.webhook.caBundle | quote }}
+      {{- with (include "kube-resource-updater.webhook.caBundle" .) }}
+      caBundle: {{ . | quote }}
       {{- end }}
       service:
         name: {{ include "kube-resource-updater.webhook.fullname" . }}

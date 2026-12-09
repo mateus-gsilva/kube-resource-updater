@@ -115,6 +115,7 @@ Run:
 #   section_direct_delete_paths                   direct mode — every delete re-checks managed-by on the object
 #   section_gitops_unreadable_live_state          gitops — unreadable live CRs leave that namespace's file untouched
 #   section_prometheus_auth_headers                Prometheus — request headers, auth, empty-tenant guard
+#   section_webhook_tls_existing_secret            Webhook TLS — existingSecret mode (chart render + reconciler no-op + reload)
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13079,6 +13080,245 @@ def section_prometheus_auth_headers() -> None:
     _prom.configure_request_auth()
 
 
+def section_webhook_tls_existing_secret() -> None:
+    """webhook.tls.mode — `self` (in-process reconciler) vs `existingSecret`
+    (operator-provided kubernetes.io/tls Secret, caBundle from chart values).
+
+    In `existingSecret` mode the reconciler must never create/patch the Secret
+    nor patch a caBundle, the chart must drop Secret write permissions, and a
+    rotated Secret must reach the TLS server without a Secret read via the API.
+    """
+    _section("Webhook TLS — existingSecret mode (chart render + reconciler no-op + reload)")
+
+    import shutil
+    import subprocess
+    import tempfile
+    import time as _time
+
+    # ── chart ────────────────────────────────────────────────────────────
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    pem_b64 = base64.b64encode(
+        b"-----BEGIN CERTIFICATE-----\nMIIBqa\n-----END CERTIFICATE-----\n").decode()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable — chart asserts skipped")
+    else:
+        def _tpl(show: str, *sets):
+            cmd = [helm, "template", "kru", chart_dir,
+                   "--set", "config.prometheusUrl=http://p:9090",
+                   "--set", "config.writebackMode=direct",
+                   "--set", "webhook.enabled=true",
+                   "--show-only", show]
+            for kv in sets:
+                cmd += ["--set", kv]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            return r.returncode, r.stdout + r.stderr
+
+        ext = ["webhook.tls.mode=existingSecret", "webhook.tls.secretName=acme-webhook-tls",
+               f"webhook.tls.caBundle={pem_b64}", "webhook.validating.enabled=true"]
+
+        # default (self) — behaviour unchanged
+        rc, dep = _tpl("templates/webhook/deployment.yaml")
+        _check("[tls-self] default render ok", rc, 0)
+        _check("[tls-self] cert volume stays an emptyDir",
+               "- name: cert\n          emptyDir: {}" in dep, True)
+        _check("[tls-self] WEBHOOK_TLS_MODE=self injected",
+               'name: WEBHOOK_TLS_MODE\n              value: "self"' in dep, True)
+        rc, mwc = _tpl("templates/webhook/mutatingwebhookconfiguration.yaml")
+        _check("[tls-self] MWC renders no caBundle (reconciler owns it)", "caBundle" in mwc, False)
+        rc, rbac = _tpl("templates/webhook/rbac.yaml")
+        _check("[tls-self] webhook Role with Secret write verbs still rendered",
+               'resources: ["secrets"]' in rbac and '"create", "update", "patch"' in rbac, True)
+        _check("[tls-self] MWC patch rule still rendered",
+               "mutatingwebhookconfigurations" in rbac, True)
+
+        # existingSecret
+        rc, dep = _tpl("templates/webhook/deployment.yaml", *ext)
+        _check("[tls-ext] render ok", rc, 0)
+        _check("[tls-ext] cert volume is the operator's Secret",
+               "- name: cert\n          secret:\n            secretName: \"acme-webhook-tls\"" in dep, True)
+        _check("[tls-ext] cert volume mounted read-only",
+               "mountPath: /var/run/kube-resource-updater/cert\n              readOnly: true" in dep, True)
+        _check("[tls-ext] WEBHOOK_TLS_MODE=existingSecret injected",
+               'name: WEBHOOK_TLS_MODE\n              value: "existingSecret"' in dep, True)
+        _check("[tls-ext] reload interval injected", "WEBHOOK_TLS_RELOAD_INTERVAL_SECONDS" in dep, True)
+        _check("[tls-ext] no reconciler-only env (VWC name) in this mode", "WEBHOOK_VWC" in dep, False)
+        rc, mwc = _tpl("templates/webhook/mutatingwebhookconfiguration.yaml", *ext)
+        _check("[tls-ext] MWC caBundle comes from webhook.tls.caBundle", f'caBundle: "{pem_b64}"' in mwc, True)
+        rc, vwc = _tpl("templates/webhook/validatingwebhookconfiguration.yaml", *ext)
+        _check("[tls-ext] VWC caBundle comes from webhook.tls.caBundle", f'caBundle: "{pem_b64}"' in vwc, True)
+        rc, rbac = _tpl("templates/webhook/rbac.yaml", *ext)
+        _check("[tls-ext] RBAC render ok", rc, 0)
+        _check("[tls-ext] no Secret permission of any kind", "secrets" in rbac, False)
+        _check("[tls-ext] no Role / RoleBinding at all (nothing namespaced left to grant)",
+               "kind: Role\n" in rbac or "kind: RoleBinding" in rbac, False)
+        _check("[tls-ext] no admission-configuration patch rights",
+               "webhookconfigurations" in rbac, False)
+        _check("[tls-ext] CR watch rule kept", "resourceoverrides" in rbac, True)
+
+        # validation
+        rc, _o = _tpl("templates/webhook/deployment.yaml", "webhook.tls.mode=bogus")
+        _check("[tls-validate] unknown mode fails the render", rc != 0, True)
+        rc, o = _tpl("templates/webhook/deployment.yaml", "webhook.tls.mode=existingSecret",
+                     f"webhook.tls.caBundle={pem_b64}")
+        _check("[tls-validate] existingSecret without secretName fails", (rc != 0, "secretName" in o), (True, True))
+        rc, o = _tpl("templates/webhook/deployment.yaml", "webhook.tls.mode=existingSecret",
+                     "webhook.tls.secretName=s")
+        _check("[tls-validate] existingSecret without caBundle fails (apiserver would not trust it)",
+               (rc != 0, "caBundle" in o), (True, True))
+        rc, o = _tpl("templates/webhook/deployment.yaml", "webhook.tls.mode=existingSecret",
+                     "webhook.tls.secretName=s", "webhook.tls.caBundle=bm90LWEtcGVt")
+        _check("[tls-validate] caBundle that is not a base64 PEM certificate fails", rc != 0, True)
+        rc, o = _tpl("templates/webhook/deployment.yaml", "webhook.tls.secretName=s")
+        _check("[tls-validate] secretName with mode self fails (silently ignored otherwise)", rc != 0, True)
+        rc, o = _tpl("templates/webhook/deployment.yaml", f"webhook.tls.caBundle={pem_b64}")
+        _check("[tls-validate] tls.caBundle with mode self fails", rc != 0, True)
+
+    # ── reconciler ───────────────────────────────────────────────────────
+    try:
+        from src.webhook_cert import CertReconciler, _generate_cert
+    except ModuleNotFoundError as exc:
+        if exc.name == "cryptography":
+            print(f"  [{_SKIP}] cryptography not installed locally — reconciler asserts skipped")
+            return
+        raise
+
+    svc, ns = "kube-resource-updater-webhook", "kube-resource-updater"
+    mat = _generate_cert(svc, ns)
+    mat2 = _generate_cert(svc, ns)
+
+    def _write(d, m):
+        for name, data in (("tls.crt", m.cert_pem), ("tls.key", m.key_pem), ("ca.crt", m.ca_pem)):
+            with open(os.path.join(d, name), "wb") as fh:
+                fh.write(data)
+
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, mat)
+        core, adm = MagicMock(), MagicMock()
+        rec = CertReconciler(secret_name="s", namespace=ns, service_name=svc,
+                             webhook_configuration_name="mwc", validating_webhook_configuration_name="vwc",
+                             cert_dir=d, core_v1=core, admission_v1=adm, mode="existingSecret",
+                             reload_interval_seconds=0.05)
+        rec.run_once_blocking()
+        _check("[recon-ext] bootstrap makes no Secret API call at all", core.method_calls, [])
+        _check("[recon-ext] bootstrap makes no admission-configuration API call at all", adm.method_calls, [])
+        with open(os.path.join(d, "tls.crt"), "rb") as fh:
+            _check("[recon-ext] mounted cert left untouched", fh.read(), mat.cert_pem)
+
+        # background loop: still no API traffic, never exits the process on a healthy cert
+        with patch("src.webhook_cert.os._exit") as ex:
+            rec.start()
+            _time.sleep(0.3)
+            rec.stop()
+        _check("[recon-ext] watch loop makes no API call", (core.method_calls, adm.method_calls), ([], []))
+        _check("[recon-ext] watch loop never exits the process on a healthy cert", ex.call_count, 0)
+
+        # near-expiry cert: log only — the external issuer owns renewal
+        import datetime as _dt
+        from src import webhook_cert as _wc
+        soon = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(days=3)
+        with patch.object(_wc, "_cert_expiry", return_value=soon), patch("src.webhook_cert.os._exit") as ex:
+            rec._check_external()
+        _check("[recon-ext] near-expiry cert does not regenerate or exit",
+               (ex.call_count, core.method_calls, adm.method_calls), (0, [], []))
+
+    # missing / invalid files fail loudly at bootstrap
+    with tempfile.TemporaryDirectory() as d:
+        rec = CertReconciler(secret_name="s", namespace=ns, service_name=svc, webhook_configuration_name="m",
+                             cert_dir=d, core_v1=MagicMock(), admission_v1=MagicMock(), mode="existingSecret")
+        try:
+            rec.run_once_blocking()
+            raised = False
+        except RuntimeError as exc:
+            raised = "tls.crt" in str(exc)
+        _check("[recon-ext] missing mounted cert → RuntimeError naming the file", raised, True)
+    try:
+        CertReconciler(secret_name="s", namespace=ns, service_name=svc, webhook_configuration_name="m",
+                       cert_dir="/x", core_v1=MagicMock(), admission_v1=MagicMock(), mode="bogus")
+        raised = False
+    except ValueError:
+        raised = True
+    _check("[recon] unknown mode rejected", raised, True)
+
+    # self mode still creates the Secret when it is missing (default behaviour preserved)
+    from kubernetes.client.rest import ApiException
+    with tempfile.TemporaryDirectory() as d:
+        core, adm = MagicMock(), MagicMock()
+        core.read_namespaced_secret.side_effect = ApiException(status=404)
+        core.replace_namespaced_secret.side_effect = ApiException(status=404)
+        adm.read_mutating_webhook_configuration.return_value = MagicMock(webhooks=[])
+        rec = CertReconciler(secret_name="s", namespace=ns, service_name=svc, webhook_configuration_name="mwc",
+                             cert_dir=d, core_v1=core, admission_v1=adm)
+        rec.run_once_blocking()
+        _check("[recon-self] default mode still creates the Secret", core.create_namespaced_secret.call_count, 1)
+
+    # ── hot reload of a rotated mounted cert (no restart, no API) ────────
+    import socket
+    import ssl as _ssl
+    import threading
+    from cryptography import x509
+
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, mat)
+        ctx = _ssl.create_default_context(_ssl.Purpose.CLIENT_AUTH)
+        ctx.load_cert_chain(os.path.join(d, "tls.crt"), os.path.join(d, "tls.key"))
+        rec = CertReconciler(secret_name="s", namespace=ns, service_name=svc, webhook_configuration_name="m",
+                             cert_dir=d, core_v1=MagicMock(), admission_v1=MagicMock(), mode="existingSecret")
+        rec.run_once_blocking()
+        rec.attach_ssl_context(ctx)
+
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+        stop = threading.Event()
+
+        def _accept():
+            srv.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    conn, _a = srv.accept()
+                except OSError:
+                    continue
+                try:
+                    ctx.wrap_socket(conn, server_side=True).close()
+                except OSError:
+                    pass
+        t = threading.Thread(target=_accept, daemon=True)
+        t.start()
+
+        def _served_serial():
+            cctx = _ssl.create_default_context()
+            cctx.check_hostname = False
+            cctx.verify_mode = _ssl.CERT_NONE
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+                with cctx.wrap_socket(raw, server_hostname=svc) as s:
+                    return x509.load_der_x509_certificate(s.getpeercert(binary_form=True)).serial_number
+
+        serial1 = x509.load_pem_x509_certificate(mat.cert_pem).serial_number
+        serial2 = x509.load_pem_x509_certificate(mat2.cert_pem).serial_number
+        _check("[reload] initial cert served", _served_serial(), serial1)
+        _check("[reload] unchanged files → no reload", rec._check_external(), False)
+        _write(d, mat2)
+        _check("[reload] rotated files detected and reloaded", rec._check_external(), True)
+        _check("[reload] live TLS context now serves the rotated cert", _served_serial(), serial2)
+        # half-rotated pair (cert from one issuance, key from another) must not break serving
+        with open(os.path.join(d, "tls.key"), "wb") as fh:
+            fh.write(mat.key_pem)
+        _check("[reload] mismatched key pair is rejected, old cert keeps serving",
+               (rec._check_external(), _served_serial()), (False, serial2))
+        stop.set()
+        t.join(timeout=2)
+        srv.close()
+
+    # ── wiring ───────────────────────────────────────────────────────────
+    import inspect as _inspect
+    import main as _main
+    src = _inspect.getsource(_main.cmd_webhook)
+    _check("[wiring] cmd_webhook reads WEBHOOK_TLS_MODE", "WEBHOOK_TLS_MODE" in src, True)
+    _check("[wiring] webhook server receives the reconciler for hot reload", "cert_reloader" in src, True)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -13452,6 +13692,7 @@ def main() -> int:
     section_direct_delete_paths()
     section_gitops_unreadable_live_state()
     section_prometheus_auth_headers()
+    section_webhook_tls_existing_secret()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

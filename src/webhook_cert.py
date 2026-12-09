@@ -26,6 +26,16 @@ Design choices, briefly:
     Deployment controller restarts the pod, which loads the new cert from
     disk on aiohttp startup. Simpler than hot-reloading aiohttp's TLS
     context, and the rolling restart respects the PDB.
+  * **Externally managed certs (`mode="existingSecret"`).** When the operator
+    provides the serving cert (cert-manager, an external-secrets operator, a
+    corporate PKI) the chart mounts that `kubernetes.io/tls` Secret and
+    supplies the caBundle itself. The reconciler then NEVER creates or
+    patches the Secret nor any webhook configuration's caBundle — it makes no
+    API call at all. It only watches the mounted files: a rotated cert is
+    hot-reloaded into the live TLS context (no restart, so replicas never
+    drop out together) and a near-expiry cert is logged. kubelet refreshes a
+    mounted Secret volume on its own, which is why neither a reloader nor a
+    checksum annotation is needed.
   * **Single writer.** Multiple replicas race on the Secret using a
     resource-version compare-and-swap (PUT with `resourceVersion` echo); the
     loser sees a 409 Conflict, re-reads the Secret, and uses whatever cert
@@ -37,7 +47,9 @@ from __future__ import annotations
 import base64
 import binascii
 import datetime
+import hashlib
 import os
+import ssl
 import threading
 from dataclasses import dataclass
 from typing import NoReturn
@@ -58,6 +70,10 @@ CERT_VALIDITY_DAYS = 365
 RENEW_BEFORE_DAYS = 30
 RECONCILE_INTERVAL_SECONDS = 24 * 3600
 WATCH_RESTART_BACKOFF_SECONDS = 5
+TLS_MODE_SELF = "self"
+TLS_MODE_EXISTING_SECRET = "existingSecret"
+TLS_MODES = (TLS_MODE_SELF, TLS_MODE_EXISTING_SECRET)
+DEFAULT_RELOAD_INTERVAL_SECONDS = 30
 
 
 @dataclass
@@ -198,7 +214,20 @@ class CertReconciler:
         cluster_domain: str = "cluster.local",
         core_v1: client.CoreV1Api | None = None,
         admission_v1: client.AdmissionregistrationV1Api | None = None,
+        mode: str = TLS_MODE_SELF,
+        reload_interval_seconds: float = DEFAULT_RELOAD_INTERVAL_SECONDS,
     ):
+        if mode not in TLS_MODES:
+            raise ValueError(
+                f"unknown webhook TLS mode {mode!r}; expected one of {', '.join(TLS_MODES)}"
+            )
+        # `existingSecret`: the cert is provided (and renewed) outside this
+        # process and mounted at `cert_dir`; see the module docstring.
+        self._mode = mode
+        self._reload_interval = reload_interval_seconds
+        self._ssl_ctx: ssl.SSLContext | None = None
+        self._cert_fingerprint = b""
+        self._last_expiry_warning: datetime.datetime | None = None
         self._secret_name = secret_name
         self._namespace = namespace
         self._service_name = service_name
@@ -222,8 +251,12 @@ class CertReconciler:
         """Ensure cert materials exist and are written to ``cert_dir``.
 
         Idempotent: a re-run on an unchanged cluster does no API writes.
-        Called once on pod startup before the TLS server binds.
+        Called once on pod startup before the TLS server binds. In
+        `existingSecret` mode it only validates the mounted files.
         """
+        if self._mode == TLS_MODE_EXISTING_SECRET:
+            self._bootstrap_external()
+            return
         materials, source = self._ensure_secret()
         self._write_cert_dir(materials)
         self._ensure_mwc_ca_bundle(materials.ca_pem)
@@ -252,6 +285,9 @@ class CertReconciler:
             self._thread.join(timeout=10)
 
     def _run(self) -> None:
+        if self._mode == TLS_MODE_EXISTING_SECRET:
+            self._run_external()
+            return
         # Two concurrent watchers + one expiry timer share this thread by
         # cycling: each iteration spends a bounded amount of time on each
         # task. Simpler than three separate threads, plenty fast for the
@@ -361,6 +397,123 @@ class CertReconciler:
                     self._ensure_vwc_ca_bundle(current_ca)
         finally:
             w.stop()
+
+    # ------------------------------------------------------------------ #
+    # existingSecret mode — read-only, file-based                          #
+    # ------------------------------------------------------------------ #
+
+    def attach_ssl_context(self, ctx: ssl.SSLContext) -> None:
+        """Give the watcher the live server TLS context to hot-reload into."""
+        self._ssl_ctx = ctx
+
+    def _external_paths(self) -> tuple[str, str]:
+        return (os.path.join(self._cert_dir, "tls.crt"),
+                os.path.join(self._cert_dir, "tls.key"))
+
+    def _read_external(self) -> tuple[bytes, bytes]:
+        cert_path, key_path = self._external_paths()
+        out = []
+        for path in (cert_path, key_path):
+            try:
+                with open(path, "rb") as fh:
+                    out.append(fh.read())
+            except OSError as exc:
+                raise RuntimeError(
+                    f"[webhook-cert] webhook.tls.mode=existingSecret but {path} is not "
+                    f"readable ({exc}); the Secret must be of type kubernetes.io/tls with "
+                    f"tls.crt and tls.key, mounted at {self._cert_dir}"
+                ) from exc
+        return out[0], out[1]
+
+    def _bootstrap_external(self) -> None:
+        cert_pem, key_pem = self._read_external()
+        expires = _cert_expiry(cert_pem)
+        if expires is None or not key_pem:
+            raise RuntimeError(
+                f"[webhook-cert] tls.crt / tls.key in {self._cert_dir} are not a valid PEM "
+                f"certificate and key"
+            )
+        self._cert_fingerprint = hashlib.sha256(cert_pem + b"\0" + key_pem).digest()
+        self._warn_expiry(expires)
+        self._warn_san(cert_pem)
+        _log.info(
+            "[webhook-cert] bootstrap ok (existingSecret: mounted cert in %s, expires=%s; "
+            "the Secret and caBundle are managed outside this process)",
+            self._cert_dir, expires,
+        )
+
+    def _warn_expiry(self, expires: datetime.datetime) -> None:
+        """Log a near-expiry mounted cert (renewal is the external issuer's job).
+
+        Throttled to once per 24h so the 30s watch loop does not flood the log.
+        """
+        remaining = expires - datetime.datetime.now(datetime.timezone.utc)
+        if remaining >= datetime.timedelta(days=RENEW_BEFORE_DAYS):
+            return
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if self._last_expiry_warning and now - self._last_expiry_warning < datetime.timedelta(hours=24):
+            return
+        self._last_expiry_warning = now
+        _log.warning(
+            "[webhook-cert] mounted cert expires in %d days (< %d) — the external issuer is "
+            "expected to renew it; this process does not", remaining.days, RENEW_BEFORE_DAYS,
+        )
+
+    def _warn_san(self, cert_pem: bytes) -> None:
+        try:
+            san = x509.load_pem_x509_certificate(cert_pem).extensions.get_extension_for_class(
+                x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)
+        except (ValueError, x509.ExtensionNotFound):
+            san = []
+        want = f"{self._service_name}.{self._namespace}.svc"
+        if want not in san:
+            _log.warning(
+                "[webhook-cert] mounted cert has no DNS SAN %r (found: %s) — the apiserver "
+                "dials the Service by that name and will fail the TLS handshake",
+                want, ", ".join(san) or "none",
+            )
+
+    def _run_external(self) -> None:
+        while not self._stop.wait(self._reload_interval):
+            try:
+                self._check_external()
+            except Exception:
+                _log.exception("[webhook-cert] mounted-cert check failed")
+
+    def _check_external(self) -> bool:
+        """Reload the live TLS context when the mounted cert changed.
+
+        Returns True when a new cert was loaded. Never touches the apiserver
+        and never exits the process: the external issuer owns renewal, and a
+        half-written pair (cert and key from different issuances) is refused
+        until the next tick, leaving the previous cert serving.
+        """
+        cert_pem, key_pem = self._read_external()
+        fingerprint = hashlib.sha256(cert_pem + b"\0" + key_pem).digest()
+        expires = _cert_expiry(cert_pem)
+        if expires is not None:
+            self._warn_expiry(expires)
+        if fingerprint == self._cert_fingerprint:
+            return False
+        if self._ssl_ctx is None:
+            # The server has not bound yet; it will load the current files
+            # itself. Do not record the change as handled.
+            return False
+        cert_path, key_path = self._external_paths()
+        try:
+            # Validate on a throwaway context first so a mismatched pair
+            # cannot leave the live one half-updated.
+            ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(cert_path, key_path)
+            self._ssl_ctx.load_cert_chain(cert_path, key_path)
+        except (ssl.SSLError, OSError) as exc:
+            _log.error("[webhook-cert] mounted cert changed but cannot be loaded (%s); "
+                       "keeping the previous cert", exc)
+            return False
+        self._cert_fingerprint = fingerprint
+        self._warn_san(cert_pem)
+        _log.info("[webhook-cert] mounted cert rotated; reloaded into the live TLS context "
+                  "(expires=%s)", expires)
+        return True
 
     # ------------------------------------------------------------------ #
     # Internal helpers                                                     #

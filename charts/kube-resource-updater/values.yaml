@@ -703,23 +703,50 @@ webhook:
       cpu: 200m
       memory: 256Mi
 
-  ## TLS — handled by an in-process cert reconciler (src/webhook_cert.py).
-  ## On first start, the webhook pod generates a self-signed CA + serving cert,
-  ## stores them in a Secret, and patches the MutatingWebhookConfiguration's
-  ## caBundle. Renewal is automatic (30 days before expiry); rotation
-  ## triggers a pod restart so aiohttp picks up the new cert. No
-  ## cert-manager dependency. The chart-level Secret is created on demand by
-  ## the reconciler — there is no template for it here.
+  ## TLS — two modes, `webhook.tls.mode`:
   ##
-  ## The MWC/VWC templates intentionally do NOT render `caBundle`:
-  ## omitting the field means no GitOps engine owns it via SSA, so the
-  ## reconciler's injected value persists through every sync without a brief
-  ## fail-open window. Set `webhook.caBundle` ONLY when using an external PKI
-  ## (e.g. cert-manager ca-injector or a corporate CA) and you want the chart
-  ## to own the field — then configure the in-process reconciler not to
-  ## overwrite it. When set, the value is emitted into both the
-  ## MutatingWebhookConfiguration and ValidatingWebhookConfiguration.
-  ## @param webhook.caBundle Optional base64-encoded CA bundle for the webhook TLS cert (default empty → in-process reconciler owns it)
+  ##   self (default)    an in-process cert reconciler (src/webhook_cert.py)
+  ##                     generates a self-signed CA + serving cert on first
+  ##                     start, stores them in a Secret and patches the
+  ##                     MutatingWebhookConfiguration's caBundle. Renewal is
+  ##                     automatic (30 days before expiry); rotation restarts
+  ##                     the pod. No cert-manager dependency. The MWC/VWC
+  ##                     templates intentionally do NOT render `caBundle`, so
+  ##                     no GitOps engine owns it via SSA and the reconciler's
+  ##                     value persists without a fail-open window.
+  ##
+  ##   existingSecret    the serving cert is provided from OUTSIDE — e.g.
+  ##                     cert-manager, or an external-secrets operator syncing
+  ##                     a corporate-PKI cert — as a `kubernetes.io/tls`
+  ##                     Secret in the release namespace. The chart mounts it
+  ##                     read-only and renders `webhook.tls.caBundle` into the
+  ##                     MutatingWebhookConfiguration (and the
+  ##                     ValidatingWebhookConfiguration when enabled). The
+  ##                     in-process reconciler then makes NO API call: it never
+  ##                     creates the Secret, never patches a caBundle, and the
+  ##                     chart drops every Secret and webhook-configuration
+  ##                     permission from the webhook's RBAC. A rotated Secret
+  ##                     is picked up without a restart: kubelet refreshes the
+  ##                     mounted volume (up to ~1-2 min) and the webhook
+  ##                     reloads the files into its live TLS context every
+  ##                     `reloadIntervalSeconds` — no reloader annotation, no
+  ##                     checksum, no coordinated restart of the replicas.
+  ##                     The cert must carry the DNS SAN
+  ##                     `<webhook-service>.<namespace>.svc`, and `tls.crt`
+  ##                     must hold the full chain. Keep `caBundle` in step with
+  ##                     the issuer's CA — a CA rotation is a chart upgrade.
+  ##                     The Secret must exist before the pod can start.
+  tls:
+    ## @param webhook.tls.mode Serving-cert source: "self" (in-process reconciler) | "existingSecret" (operator-provided kubernetes.io/tls Secret)
+    mode: self
+    ## @param webhook.tls.secretName existingSecret mode: name of the kubernetes.io/tls Secret (tls.crt + tls.key) to mount
+    secretName: ""
+    ## @param webhook.tls.caBundle existingSecret mode: base64-encoded PEM of the CA that signed the serving cert (rendered into the webhook configurations)
+    caBundle: ""
+    ## @param webhook.tls.reloadIntervalSeconds existingSecret mode: how often the webhook checks the mounted cert for rotation
+    reloadIntervalSeconds: 30
+
+  ## @param webhook.caBundle Legacy; only honoured in tls.mode "self" (default empty → the in-process reconciler owns the field, which also overwrites any value set here). For an externally managed cert use webhook.tls.mode=existingSecret + webhook.tls.caBundle.
   caBundle: ""
 
   ## namespaceSelector — only excludes hard-coded system namespaces.

@@ -13,6 +13,12 @@ Grants only the minimum needed:
     - secrets:                              cert reconciler manages its own
                                             serving-cert Secret
 
+With `webhook.tls.mode: existingSecret` the serving cert is an operator-provided
+Secret mounted as a volume (kubelet reads it, not this ServiceAccount), and the
+caBundle comes from chart values — so the Secret Role and the admission-
+configuration rules below are not rendered at all: no Secret verb, no write
+access to any webhook configuration.
+
 We do NOT grant access to pods or any other workload-related resource.
 Admission requests carry the Pod object inline; the webhook does not list
 pods from the API.
@@ -51,6 +57,7 @@ rules:
     resources: ["deployments", "statefulsets", "daemonsets"]
     verbs: ["get", "list", "watch", "patch"]
   {{- end }}
+  {{- if eq (include "kube-resource-updater.webhook.tlsMode" .) "self" }}
   # MWC: list/watch must be cluster-wide (apiserver-side label selectors
   # don't filter list operations by name; the cert reconciler needs to see
   # its own object update events). get/patch/update only target the chart's
@@ -75,6 +82,7 @@ rules:
     resourceNames: ["{{ include "kube-resource-updater.webhook.fullname" . }}"]
     verbs: ["get", "patch", "update"]
   {{- end }}
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -89,6 +97,7 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "kube-resource-updater.webhook.fullname" . }}
     namespace: {{ .Release.Namespace }}
+{{- if eq (include "kube-resource-updater.webhook.tlsMode" .) "self" }}
 ---
 {{- /*
 Namespace-scoped Role for the cert reconciler's Secret operations. Scoping
@@ -132,4 +141,5 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "kube-resource-updater.webhook.fullname" . }}
     namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- end }}
