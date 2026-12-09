@@ -298,7 +298,20 @@
                 "enabled": { "type": "boolean" },
                 "namespace": { "type": "string" },
                 "interval": { "type": "string" },
-                "labels": { "type": "object" }
+                "scrapeTimeout": { "type": "string" },
+                "labels": { "type": "object" },
+                "annotations": { "type": "object" }
+              }
+            },
+            "podMonitor": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "namespace": { "type": "string" },
+                "interval": { "type": "string" },
+                "scrapeTimeout": { "type": "string" },
+                "labels": { "type": "object" },
+                "annotations": { "type": "object" }
               }
             },
             "prometheusRule": {
@@ -306,7 +319,8 @@
               "properties": {
                 "enabled": { "type": "boolean" },
                 "namespace": { "type": "string" },
-                "labels": { "type": "object" }
+                "labels": { "type": "object" },
+                "annotations": { "type": "object" }
               }
             }
           }
@@ -321,6 +335,75 @@
         "nodeSelector": { "type": "object" },
         "tolerations": { "type": "array" },
         "affinity": { "type": "object" }
+      }
+    },
+
+    "observability": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "otel": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "endpoint": { "type": "string" },
+            "serviceName": { "type": "string" },
+            "resourceAttributes": { "type": "object" },
+            "traces": { "type": "object", "additionalProperties": false, "properties": { "enabled": { "type": "boolean" } } },
+            "metrics": { "type": "object", "additionalProperties": false, "properties": { "enabled": { "type": "boolean" } } },
+            "tracesSampler": { "type": "string" },
+            "tracesSamplerArg": { "type": ["string", "number"] },
+            "timeoutMs": { "type": ["string", "integer"] },
+            "headers": { "type": "object" },
+            "headersSecret": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "name": { "type": "string" }, "key": { "type": "string" } }
+            }
+          }
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "perContainer": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "maxSeries": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        },
+        "pushgateway": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": { "type": "string" },
+            "job": { "type": "string" },
+            "grouping": { "type": "object" },
+            "timeoutSeconds": { "type": "number" },
+            "existingSecret": { "type": "string" },
+            "usernameKey": { "type": "string" },
+            "passwordKey": { "type": "string" }
+          }
+        },
+        "decisionRecords": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": { "enabled": { "type": "boolean" } }
+        },
+        "dashboard": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "namespace": { "type": "string" },
+            "labels": { "type": "object" },
+            "annotations": { "type": "object" }
+          }
+        }
       }
     },
 

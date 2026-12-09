@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import sys
 import time
 from unittest.mock import MagicMock, patch
@@ -1330,6 +1331,236 @@ def section_explain() -> None:
     _check("[explain] explain starts no telemetry run (no spans, no push)", runstats.current(), None)
 
 
+# --------------------------------------------------------------------------- #
+# Chart + dashboard                                                            #
+# --------------------------------------------------------------------------- #
+
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_CHART = os.path.join(_REPO, "charts", "kube-resource-updater")
+_DASH = os.path.join(_REPO, "dashboards", "kube-resource-updater.json")
+_LEGACY_WEBHOOK_METRICS = {
+    "resource_updater_webhook_admissions_total", "resource_updater_webhook_admissions_patched_total",
+    "resource_updater_webhook_admissions_skipped_cache_unready_total",
+    "resource_updater_webhook_admissions_skipped_namespace_not_enabled_total",
+    "resource_updater_webhook_admissions_skipped_pod_skip_annotation_total",
+    "resource_updater_webhook_admissions_skipped_no_match_total",
+    "resource_updater_webhook_admission_errors_total", "resource_updater_webhook_validations_total",
+    "resource_updater_webhook_validations_rejected_total",
+}
+
+
+def _helm():
+    import shutil
+    return shutil.which("helm") or next((c for c in (os.path.expanduser("~/homebrew/bin/helm"),
+                                                      "/opt/homebrew/bin/helm", "/usr/local/bin/helm")
+                                         if os.path.isfile(c)), None)
+
+
+def _render(helm, extra="", show=None):
+    base = ("config.crWriteback.repoUrl=https://github.com/acme/gitops.git,config.crWriteback.path=overrides,"
+            "config.prometheusUrl=http://prom:9090,config.gitProvider=github,config.createMr=false,"
+            "webhook.enabled=true")
+    cmd = [helm, "template", "kru", _CHART, "--set", base + ("," + extra if extra else "")]
+    if show:
+        cmd += ["--show-only", show]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    return r.returncode, (r.stdout if r.returncode == 0 else r.stderr)
+
+
+def _envs(manifest_text: str) -> dict:
+    """`{name: value-or-'<secret>'}` of the first container env in a rendered manifest."""
+    import yaml
+    out = {}
+    for doc in yaml.safe_load_all(manifest_text):
+        if not doc:
+            continue
+        spec = doc.get("spec", {})
+        tpl = (spec.get("jobTemplate", {}).get("spec", {}).get("template") if "jobTemplate" in spec
+               else spec.get("template"))
+        for env in (tpl or {}).get("spec", {}).get("containers", [{}])[0].get("env", []) or []:
+            out[env["name"]] = env.get("value", "<ref>")
+    return out
+
+
+def section_chart_observability() -> None:
+    _section("chart — observability values render for every toggle")
+    helm = _helm()
+    if not helm or not os.path.isdir(_CHART):
+        print(f"  [{_SKIP}] helm or chart dir unavailable")
+        return
+    try:
+        import yaml  # noqa: F401
+    except ImportError:
+        print(f"  [{_SKIP}] PyYAML unavailable (needed to read rendered env)")
+        return
+
+    rc, cj = _render(helm, show="templates/cronjob.yaml")
+    _check("[chart-obs] default render succeeds", rc, 0)
+    rc, wh = _render(helm, show="templates/webhook/deployment.yaml")
+    sync_env, wh_env = _envs(cj), _envs(wh)
+    _check("[chart-obs] default: no OTEL_*/KRU_* telemetry env in the sync",
+           [k for k in sync_env if k.startswith(("OTEL_", "KRU_"))], [])
+    _check("[chart-obs] default: no OTEL_*/KRU_* telemetry env in the webhook",
+           [k for k in wh_env if k.startswith(("OTEL_", "KRU_"))], [])
+    for tpl in ("templates/webhook/podmonitor.yaml", "templates/observability-dashboard.yaml"):
+        rc, out = _render(helm, show=tpl)
+        _check(f"[chart-obs] default: {os.path.basename(tpl)} renders nothing",
+               rc != 0 and "could not find template" in out or (rc == 0 and out.strip() == ""), True)
+
+    # OTLP: endpoint turns it on for both components; traces on, metrics off unless asked
+    otel = ("observability.otel.endpoint=http://otel:4318,observability.otel.serviceName=acme-kru,"
+            "observability.otel.tracesSampler=parentbased_traceidratio,observability.otel.tracesSamplerArg=0.25,"
+            "observability.otel.resourceAttributes.deployment\\.environment=prod,"
+            "observability.otel.headers.X-Scope-OrgID=acme")
+    rc, cj = _render(helm, otel, "templates/cronjob.yaml")
+    _check("[chart-obs] otel: render succeeds", rc, 0)
+    rc, wh = _render(helm, otel, "templates/webhook/deployment.yaml")
+    for label, env in (("sync", _envs(cj)), ("webhook", _envs(wh))):
+        _check(f"[chart-obs] otel/{label}: endpoint", env.get("OTEL_EXPORTER_OTLP_ENDPOINT"), "http://otel:4318")
+        _check(f"[chart-obs] otel/{label}: service name", env.get("OTEL_SERVICE_NAME"), "acme-kru")
+        _check(f"[chart-obs] otel/{label}: sampler + arg",
+               (env.get("OTEL_TRACES_SAMPLER"), env.get("OTEL_TRACES_SAMPLER_ARG")),
+               ("parentbased_traceidratio", "0.25"))
+        _check(f"[chart-obs] otel/{label}: tenant header via the standard variable",
+               env.get("OTEL_EXPORTER_OTLP_HEADERS"), "X-Scope-OrgID=acme")
+        _check(f"[chart-obs] otel/{label}: OTLP metrics off by default",
+               env.get("OTEL_METRICS_EXPORTER"), "none")
+        ra = env.get("OTEL_RESOURCE_ATTRIBUTES", "")
+        _check(f"[chart-obs] otel/{label}: resource attributes carry service.version and the user's",
+               ("service.version=" in ra, "deployment.environment=prod" in ra), (True, True))
+        _check(f"[chart-obs] otel/{label}: only http/protobuf is configured", "OTEL_EXPORTER_OTLP_PROTOCOL" in env
+               and env["OTEL_EXPORTER_OTLP_PROTOCOL"] == "http/protobuf", True)
+    rc, cj = _render(helm, "observability.otel.endpoint=http://otel:4318,observability.otel.metrics.enabled=true",
+                     "templates/cronjob.yaml")
+    _check("[chart-obs] otel.metrics.enabled=true lifts the metrics exporter off 'none'",
+           "OTEL_METRICS_EXPORTER" in _envs(cj), False)
+    rc, cj = _render(helm, "observability.otel.endpoint=http://otel:4318,observability.otel.traces.enabled=false",
+                     "templates/cronjob.yaml")
+    _check("[chart-obs] otel.traces.enabled=false -> OTEL_TRACES_EXPORTER=none",
+           _envs(cj).get("OTEL_TRACES_EXPORTER"), "none")
+    rc, cj = _render(helm, "observability.otel.endpoint=http://otel:4318,"
+                           "observability.otel.headersSecret.name=otel-auth,observability.otel.headersSecret.key=headers",
+                     "templates/cronjob.yaml")
+    _check("[chart-obs] otel headers can come from a Secret (not a plain value)",
+           ("secretKeyRef" in cj and "otel-auth" in cj, _envs(cj).get("OTEL_EXPORTER_OTLP_HEADERS")), (True, "<ref>"))
+    rc, out = _render(helm, "observability.otel.headers.X-Scope-OrgID=a,observability.otel.headersSecret.name=s")
+    _check("[chart-obs] headers + headersSecret together are rejected", rc != 0, True)
+
+    # Pushgateway + per-container + decision records: sync only
+    sync_flags = ("observability.pushgateway.url=http://pgw:9091,observability.pushgateway.job=kru,"
+                  "observability.pushgateway.grouping.cluster=c1,observability.metrics.perContainer.enabled=true,"
+                  "observability.metrics.perContainer.maxSeries=500,observability.decisionRecords.enabled=true")
+    rc, cj = _render(helm, sync_flags, "templates/cronjob.yaml")
+    env = _envs(cj)
+    _check("[chart-obs] pushgateway url/job", (env.get("KRU_PUSHGATEWAY_URL"), env.get("KRU_PUSHGATEWAY_JOB")),
+           ("http://pgw:9091", "kru"))
+    _check("[chart-obs] pushgateway grouping rendered as k=v", env.get("KRU_PUSHGATEWAY_GROUPING"), "cluster=c1")
+    _check("[chart-obs] per-container gauges switch + cap",
+           (env.get("KRU_METRICS_PER_CONTAINER"), env.get("KRU_METRICS_PER_CONTAINER_MAX")), ("true", "500"))
+    _check("[chart-obs] decision records switch", env.get("KRU_DECISION_RECORDS"), "true")
+    rc, wh = _render(helm, sync_flags, "templates/webhook/deployment.yaml")
+    _check("[chart-obs] sync-only switches are not leaked to the webhook",
+           [k for k in _envs(wh) if k.startswith("KRU_")], [])
+    rc, cj = _render(helm, "observability.pushgateway.url=http://pgw:9091,observability.pushgateway.existingSecret=pgw-auth",
+                     "templates/cronjob.yaml")
+    _check("[chart-obs] pushgateway basic auth from a Secret",
+           ("KRU_PUSHGATEWAY_USERNAME" in _envs(cj), "KRU_PUSHGATEWAY_PASSWORD" in _envs(cj), "pgw-auth" in cj),
+           (True, True, True))
+
+    # Monitors: Operator CRDs are optional toggles with configurable selectors
+    rc, pm = _render(helm, "webhook.metrics.podMonitor.enabled=true,webhook.metrics.podMonitor.labels.release=prom,"
+                           "webhook.metrics.podMonitor.namespace=monitoring,webhook.metrics.podMonitor.interval=15s",
+                     "templates/webhook/podmonitor.yaml")
+    _check("[chart-obs] PodMonitor renders", rc, 0)
+    _check("[chart-obs] PodMonitor scrapes the metrics port with the user's selector label",
+           ("kind: PodMonitor" in pm, "port: metrics" in pm, "release: prom" in pm, "namespace: \"monitoring\"" in pm,
+            "interval: 15s" in pm), (True,) * 5)
+    rc, sm = _render(helm, "webhook.metrics.serviceMonitor.enabled=true,webhook.metrics.serviceMonitor.labels.release=prom,"
+                           "webhook.metrics.serviceMonitor.annotations.team=sre,webhook.metrics.serviceMonitor.scrapeTimeout=10s",
+                     "templates/webhook/servicemonitor.yaml")
+    _check("[chart-obs] ServiceMonitor: labels + annotations + scrapeTimeout configurable",
+           ("release: prom" in sm, "team: sre" in sm, "scrapeTimeout: 10s" in sm), (True, True, True))
+    rc, pr = _render(helm, "webhook.metrics.prometheusRule.enabled=true,webhook.metrics.prometheusRule.labels.release=prom,"
+                           "webhook.metrics.prometheusRule.annotations.team=sre",
+                     "templates/webhook/prometheusrule.yaml")
+    _check("[chart-obs] PrometheusRule: labels + annotations configurable", ("release: prom" in pr, "team: sre" in pr), (True, True))
+    rc, both = _render(helm, "webhook.metrics.podMonitor.enabled=true,webhook.metrics.serviceMonitor.enabled=true")
+    _check("[chart-obs] PodMonitor and ServiceMonitor together are rejected (double scrape)", rc != 0, True)
+
+    # Dashboard ConfigMap
+    rc, cm = _render(helm, "observability.dashboard.enabled=true,observability.dashboard.namespace=monitoring,"
+                           "observability.dashboard.annotations.grafana_folder=Platform,"
+                           "observability.dashboard.labels.team=sre",
+                     "templates/observability-dashboard.yaml")
+    _check("[chart-obs] dashboard ConfigMap renders", rc, 0)
+    import yaml
+    doc = yaml.safe_load(cm) if rc == 0 else {}
+    _check("[chart-obs] dashboard: sidecar label present by default", (doc.get("metadata", {}).get("labels") or {}).get("grafana_dashboard"), "1")
+    _check("[chart-obs] dashboard: extra labels, annotations and namespace honoured",
+           ((doc["metadata"]["labels"] or {}).get("team"), (doc["metadata"]["annotations"] or {}).get("grafana_folder"),
+            doc["metadata"]["namespace"]), ("sre", "Platform", "monitoring"))
+    body = (doc.get("data") or {}).get("kube-resource-updater.json", "")
+    _check("[chart-obs] dashboard: ConfigMap payload is the shipped JSON file",
+           json.loads(body) if body else None, json.load(open(_DASH)) if os.path.isfile(_DASH) else None)
+    rc, cm = _render(helm, "observability.dashboard.enabled=true,observability.dashboard.labels.grafana_dashboard=",
+                     "templates/observability-dashboard.yaml")
+    _check("[chart-obs] dashboard: the sidecar label can be overridden", rc, 0)
+
+    # Schema: typos under observability fail at install time
+    rc, out = _render(helm, "observability.otel.endpont=http://x")
+    _check("[chart-obs] values.schema.json rejects an unknown observability key", rc != 0, True)
+    r = subprocess.run([helm, "lint", _CHART, "--set",
+                        "config.crWriteback.repoUrl=https://github.com/acme/gitops.git,config.crWriteback.path=overrides,"
+                        "config.prometheusUrl=http://prom:9090,config.gitProvider=github,config.createMr=false,"
+                        "observability.otel.endpoint=http://otel:4318,observability.dashboard.enabled=true,"
+                        "webhook.enabled=true,webhook.metrics.podMonitor.enabled=true"],
+                       capture_output=True, text=True)
+    _check("[chart-obs] helm lint passes with everything on", r.returncode, 0)
+
+
+def section_dashboard() -> None:
+    _section("dashboard — valid JSON, datasource variable, only metrics that exist")
+    from src import metrics
+    _check("[dash] dashboards/kube-resource-updater.json is shipped", os.path.isfile(_DASH), True)
+    if not os.path.isfile(_DASH):
+        return
+    raw = open(_DASH).read()
+    dash = json.loads(raw)
+    _check("[dash] has a title and uid", bool(dash.get("title")) and bool(dash.get("uid")), True)
+    tvars = {v["name"]: v for v in (dash.get("templating") or {}).get("list", [])}
+    ds = tvars.get("datasource", {})
+    _check("[dash] datasource is a template variable of type datasource/prometheus",
+           (ds.get("type"), ds.get("query")), ("datasource", "prometheus"))
+    uids = set(re.findall(r'"uid":\s*"([^"]*)"', raw))
+    _check("[dash] no hard-coded datasource UID (only ${datasource} and the dashboard's own uid)",
+           uids - {dash["uid"]}, {"${datasource}"})
+    panels = []
+
+    def walk(items):
+        for p in items:
+            panels.append(p)
+            walk(p.get("panels", []))
+    walk(dash.get("panels", []))
+    _check("[dash] panels exist", len([p for p in panels if p.get("type") != "row"]) >= 12, True)
+    exprs = [t["expr"] for p in panels for t in p.get("targets", []) if "expr" in t]
+    exprs += [v.get("query", {}).get("query", "") if isinstance(v.get("query"), dict) else str(v.get("query", ""))
+              for k, v in tvars.items() if k != "datasource"]
+    used = set(re.findall(r"\bresource_updater_[a-z0-9_]+", " ".join(exprs)))
+    known = metrics.all_exposition_names() | _LEGACY_WEBHOOK_METRICS
+    _check("[dash] every resource_updater_* series the queries use is exposed by the code",
+           sorted(used - known), [])
+    for title in ("Run health", "Outcomes by namespace", "Recommended vs current", "Admission",
+                  "autoRollout", "Certificate"):
+        _check(f"[dash] section: {title}", any(title.lower() in (p.get("title", "")).lower() for p in panels), True)
+    _check("[dash] every panel queries the datasource variable",
+           all(((p.get("datasource") or {}).get("uid") == "${datasource}") for p in panels
+               if p.get("type") != "row" and p.get("targets")), True)
+    chart_copy = os.path.join(_CHART, "files", "dashboard.json")
+    _check("[dash] chart copy is byte-identical to dashboards/kube-resource-updater.json "
+           "(sync: cp dashboards/kube-resource-updater.json charts/kube-resource-updater/files/dashboard.json)",
+           open(chart_copy).read() if os.path.isfile(chart_copy) else None, raw)
+
+
 def run() -> int:
     """Run every observability section; returns the failure count."""
     section_telemetry_settings()
@@ -1346,6 +1577,8 @@ def run() -> int:
     section_sync_run_metrics()
     section_sync_prometheus_and_writeback()
     section_explain()
+    section_chart_observability()
+    section_dashboard()
     return _failures
 
 

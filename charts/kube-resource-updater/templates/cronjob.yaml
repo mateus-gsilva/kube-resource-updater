@@ -191,6 +191,9 @@ spec:
                 - name: OOM_FLOOR_ENABLED
                   value: {{ .Values.config.oomFloorEnabled | default true | quote }}
                 {{- end }}
+                {{- with (include "kube-resource-updater.observability.env" (dict "ctx" . "component" "sync") | trim) }}
+                {{- . | nindent 16 }}
+                {{- end }}
                 {{- with .Values.extraEnvVars }}
                 {{- toYaml . | nindent 16 }}
                 {{- end }}

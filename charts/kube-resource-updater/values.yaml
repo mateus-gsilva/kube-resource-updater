@@ -789,6 +789,16 @@ webhook:
 
   ## ServiceMonitor for the webhook's /metrics endpoint. The CronJob has no /metrics
   ## endpoint of its own, so this is webhook-specific.
+  ## Scrape / alert wiring for the webhook's `/metrics`. Everything here is an
+  ## OPTIONAL toggle for the Prometheus Operator CRDs; the endpoint itself is
+  ## always served and the Service always exposes it (port `http-metrics`), so
+  ## any Prometheus-compatible scraper works without these. Metric reference:
+  ## docs/reference.md#observability.
+  ##
+  ## Operators select monitors by label and silently ignore the rest: set
+  ## `labels` to whatever your Prometheus's serviceMonitorSelector /
+  ## podMonitorSelector / ruleSelector requires (e.g. `release: <stack>`).
+  ## Use ONE of serviceMonitor / podMonitor (both would scrape every pod twice).
   metrics:
     serviceMonitor:
       ## @param webhook.metrics.serviceMonitor.enabled Create a ServiceMonitor for /metrics
@@ -797,8 +807,25 @@ webhook:
       namespace: ""
       ## @param webhook.metrics.serviceMonitor.interval Scrape interval
       interval: 30s
+      ## @param webhook.metrics.serviceMonitor.scrapeTimeout Scrape timeout (empty = the operator's default; must be < interval)
+      scrapeTimeout: ""
       ## @param webhook.metrics.serviceMonitor.labels Extra labels. Must match your Prometheus operator's serviceMonitorSelector — e.g. `release: kube-prometheus-stack` (the Helm release name of your kube-prometheus-stack install). Empty by default: with a strict selector the ServiceMonitor is silently NOT scraped until this is set.
       labels: {}
+      ## @param webhook.metrics.serviceMonitor.annotations Extra annotations on the ServiceMonitor
+      annotations: {}
+    podMonitor:
+      ## @param webhook.metrics.podMonitor.enabled Create a PodMonitor for /metrics (alternative to the ServiceMonitor: selects the webhook pods directly, no Service involved)
+      enabled: false
+      ## @param webhook.metrics.podMonitor.namespace Namespace for the PodMonitor (defaults to release namespace)
+      namespace: ""
+      ## @param webhook.metrics.podMonitor.interval Scrape interval
+      interval: 30s
+      ## @param webhook.metrics.podMonitor.scrapeTimeout Scrape timeout (empty = the operator's default; must be < interval)
+      scrapeTimeout: ""
+      ## @param webhook.metrics.podMonitor.labels Extra labels. Must match your Prometheus operator's podMonitorSelector. Empty by default: with a strict selector the PodMonitor is silently NOT scraped until this is set.
+      labels: {}
+      ## @param webhook.metrics.podMonitor.annotations Extra annotations on the PodMonitor
+      annotations: {}
     prometheusRule:
       ## @param webhook.metrics.prometheusRule.enabled Create a PrometheusRule with webhook alerting rules (requires prometheus-operator). Pairs with serviceMonitor.enabled — alerts on the webhook failing open (failurePolicy: Ignore) so a down webhook pages instead of silently admitting pods with chart-default resources.
       enabled: false
@@ -806,6 +833,8 @@ webhook:
       namespace: ""
       ## @param webhook.metrics.prometheusRule.labels Extra labels for the PrometheusRule. Must match your Prometheus operator's ruleSelector — e.g. `release: kube-prometheus-stack`. Empty by default: with a strict selector the rules are silently NOT loaded until this is set.
       labels: {}
+      ## @param webhook.metrics.prometheusRule.annotations Extra annotations on the PrometheusRule
+      annotations: {}
 
   ## @param webhook.podDisruptionBudget.enabled Create a PDB for the webhook Deployment. Default false because the chart's `webhook.replicaCount: 1` default plus a PDB with `minAvailable: 1` would block every node drain involving the webhook pod (single replica can't satisfy the budget). Operators who bump replicaCount to >= 2 should flip this to true. Chart's validate.yaml fails install when PDB is on with replicaCount=1.
   ## @param webhook.podDisruptionBudget.minAvailable Minimum number of available webhook replicas
@@ -819,6 +848,83 @@ webhook:
   tolerations: []
   ## @param webhook.affinity Affinity rules for webhook pods (empty = the chart applies soft anti-affinity by hostname)
   affinity: {}
+
+## @section Observability
+## Metrics, traces and decision logs. All of it is optional and off by default.
+## Only open standards are used: OpenTelemetry (OTLP over HTTP/protobuf, the
+## standard OTEL_* environment variables), the Prometheus text exposition
+## format / Pushgateway protocol, and JSON on stdout. Reference:
+## docs/reference.md#observability.
+##
+## Where each signal goes:
+##   webhook metrics   scraped from :metricsPort/metrics (see webhook.metrics.*)
+##   sync metrics      the CronJob lives for seconds, so it PUSHES at the end of
+##                     a run: to a Pushgateway (below), and/or over OTLP
+##   traces            OTLP/HTTP (both components), when otel.endpoint is set
+##   decision logs     stdout JSON, one line per container per resource
+## With networkPolicy.allowExternalEgress=false, allow the collector /
+## Pushgateway through networkPolicy.extraEgress.
+observability:
+  otel:
+    ## @param observability.otel.endpoint OTLP/HTTP collector base URL (e.g. `http://otel-collector:4318`), exported as OTEL_EXPORTER_OTLP_ENDPOINT. Empty (default) = OpenTelemetry fully off: the SDK is never started and no exporter is built. Only http/protobuf is supported.
+    endpoint: ""
+    ## @param observability.otel.serviceName OTEL_SERVICE_NAME for BOTH the sync and the webhook. Empty = `kube-resource-updater-sync` / `kube-resource-updater-webhook`.
+    serviceName: ""
+    ## @param observability.otel.resourceAttributes Extra resource attributes (map) merged into OTEL_RESOURCE_ATTRIBUTES, next to the chart-set `service.version` and `k8s.namespace.name`. Values must not contain commas.
+    resourceAttributes: {}
+    ## @param observability.otel.traces.enabled Export traces when an endpoint is set. false sets OTEL_TRACES_EXPORTER=none.
+    traces:
+      enabled: true
+    ## @param observability.otel.metrics.enabled Also push metrics over OTLP when an endpoint is set. Off by default: Prometheus scrape (webhook) and the Pushgateway (sync) are the primary paths, and many collectors do not ingest OTLP metrics. Leaving it off sets OTEL_METRICS_EXPORTER=none.
+    metrics:
+      enabled: false
+    ## @param observability.otel.tracesSampler OTEL_TRACES_SAMPLER (e.g. `parentbased_traceidratio`). Empty = the SDK default (parentbased_always_on). A busy cluster's webhook should sample.
+    tracesSampler: ""
+    ## @param observability.otel.tracesSamplerArg OTEL_TRACES_SAMPLER_ARG (e.g. `0.1`)
+    tracesSamplerArg: ""
+    ## @param observability.otel.timeoutMs OTEL_EXPORTER_OTLP_TIMEOUT in milliseconds (empty = 5000). Bounds every export; a dead collector can never stall a sync or an admission.
+    timeoutMs: ""
+    ## @param observability.otel.headers Extra OTLP request headers (map), rendered as OTEL_EXPORTER_OTLP_HEADERS — e.g. a tenant header `X-Scope-OrgID`. Plain value: use headersSecret for anything sensitive. Mutually exclusive with headersSecret.
+    headers: {}
+    ## @param observability.otel.headersSecret.name Secret holding the full OTEL_EXPORTER_OTLP_HEADERS string (`k1=v1,k2=v2`). Mutually exclusive with headers.
+    ## @param observability.otel.headersSecret.key Key inside that Secret
+    headersSecret:
+      name: ""
+      key: headers
+  metrics:
+    perContainer:
+      ## @param observability.metrics.perContainer.enabled Sync: publish the per-container decision gauges (current / raw Prometheus / recommended request and limit, delta, OOM bump) labelled namespace, workload, container, resource. Off by default: it is one series per container per resource per gauge.
+      enabled: false
+      ## @param observability.metrics.perContainer.maxSeries Hard cap on containers published per run (the rest are dropped with a warning)
+      maxSeries: 2000
+  pushgateway:
+    ## @param observability.pushgateway.url Sync: Pushgateway to push the run's metrics to at the end (e.g. `http://pushgateway:9091`). Empty = no push. Uses the add (POST) protocol so a failed run keeps the last-success timestamp.
+    url: ""
+    ## @param observability.pushgateway.job Pushgateway `job` label
+    job: kube-resource-updater
+    ## @param observability.pushgateway.grouping Extra grouping labels (map), e.g. `cluster: prod-1`. Give each cluster its own grouping so runs do not overwrite each other.
+    grouping: {}
+    ## @param observability.pushgateway.timeoutSeconds Push timeout; a down gateway never fails the sync
+    timeoutSeconds: 5
+    ## @param observability.pushgateway.existingSecret Secret with basic-auth credentials for the gateway (keys usernameKey / passwordKey). Empty = no auth.
+    existingSecret: ""
+    ## @param observability.pushgateway.usernameKey Key of the username in existingSecret
+    usernameKey: username
+    ## @param observability.pushgateway.passwordKey Key of the password in existingSecret
+    passwordKey: password
+  decisionRecords:
+    ## @param observability.decisionRecords.enabled Sync: log one structured decision record per container per resource (inputs, every guard in order with before/after, final value). Pair with `config.logFormat: json`. Schema: docs/reference.md#decision-records.
+    enabled: false
+  dashboard:
+    ## @param observability.dashboard.enabled Render a ConfigMap holding the dashboard JSON (also shipped as dashboards/kube-resource-updater.json for provisioning elsewhere). Needs the `webhook.metrics.*` scrape and, for the run panels, the Pushgateway.
+    enabled: false
+    ## @param observability.dashboard.namespace Namespace of the ConfigMap (empty = release namespace). Set it to the namespace your dashboard sidecar watches.
+    namespace: ""
+    ## @param observability.dashboard.labels Labels on the ConfigMap. The default is the label the common dashboard sidecars select on; set the value to "" to drop it.
+    labels:
+      grafana_dashboard: "1"
+    ## @param observability.dashboard.annotations Annotations on the ConfigMap, e.g. a sidecar folder annotation `grafana_folder: Platform`
+    annotations: {}
 
 ## @section Extra configuration
 ## @param extraEnvVars Extra environment variables
