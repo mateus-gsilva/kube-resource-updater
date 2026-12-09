@@ -1011,6 +1011,92 @@ def section_decision_record_schema() -> None:
            order_fired, ["bounds_initial", "grow_shrink", "floors_final"])
 
 
+def section_decision_record_baseline() -> None:
+    _section("decision records — baseline (live CR, else pod template) and the max-change wording")
+    from src.workload import ContainerRecommendation, WorkloadRecommendation
+
+    def _with_template(template):
+        return WorkloadRecommendation(
+            name="api", namespace="acme", target_kind="Deployment", target_name="api",
+            containers=[ContainerRecommendation(container_name="web", template_resources=template)])
+
+    tpl = {"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"cpu": "200m", "memory": "256Mi"}}
+    live = {"web": {"requests": {"cpu": "400m", "memory": "512Mi"},
+                    "limits": {"cpu": "800m", "memory": "1Gi"}}}
+
+    # First write: no live CR, the pod template is the baseline.
+    _p, recs = _decide(_cfg(), live=None, prom=_prom(cpu_req=150, cpu_lim=300), rec=_with_template(tpl))
+    cpu, mem = _rec(recs, "cpu"), _rec(recs, "memory")
+    _check("[baseline] first write: current_* stay null (there is no live CR)",
+           (cpu["current_request"], cpu["current_limit"]), (None, None))
+    _check("[baseline] first write: baseline comes from the pod template",
+           (cpu["baseline_source"], cpu["baseline_request"], cpu["baseline_limit"]), ("template", 100, 200))
+    _check("[baseline] first write: memory baseline is in bytes",
+           (mem["baseline_request"], mem["baseline_limit"]), (128 * 1024 * 1024, 256 * 1024 * 1024))
+    _check("[baseline] first write: request_delta_ratio is computed against the template",
+           cpu["request_delta_ratio"], round(cpu["recommended_request"] / 100 - 1, 4))
+    _check("[baseline] first write: limit_delta_ratio is computed against the template",
+           cpu["limit_delta_ratio"], round(cpu["recommended_limit"] / 200 - 1, 4))
+    _check("[baseline] first write: the ratios are really there (not null)",
+           (cpu["request_delta_ratio"] is not None, cpu["limit_delta_ratio"] is not None), (True, True))
+    _check("[baseline] the record stays JSON-serializable and on kru.decision/v1",
+           (bool(json.dumps(cpu)), cpu["schema"]), (True, "kru.decision/v1"))
+
+    # A live CR wins over the template.
+    _p, recs = _decide(_cfg(), live=live, prom=_prom(cpu_req=500, cpu_lim=900), rec=_with_template(tpl))
+    cpu = _rec(recs, "cpu")
+    _check("[baseline] live CR present: it is the baseline, the template is ignored",
+           (cpu["baseline_source"], cpu["baseline_request"], cpu["baseline_limit"]), ("live_cr", 400, 800))
+    _check("[baseline] live CR present: baseline equals current_*",
+           (cpu["baseline_request"], cpu["baseline_limit"]), (cpu["current_request"], cpu["current_limit"]))
+    _check("[baseline] live CR present: ratio against the live value (unchanged semantics)",
+           cpu["request_delta_ratio"], round(cpu["recommended_request"] / 400 - 1, 4))
+
+    # Neither: nothing to compare against.
+    _p, recs = _decide(_cfg(), live=None, prom=_prom(), rec=_wl())
+    cpu = _rec(recs, "cpu")
+    _check("[baseline] no live CR and no template: source none, everything null",
+           (cpu["baseline_source"], cpu["baseline_request"], cpu["baseline_limit"],
+            cpu["request_delta_ratio"], cpu["limit_delta_ratio"]), ("none", None, None, None, None))
+
+    # An omitted container (no Prometheus data) still says where its baseline would come from.
+    _p, recs = _decide(_cfg(), live=None, prom=False, rec=_with_template(tpl))
+    cpu = _rec(recs, "cpu")
+    _check("[baseline] omitted container: baseline reported, ratios null (nothing recommended)",
+           (cpu["outcome"], cpu["baseline_source"], cpu["baseline_request"], cpu["request_delta_ratio"]),
+           ("omitted", "template", 100, None))
+
+    # ── [max-change] wording: wanted -> capped, then the current values ──────
+    class _Keep(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__(logging.DEBUG)
+            self.lines: list[str] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.lines.append(record.getMessage())
+
+    keep = _Keep()
+    lg = logging.getLogger("src.writeback_webhook")
+    prev = lg.level
+    lg.addHandler(keep)
+    lg.setLevel(logging.DEBUG)
+    try:
+        _decide(_cfg(max_change_percent=50), live=live, prom=_prom(cpu_req=1000, cpu_lim=4000))
+    finally:
+        lg.removeHandler(keep)
+        lg.setLevel(prev)
+    line = next((x for x in keep.lines if "[max-change]" in x), "")
+    _check("[max-change] the line is emitted", bool(line), True)
+    _check("[max-change] it labels wanted, capped and current explicitly",
+           bool(re.search(r"\(wanted req=\S+ lim=\S+ → capped req=\S+ lim=\S+, current req=\S+ lim=\S+\)", line)),
+           True)
+    _check("[max-change] the values are the right ones (wanted 1000m, capped 600m, current 400m)",
+           ("wanted req=1000m/" in line, "capped req=600m/" in line, "current req=400m/" in line),
+           (True, True, True))
+    _check("[max-change] the old 'req=<wanted> → req=<capped>' shape that reads as current -> new is gone",
+           bool(re.search(r"\(req=\S+ lim=\S+ → req=", line)), False)
+
+
 def section_decision_record_paths() -> None:
     _section("decision records — cooldown, health hold, OOM, no data")
     import datetime
@@ -3000,6 +3086,7 @@ def run() -> int:
     section_webhook_metrics_endpoint()
     section_webhook_subsystem_metrics()
     section_decision_record_schema()
+    section_decision_record_baseline()
     section_decision_record_paths()
     section_decision_record_logging()
     section_sync_run_metrics()

@@ -2179,9 +2179,10 @@ def _build_containers_payload(
                 if res != res_pre_cap:
                     _log.info(
                         "  [max-change] %s/%s/%s: change capped at %g%% of the current "
-                        "values (%s → %s)",
+                        "values (wanted %s → capped %s, current %s)",
                         rec.namespace, rec.target_name, c.container_name,
                         rc.max_change_percent, _res_brief(res_pre_cap), _res_brief(res),
+                        _res_brief(cap_baseline),
                     )
 
         dr.stage("max_change", res, evaluated=rc.max_change_percent > 0, percent=rc.max_change_percent)

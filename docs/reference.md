@@ -1295,7 +1295,7 @@ Held workloads keep the values already committed to their `ResourceOverride`; th
 
 | Config key | Env var | Default | Description |
 |---|---|---|---|
-| `maxChangePercent` | `MAX_CHANGE_PERCENT` | `0` | Each request/limit moves at most N% of its current value per sync. Baseline: the live CR; else the workload's pod-template value; else no clamp. OOM-driven memory growth (fresh bump or sticky floor) is exempt upward but still respects `maxMemoryLimitMi`; the max bounds win over the cap's lower edge. Per-workload override. |
+| `maxChangePercent` | `MAX_CHANGE_PERCENT` | `0` | Each request/limit moves at most N% of its current value per sync. Baseline: the live CR; else the workload's pod-template value; else no clamp. OOM-driven memory growth (fresh bump or sticky floor) is exempt upward but still respects `maxMemoryLimitMi`; the max bounds win over the cap's lower edge. A capped change logs `[max-change] <ns>/<workload>/<container>: change capped at N% of the current values (wanted req=… lim=… → capped req=… lim=…, current req=… lim=…)`: the arrow goes from what the sync wanted to what it will write, and `current` is the baseline. Per-workload override. |
 | `cooldownHours` | `COOLDOWN_HOURS` | `0` | A workload whose CR `last-changed` is younger than N hours keeps its current values (Prometheus is not queried for it); a fresh OOM still bumps memory on top. In gitops mode `last-changed` is the render time, not the merge time. Per-workload override. |
 | `emitCpuLimits` | `EMIT_CPU_LIMITS` | `true` | `false` never writes `limits.cpu` and drops one an existing CR carries on the next sync. The webhook replaces each patched container's `limits` with the CR's, so the pod ends up with no CPU limit (one from the workload spec is removed too) — keep `true` where a ResourceQuota requires `limits.cpu`. Per-workload override. |
 | `minCpuChangeM` | `MIN_CPU_CHANGE_M` | `0` | CPU apply threshold in millicores. See [Apply thresholds](#apply-thresholds). Per-workload override. |
@@ -2275,10 +2275,11 @@ for `cpu`, `By` (bytes) for `memory`.
 | `reason` | For `held`: `restarts`, `insufficient-data`, `no-restart-signal`, `apply_threshold`. For `omitted`: `no_prometheus_data`, `prometheus_query_failed`, `health_hold_no_committed_cr`, `empty_resources`. For `error`: `workload_error` |
 | `error` | The exception type when `outcome` is `error` (never its message, which can carry a secret), else `null` |
 | `changed` | This resource's emitted values differ from the live CR (or none exists) |
-| `current_request`, `current_limit` | What pods are admitted with now (live ResourceOverride) |
+| `current_request`, `current_limit` | What pods are admitted with now (live ResourceOverride); `null` on a first write, when there is no CR yet |
+| `baseline_request`, `baseline_limit`, `baseline_source` | What the change is measured against: the live ResourceOverride (`live_cr`), else the values of the pod template the container runs with today (`template`), else nothing (`none`, both values `null`). Equal to `current_*` whenever a CR exists |
 | `prometheus_request_raw`, `prometheus_limit_raw` | The percentile / maximum from Prometheus before margin, bounds and guards |
 | `recommended_request`, `recommended_limit` | The final value after every guard |
-| `request_delta_ratio`, `limit_delta_ratio` | `recommended / current - 1` |
+| `request_delta_ratio`, `limit_delta_ratio` | `recommended / baseline - 1`; `null` when there is no baseline, or nothing was recommended |
 | `oom_bump_applied` | `true` when an OOM bump raised the memory limit this run (memory records only) |
 | `config` | The effective settings this decision used for this resource (percentile, windows, margins, bounds, multiplier, `oom_*`, `cooldown_hours`, `max_change_percent`, ...), after the helm < namespace < workload merge; it follows the config, so settings added later appear here without a schema change |
 | `flags` | `grow_only`, `shrink_only`, `dry_run`, `create_mr`, `writeback_mode` |
@@ -2316,7 +2317,8 @@ margin) but `maxChangePercent: 50` holds the move to 600m:
 ```json
 {"schema":"kru.decision/v1","namespace":"acme","workload":"api","kind":"Deployment","container":"web",
  "resource":"cpu","unit":"m","outcome":"emitted","reason":null,"changed":true,
- "current_request":400,"current_limit":800,"prometheus_request_raw":909,"prometheus_limit_raw":3636,
+ "current_request":400,"current_limit":800,"baseline_request":400,"baseline_limit":800,"baseline_source":"live_cr",
+ "prometheus_request_raw":909,"prometheus_limit_raw":3636,
  "recommended_request":600,"recommended_limit":1200,"request_delta_ratio":0.5,"limit_delta_ratio":0.5,
  "inputs":{"prometheus":{"raw":{"request":909,"limit":3636},"after_margin":{"request":1000,"limit":4000},
    "margins":{"request":0.1,"limit":0.1}},"current":{"request":400,"limit":800}},

@@ -20,7 +20,10 @@ Schema `kru.decision/v1` (documented in docs/reference.md):
                           health_hold_no_committed_cr|empty_resources;
                  error: workload_error (the workload's computation raised; see `error`)
   changed        true when this resource's emitted values differ from the live CR (or none exists)
-  current_*, prometheus_*_raw, recommended_*, *_delta_ratio, oom_bump_applied
+  current_*      the live ResourceOverride's values; null on a first write (no CR yet)
+  baseline_*     what the change is measured against: the live CR (`baseline_source`
+                 "live_cr"), else the pod template ("template"), else nothing ("none")
+  prometheus_*_raw, recommended_*, *_delta_ratio (recommended / baseline - 1), oom_bump_applied
   config         effective settings this decision used (this resource only)
   flags          policy switches (growOnly, shrinkOnly, dryRun, ...)
   inputs         prometheus raw + after-margin, the goal preset and the percentile /
@@ -145,6 +148,10 @@ class ContainerDecision:
         self.live = flatten(live) if live else None
         self.template = (flatten(getattr(container, "template_resources", None))
                          if getattr(container, "template_resources", None) else None)
+        # What a change is measured against: the live CR, else the pod template the
+        # container runs with today, else nothing. `current_*` stays the live CR only.
+        self.baseline_source = "live_cr" if self.live else "template" if self.template else "none"
+        self.baseline = self.live or self.template
         self.oom_prior = {"floor_bytes": ((oom_state or {}).get("floor") or {}).get(self.container)}
         self.outcome = "omitted"
         self.reason = ""
@@ -382,6 +389,7 @@ class ContainerDecision:
 
     def _record_for(self, resource: str) -> dict:
         cur = (self.live or {}).get(resource) or {}
+        base = (self.baseline or {}).get(resource) or {}
         fin = (self.final or {}).get(resource) or {}
         raw = (self.prom.get("raw") or {}).get(resource) or {}
         am = (self.prom.get("after_margin") or {}).get(resource) or {}
@@ -405,10 +413,12 @@ class ContainerDecision:
             "changed": (self.final is not None
                         and (self.live is None or self.final[resource] != self.live[resource])),
             "current_request": cur.get("request"), "current_limit": cur.get("limit"),
+            "baseline_request": base.get("request"), "baseline_limit": base.get("limit"),
+            "baseline_source": self.baseline_source,
             "prometheus_request_raw": raw.get("request"), "prometheus_limit_raw": raw.get("limit"),
             "recommended_request": fin.get("request"), "recommended_limit": fin.get("limit"),
-            "request_delta_ratio": _ratio(fin.get("request"), cur.get("request")),
-            "limit_delta_ratio": _ratio(fin.get("limit"), cur.get("limit")),
+            "request_delta_ratio": _ratio(fin.get("request"), base.get("request")),
+            "limit_delta_ratio": _ratio(fin.get("limit"), base.get("limit")),
             "oom_bump_applied": self.oom_bump is not None if resource == "memory" else None,
             "error": self.error,
             "config": self._config_for(resource),
