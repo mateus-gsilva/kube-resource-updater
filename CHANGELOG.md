@@ -182,6 +182,14 @@ and the empty-selection asymmetry, are now documented in "Namespace selection" a
 under every policy, as the last step before write-back (a pod whose request
 exceeds its limit is rejected after the webhook has mutated it).
 
+**Changed — one failing workload no longer aborts the sync.** A workload whose
+overrides cannot be resolved or whose `ResourceOverride` cannot be computed
+(an unexpected error in the recommendation, apply-threshold or limit-policy
+code) is logged as `[workload-error]`, skipped for that sync and kept as a
+dry-run placeholder, so its committed CR is carried forward and never read as
+"workload gone". The rest of the run completes, and the sync then exits
+non-zero.
+
 ### Fixed
 
 - `max*` ceilings were not re-applied to values kept from the live CR. growOnly

@@ -144,6 +144,7 @@ Run:
 #   section_review_fix_7_tls_reload_atomicity      Review fix 7 — TLS hot reload atomicity + wiring behaviour
 #   section_review_wiring_behaviour                Wiring — cmd_sync / check-prometheus apply Prometheus access (behaviour)
 #   section_review_fix_8_sanity_query_and_retry    Review fix 8 — sanity query default + preflight retry/backoff
+#   section_limit_policy_with_apply_thresholds     Integration — limit policy x apply thresholds x ceilings x isolation x preflight
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -16260,6 +16261,205 @@ def section_review_fix_8_sanity_query_and_retry() -> None:
     _check("[retry] disabled check never queries", _run([]), (0, 0, []))
 
 
+def section_limit_policy_with_apply_thresholds() -> None:
+    """Integration: limit policy x apply thresholds x ceilings x error isolation.
+
+    The apply-threshold comparison and the threshold hold must see the same
+    value the sync writes: after the limit policy, in the emitted form (a limit
+    the policy only passes through from the pod template is not in the CR).
+    """
+    _section("Integration — limit policy with apply thresholds, ceilings, isolation, preflight")
+
+    import argparse as _argparse
+    from types import SimpleNamespace
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    import src.writeback_webhook as _wb
+    from src.writeback_webhook import _build_containers_payload
+
+    M = 1024 * 1024
+    T = {"requests": {"cpu": "50m", "memory": "64Mi"}, "limits": {"cpu": "500m", "memory": "256Mi"}}
+
+    def _cfg(**kw):
+        c = _base_config()
+        c.prometheus_url = "http://prom:9090"
+        for k, v in kw.items():
+            if hasattr(c.resource, k):
+                setattr(c.resource, k, v)
+            else:
+                setattr(c, k, v)
+        return c
+
+    def _rec(template=None):
+        return _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                     containers=[_CRec(container_name="app", template_resources=template or {})])
+
+    def _build(cfg, template, live=None, prom=None, state_extra=None):
+        state = dict(state_extra or {})
+        if live is not None:
+            state["containers"] = {"app": live}
+        with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", return_value=prom):
+            payload, ann, _h = _build_containers_payload(
+                _rec(template), cfg, oom_state=state or None, oom_events={},
+                oom_eligible=True, health_gate_enabled=False)
+        return payload, ann
+
+    def _prom(cpu_m, mem_mi):
+        return SimpleNamespace(cpu_request_m=cpu_m, memory_request_bytes=mem_mi * M,
+                               cpu_limit_m=cpu_m * 4, memory_limit_bytes=mem_mi * 2 * M)
+
+    thr = dict(min_cpu_change_m=10, min_cpu_change_percent=10,
+               min_memory_change_mi=16, min_memory_change_percent=10)
+    # The live CR of a keepLimits workload carries no limits (both are the
+    # template's own, so the webhook leaves them alone).
+    live_keep = {"requests": {"cpu": "100m", "memory": "100Mi"}}
+
+    # (a) thresholds compare the value AFTER the limit policy, in the emitted form
+    p, _a = _build(_cfg(limit_policy="keepLimits", **thr), T, live=live_keep, prom=_prom(105, 102))
+    _check("[thr+keep] a small move under keepLimits is held (the passed-through limit is not a change)",
+           (p[0]["requests"], "limits" in p[0]), ({"cpu": "100m", "memory": "100Mi"}, False))
+    p, _a = _build(_cfg(limit_policy="keepLimits", **thr), T, live=live_keep, prom=_prom(150, 140))
+    _check("[thr+keep] a big move under keepLimits is written, still without limits",
+           (p[0]["requests"], "limits" in p[0]), ({"cpu": "150m", "memory": "140Mi"}, False))
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded", **thr), T, live=live_keep, prom=_prom(105, 102))
+    _check("[thr+raise] a small move under raiseLimitsIfNeeded is held",
+           (p[0]["requests"], "limits" in p[0]), ({"cpu": "100m", "memory": "100Mi"}, False))
+
+    # mixed: cpu computed, memory kept -> the kept memory limit is pinned in the CR
+    live_mixed = {"requests": {"cpu": "100m", "memory": "100Mi"},
+                  "limits": {"cpu": "400m", "memory": "256Mi"}}
+    p, _a = _build(_cfg(memory_limit_policy="keepLimits", **thr), T, live=live_mixed, prom=_prom(105, 102))
+    _check("[thr+mixed] a small move is held and the pinned kept limit stays pinned",
+           (p[0]["requests"], p[0]["limits"]), ({"cpu": "100m", "memory": "100Mi"},
+                                                {"cpu": "400m", "memory": "256Mi"}))
+
+    # the held values go through the limit policy too: a live limit that is not
+    # the template's own does not survive a hold under keepLimits
+    live_stale = {"requests": {"cpu": "100m", "memory": "100Mi"},
+                  "limits": {"cpu": "400m", "memory": "1Gi"}}
+    p, _a = _build(_cfg(limit_policy="keepLimits", **thr), T, live=live_stale, prom=_prom(105, 102))
+    _check("[thr+keep] switching from compute: the stale live limits are replaced by the template's (written)",
+           "limits" in p[0], False)
+
+    # the cpu limit policy under emitCpuLimits=false: the kept memory limit is pinned on both paths
+    p, _a = _build(_cfg(limit_policy="keepLimits", emit_cpu_limits=False, **thr), T,
+                   live={"requests": {"cpu": "100m", "memory": "100Mi"}, "limits": {"memory": "256Mi"}},
+                   prom=_prom(105, 102))
+    _check("[thr+keep+noCpuLimit] hold: kept memory limit pinned, no cpu limit",
+           (p[0]["requests"], p[0]["limits"]), ({"cpu": "100m", "memory": "100Mi"}, {"memory": "256Mi"}))
+
+    # (a) ceilings: the limit ceiling is a hard invariant and wins over a raised limit
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded", max_memory_limit_mi=400), T, prom=_prom(200, 512))
+    _check("[ceil+raise] a limit ceiling below the request: request lowered to it, limit >= request",
+           (p[0]["requests"]["memory"], p[0]["limits"]["memory"]), ("400Mi", "400Mi"))
+    # ... and a ceiling lowered below a kept live value is re-applied under a hold with a policy
+    live_big = {"requests": {"cpu": "100m", "memory": "500Mi"}, "limits": {"cpu": "400m", "memory": "900Mi"}}
+    p, _a = _build(_cfg(max_memory_limit_mi=600, **thr), T, live=live_big, prom=_prom(100, 500))
+    _check("[ceil+thr] no limit policy: a lowered ceiling still applies to values kept from the live CR",
+           p[0]["limits"]["memory"], "600Mi")
+
+    # (b) the per-workload isolation also covers the code the other branches added
+    def _entries(patch_target):
+        _wb.reset_workload_build_errors()
+        with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", return_value=_prom(150, 140)), \
+             patch(patch_target, side_effect=RuntimeError("synthetic")):
+            cfg = _cfg(limit_policy="keepLimits", **thr)
+            ent, _held = _wb._build_entries(
+                [(_rec(T), cfg)],
+                oom_state_lookup={("ns", "api"): {"containers": {"app": live_keep}}})
+        return ent, _wb.workload_build_errors()
+    for target in ("src.writeback_webhook._apply_threshold_reason",
+                   "src.writeback_webhook._clamp_to_ceilings",
+                   "src.writeback_webhook.apply_limit_policy"):
+        ent, errs = _entries(target)
+        _check(f"[isolation] a failure in {target.rsplit('.', 1)[1]} is isolated to its workload",
+               (len(ent), ent[0].dry_run, errs), (1, True, [("ns", "api")]))
+
+    import main as _main
+    rec_ok = _WRec(name="ok", namespace="ns", target_kind="Deployment", target_name="ok",
+                   containers=[_CRec(container_name="app")])
+    rec_bad = _WRec(name="bad", namespace="ns", target_kind="Deployment", target_name="bad",
+                    containers=[_CRec(container_name="app")])
+    real_resolve = _main.resolve_for_workload
+
+    def _flaky_resolve(base, ns_ann, wl_ann, *, namespace_name="", workload_name=""):
+        if workload_name == "bad":
+            raise ValueError("synthetic resolver failure")
+        return real_resolve(base, ns_ann, wl_ann, namespace_name=namespace_name,
+                            workload_name=workload_name)
+
+    captured: dict = {}
+    cfg = _base_config()
+    cfg.create_mr = False
+    cfg.writeback_mode = "direct"
+    cfg.prometheus_url = "http://prom:9090"
+    from types import SimpleNamespace as _NsT
+    with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), \
+         patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns", annotations={})]), \
+         patch("main.list_workloads", return_value=[rec_bad, rec_ok]), patch("main.client"), \
+         patch("main.resolve_for_workload", side_effect=_flaky_resolve), \
+         patch("src.writeback_webhook.fetch_oom_state", return_value={}), \
+         patch("src.writeback_webhook.detect_oom_events", return_value={}), \
+         patch("main.write_back_webhook_all", side_effect=lambda **kw: captured.update(kw)):
+        mock_cfg_cls.load.return_value = cfg
+        rc = _main.cmd_sync(_argparse.Namespace(mr=None))
+    names = [r.target_name for r, _c in captured.get("workloads_with_configs", [])]
+    _check("[isolation] a resolver failure for one workload does not abort the sync",
+           ("ok" in names, "bad" in names), (True, True))
+    _check("[isolation] the failed workload is only ever a dry-run placeholder",
+           [c.dry_run for r, c in captured.get("workloads_with_configs", []) if r.target_name == "bad"], [True])
+    _check("[isolation] ... and the run exits non-zero", rc, 1)
+
+    # (c) the Prometheus preflight still runs in dry run, and before any
+    # namespace work reaches the write-back
+    cfg_dry = _base_config()
+    cfg_dry.dry_run = True
+    cfg_dry.create_mr = False
+    cfg_dry.writeback_mode = "direct"
+    cfg_dry.prometheus_url = "http://prom:9090"
+    rc, cap, pf = _run_cmd_sync(cfg_dry, preflight=1)
+    _check("[preflight] runs in dry run (empty tenant aborts a dry run too)", (pf.call_count, rc, cap), (1, 1, {}))
+    rc, cap, pf = _run_cmd_sync(cfg_dry, preflight=0)
+    _check("[preflight] dry run with data proceeds to the write-back", (pf.call_count, rc, "dry_run" in cap), (1, 0, True))
+    cfg_inc = _base_config()
+    cfg_inc.create_mr = False
+    cfg_inc.writeback_mode = "direct"
+    cfg_inc.prometheus_url = "http://prom:9090"
+    cfg_inc.include_namespaces = ["ns"]
+    cfg_inc.release_namespace = "kru"
+    with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("main._prometheus_preflight", return_value=0) as pf2, \
+         patch("main.list_enabled_namespaces", return_value=[]), patch("main.client"), \
+         patch("main._warn_if_managed_crs_remain"):
+        mock_cfg_cls.load.return_value = cfg_inc
+        rc2 = _main.cmd_sync(_argparse.Namespace(mr=None))
+    _check("[preflight] an empty namespace selection ends the run before the preflight (nothing to read)",
+           (rc2, pf2.call_count), (0, 0))
+
+    # (d) no chart branch on a config boolean without the bool helper
+    import re as _re
+    tdir = os.path.join(os.path.dirname(__file__), "..", "charts", "kube-resource-updater", "templates")
+    bare = []
+    bools = ("dryRun", "createMr", "oomDetectionEnabled", "oomFloorEnabled", "emitCpuLimits",
+             "growOnly", "shrinkOnly", "defaultEnabled", "roundValues")
+    pat = _re.compile(r"\{\{-?\s*(?:else\s+)?(?:if|and|or|not|with)\b([^}]*)\}\}")
+    for root_, _d, files in os.walk(tdir):
+        for fn in files:
+            if not fn.endswith((".yaml", ".tpl", ".txt")):
+                continue
+            for lineno, line in enumerate(open(os.path.join(root_, fn), encoding="utf-8"), 1):
+                for m in pat.finditer(line):
+                    expr = m.group(1)
+                    for b in bools:
+                        # `kindIs "invalid"` is a nil test and `toString ... "true"` an explicit
+                        # string compare (the createMr credential gate); neither is a bare truthy branch.
+                        if (f".Values.config.{b}" in expr and "kube-resource-updater.bool" not in expr
+                                and 'kindIs "invalid"' not in expr and "toString" not in expr):
+                            bare.append(f"{fn}:{lineno}:{b}")
+    _check("[chart] every template branch on a config boolean goes through kube-resource-updater.bool",
+           bare, [])
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -16662,6 +16862,7 @@ def main() -> int:
     section_review_fix_7_tls_reload_atomicity()
     section_review_wiring_behaviour()
     section_review_fix_8_sanity_query_and_retry()
+    section_limit_policy_with_apply_thresholds()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

@@ -1166,6 +1166,7 @@ def _build_containers_payload(
     out_last_event = dict(prior_last_event)
     out_history = dict(prior_history)
     out_investigation = dict(prior_investigation)
+    containers_by_name = {c.container_name: c for c in rec.containers}
 
     # Cooldown: a workload whose CR changed less than `cooldown_hours` ago
     # keeps its current values; only OOM-driven changes still apply (the
@@ -1334,12 +1335,13 @@ def _build_containers_payload(
         # 5a. Limit policy, assert: last word on the limit of a managed resource
         #     (wins over the floors and the cap), then limit >= request.
         # 5b. CPU-limit emission policy.
-        #     5-5b are `_finalize_resources`.
+        #     5-5b are `_finalize_resources`, shared with the apply-threshold
+        #     comparison and the threshold hold.
         # 6. Detect "bump was reverted by policy": don't update oom_floor
         #    annotation, advance last_event for dedupe, log clear warning.
         # 7. (whole workload, after the loop) Apply thresholds: no container
         #    moved enough → every container keeps its live-CR values, which
-        #    still pass the sticky OOM floor, floors/ceilings and 5b.
+        #    go through the same steps 5-5b (and the sticky OOM floor, 3-4).
         # ─────────────────────────────────────────────────────────────────
 
         # Snapshot pre-bump for the suppression detector at the end.
@@ -1582,9 +1584,16 @@ def _build_containers_payload(
             # Same bounds pass as step 5, so the held and the written path
             # resolve a floor-vs-ceiling conflict identically (the ceiling
             # caps OOM growth) and consecutive syncs agree.
-            wanted = _enforce_floors(_clamp_to_ceilings(res_wanted, bounds), bounds)
-            if not rc.emit_cpu_limits:
-                wanted = _drop_cpu_limit(wanted)
+            # Same tail as the written value (bounds, limit policy, limit >=
+            # request, CPU-limit emission) and the same emitted form: a limit
+            # the limit policy only passes through from the pod template is not
+            # in the live CR, so it is not compared against it either.
+            wanted, _, wanted_pt, _ = _finalize_resources(
+                res_wanted, bounds=bounds, rc=rc, cpu_lp=cpu_lp, mem_lp=mem_lp,
+                lp_live=lp_live, lp_template=lp_template, oom_limit_bytes=oom_limit_bytes,
+            )
+            wanted = _emitted_resources(wanted, rc.emit_cpu_limits,
+                                        wanted_pt if lp_managed else None)
             # OOM-driven only when the bump / sticky floor actually raises the
             # EMITTED memory (after policy, cap and bounds) above the live CR;
             # a floor that cannot land (shrinkOnly, freeze, ceiling) must not
@@ -1625,10 +1634,17 @@ def _build_containers_payload(
                 if cfg.grow_only or cfg.shrink_only:
                     kept_res = _apply_grow_shrink(kept_res, old_res=old, grow_only=cfg.grow_only,
                                                   shrink_only=cfg.shrink_only)
-                kept_res = _enforce_floors(_clamp_to_ceilings(kept_res, bounds), bounds)
-                if not rc.emit_cpu_limits:
-                    kept_res = _drop_cpu_limit(kept_res)
-                kept_entry = _payload_entry(p["name"], kept_res, rc.emit_cpu_limits)
+                kept_c = containers_by_name.get(p["name"])
+                kept_res, _, kept_pt, _ = _finalize_resources(
+                    kept_res, bounds=bounds, rc=rc, cpu_lp=cpu_lp, mem_lp=mem_lp,
+                    lp_live=old,
+                    lp_template=getattr(kept_c, "template_resources", None) or {},
+                    oom_limit_bytes=floor_b or 0,
+                )
+                kept_entry = _payload_entry(
+                    p["name"], kept_res, rc.emit_cpu_limits,
+                    lp_passthrough=kept_pt if lp_managed else None,
+                )
                 held_payload.append(kept_entry if kept_entry is not None else p)
             payload = held_payload
         else:

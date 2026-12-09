@@ -376,6 +376,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         # 3. Resolve effective Config per workload, filter conflicts and skips.
         ns_by_name = {t.name: t for t in targets}
         pairs: list[tuple[WorkloadRecommendation, Config]] = []
+        resolve_errors: list[tuple[str, str]] = []
 
         for i, ns in enumerate(sorted(ns_by_name)):
             ns_workloads = [w for w in workloads if w.namespace == ns]
@@ -393,47 +394,63 @@ def cmd_sync(args: argparse.Namespace) -> int:
                               extra={"namespace": rec.namespace, "workload": rec.target_name,
                                      "status": "skip", "reason": "annotation_skip"})
                     continue
-                eff = resolve_for_workload(
-                    cfg,
-                    ns_by_name[rec.namespace].annotations,
-                    rec.annotations,
-                    namespace_name=rec.namespace,
-                    workload_name=rec.target_name,
-                )
-                # Resolve skipContainers through the same hierarchy. Stashed on
-                # `rec` so the writeback layer (which already accepts (rec, cfg)
-                # tuples) can read it without a signature change. Init
-                # containers were never on `rec.containers` to begin with, so no
-                # explicit init filter is needed here.
-                rec.skip_containers = resolve_skip_containers(
-                    cfg.skip_containers,
-                    ns_by_name[rec.namespace].annotations,
-                    rec.annotations,
-                )
-                if rec.init_container_names:
-                    _log.info(
-                        "  %s/%s skipping init containers: %s",
-                        rec.namespace, rec.target_name,
-                        ", ".join(rec.init_container_names),
+                try:
+                    eff = resolve_for_workload(
+                        cfg,
+                        ns_by_name[rec.namespace].annotations,
+                        rec.annotations,
+                        namespace_name=rec.namespace,
+                        workload_name=rec.target_name,
                     )
-                # Note: growOnly + shrinkOnly used to SKIP the
-                # workload here. That had a hidden cost: SKIP removes the
-                # workload from `entries` → the CR file rebuild drops its doc
-                # → ArgoCD prunes the CR → admission webhook stops patching
-                # the workload's pods → pods fall back to deployment-spec
-                # resources. Almost certainly NOT what the operator intended
-                # when setting both flags to true — that combination reads as
-                # "freeze this workload, don't change its values" not as
-                # "stop managing this workload entirely." The workload now
-                # flows through normally; _build_containers_payload writes a
-                # CR identical to what's already in the apiserver (because
-                # grow/shrink with old_res from apiserver returns old_res for
-                # every field), the WARNING for freeze is logged there.
-                _log.info("  %s  containers=%d", rec.target_name, len(rec.containers),
-                          extra={"namespace": rec.namespace, "workload": rec.target_name,
-                                 "container_count": len(rec.containers)})
-                _log_effective_overrides(rec, eff, cfg)
-                pairs.append((rec, eff))
+                    # Resolve skipContainers through the same hierarchy. Stashed on
+                    # `rec` so the writeback layer (which already accepts (rec, cfg)
+                    # tuples) can read it without a signature change. Init
+                    # containers were never on `rec.containers` to begin with, so no
+                    # explicit init filter is needed here.
+                    rec.skip_containers = resolve_skip_containers(
+                        cfg.skip_containers,
+                        ns_by_name[rec.namespace].annotations,
+                        rec.annotations,
+                    )
+                    if rec.init_container_names:
+                        _log.info(
+                            "  %s/%s skipping init containers: %s",
+                            rec.namespace, rec.target_name,
+                            ", ".join(rec.init_container_names),
+                        )
+                    # Note: growOnly + shrinkOnly used to SKIP the
+                    # workload here. That had a hidden cost: SKIP removes the
+                    # workload from `entries` → the CR file rebuild drops its doc
+                    # → ArgoCD prunes the CR → admission webhook stops patching
+                    # the workload's pods → pods fall back to deployment-spec
+                    # resources. Almost certainly NOT what the operator intended
+                    # when setting both flags to true — that combination reads as
+                    # "freeze this workload, don't change its values" not as
+                    # "stop managing this workload entirely." The workload now
+                    # flows through normally; _build_containers_payload writes a
+                    # CR identical to what's already in the apiserver (because
+                    # grow/shrink with old_res from apiserver returns old_res for
+                    # every field), the WARNING for freeze is logged there.
+                    _log.info("  %s  containers=%d", rec.target_name, len(rec.containers),
+                              extra={"namespace": rec.namespace, "workload": rec.target_name,
+                                     "container_count": len(rec.containers)})
+                    _log_effective_overrides(rec, eff, cfg)
+                    pairs.append((rec, eff))
+                except Exception as exc:  # noqa: BLE001 — isolate one workload from the run
+                    # Same isolation as the per-workload build in the write-back:
+                    # one workload whose overrides cannot be resolved (annotations,
+                    # goal presets, thresholds, limit policy) must not abort the
+                    # run. It stays in the set as a dry-run placeholder, so its
+                    # committed CR is carried forward and never read as "gone".
+                    _log.error(
+                        "[workload-error] %s/%s: could not resolve its overrides (%s: %s) — "
+                        "skipped this sync; its committed CR is left as it is",
+                        rec.namespace, rec.target_name, type(exc).__name__, exc,
+                        extra={"namespace": rec.namespace, "workload": rec.target_name,
+                               "status": "error"},
+                    )
+                    resolve_errors.append((rec.namespace, rec.target_name))
+                    pairs.append((rec, dataclasses.replace(cfg, dry_run=True)))
 
         if not pairs:
             _log.info("No eligible workloads after annotation filtering.")
@@ -618,7 +635,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
             return 1
 
     from src.writeback_webhook import workload_build_errors
-    n_errors = len(workload_build_errors())
+    n_errors = len(workload_build_errors()) + len(resolve_errors)
     if n_errors:
         _log.error("[sync] %d workload(s) failed to compute and were skipped this sync "
                    "(see the [workload-error] lines); exiting non-zero", n_errors)

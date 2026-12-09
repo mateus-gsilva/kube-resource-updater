@@ -500,6 +500,11 @@ CronJob fires
 
 One git clone + one commit per `crWriteback.repoUrl`, regardless of how many namespaces produced changes.
 
+**One failing workload does not stop the run.** Resolving a workload's overrides and building its
+`ResourceOverride` are isolated per workload: an unexpected error is logged as `[workload-error]`, the
+workload is skipped for that sync and kept as a dry-run placeholder (its committed CR is carried forward,
+never pruned as gone), and the sync exits non-zero after finishing the rest.
+
 ---
 
 ## Prometheus URL
@@ -842,11 +847,19 @@ Each step feeds the next; later steps win over earlier ones:
 5a'. limit >= request          — a limit below its request is raised to it
 5b. emitCpuLimits=false        — drop limits.cpu (wins over a CPU policy)
 6. OOM suppression detection   — floor/history only for bumps that survived
-7. apply thresholds (workload) — no container's wanted change reaches the
-                                 thresholds → every container keeps its live
-                                 CR values (re-passed through the sticky OOM
-                                 floor, ceilings, floors and 5b)
+7. apply thresholds (workload) — the value wanted (as in 4, then run through
+                                 5-5b, so AFTER the limit policy and in the
+                                 emitted form: a limit the policy only passes
+                                 through from the template is not in the CR
+                                 and is not compared) vs the live CR. No
+                                 container reaching the thresholds → every
+                                 container keeps its live CR values, which go
+                                 through the same 3-4 and 5-5b
 ```
+
+Steps 5-5b are one function in the code (`_finalize_resources`), shared by the
+written value, the apply-threshold comparison and the threshold hold, so the
+three cannot drift apart.
 
 > **Interaction with OOM-aware:** `shrinkOnly` is **absolute** — even when the slow-path detects a fresh OOMKilled event, the bump is computed but reverted by `shrinkOnly` (operator policy beats kernel signal, the tool doesn't second-guess). The pod will continue OOMing. A clear WARNING is logged:
 >
@@ -1297,6 +1310,11 @@ container writes the whole workload, small moves of its siblings included.
   recommendation is held. The ceiling caps OOM growth (as it caps a fresh
   bump), and the wanted value is compared after the same bounds, so two syncs
   in a row produce the same CR.
+- **vs the limit policy.** The wanted value is compared after the limit policy
+  and in the form the CR carries it: a limit the policy only passes through from
+  the pod template is not in the live CR, so it is not a change, and a kept
+  value goes through the same policy before it is held (steps 5-5b of the
+  [operation order](#step-6--grow-only--shrink-only-modes)).
 - **vs `maxChangePercent`.** The thresholds are a minimum move, the cap is a
   maximum one. The threshold compares the value the sync *wants* (before the
   cap) with the live CR, so a cap smaller than the threshold (e.g.
