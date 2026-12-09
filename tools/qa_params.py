@@ -14066,6 +14066,32 @@ def section_hpa_writeback() -> None:
     _check("[state] fetch_oom_state exposes the live spec.hpa",
            (state[("acme", "web")]["hpa"], state[("acme", "db")]["hpa"]), (live["hpa"], {}))
 
+    # ── plumbing: the public entrypoint hands discovery results to the build ──
+    from src.writeback_webhook import write_back_webhook_all
+    from src.workload import WorkloadRecommendation as _WRec2
+    rec2 = _WRec2(name="web", namespace="acme", target_kind="Deployment", target_name="web",
+                  containers=[app()])
+    cfg2 = _base_config()
+    cfg2.prometheus_url = "http://prom:9090"
+    cfg2.dry_run = True
+    with _no_health_gate(), patch("src.writeback_webhook._query_prom_values",
+                                  return_value=__import__("types").SimpleNamespace(
+                                      **_hpa_prom(800, 500, 1600))), \
+            _LogCapture("src.writeback_webhook") as cap:
+        write_back_webhook_all([(rec2, cfg2)], cfg2.cr_writeback, None, "n", "e@x", dry_run=True,
+                               hpa_lookup=_hpa_lookup(_autoscaler()), hpa_failed_namespaces=set())
+    _check("[plumbing] write_back_webhook_all passes the discovered autoscalers into the build",
+           "[hpa] acme/web" in cap.text, True)
+
+    # ── a zero recommendation cannot be divided by ──────────────────────
+    entries, *_ = _hpa_entries(
+        containers=[app()], prom_by_container={"app": _hpa_prom(0, 0, 0)},
+        hpa_lookup=_hpa_lookup(_autoscaler()))
+    _check("[zero] a zero request recommendation never reaches the division", entries[0].hpa, None)
+
+    # ── the chart's ConfigMap loads into the same Config ────────────────
+    # (covered in section_hpa_chart: values -> ConfigMap -> Config.from_file)
+
     # ── discovery scope ─────────────────────────────────────────────────
     from src.workload import WorkloadRecommendation as _WRec
     mk = lambda ns, mode: (  # noqa: E731
@@ -14433,6 +14459,17 @@ def section_hpa_chart() -> None:
            str(cfg.get("hpaSkipScaledResources")).lower(), "false")
     _check("[values] the sync is told the webhook does NOT mutate HPAs by default",
            str(cfg.get("hpaWebhookEnabled")).lower(), "false")
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        f.write(_yaml.safe_load(_render("config.hpaAdapters={keda},config.hpaMode=preserve,"
+                                        "config.hpaTargetMax=85", "templates/configmap.yaml")[1])
+                ["data"]["config.yaml"])
+    loaded = Config.from_file(f.name)
+    _check("[values] the rendered ConfigMap loads into the same Config (mode, bounds, adapters)",
+           (loaded.resource.hpa_mode, loaded.resource.hpa_target_min, loaded.resource.hpa_target_max,
+            loaded.resource.hpa_skip_scaled_resources, loaded.resource.hpa_scale_point_headroom,
+            loaded.hpa_adapters, loaded.hpa_webhook_enabled),
+           ("preserve", 50, 85, False, 0.2, ["keda"], False))
     docs = _docs("webhook.hpa.enabled=true", "templates/configmap.yaml")
     cfg_on = _yaml.safe_load(docs[0]["data"]["config.yaml"])["config"]
     _check("[values] webhook.hpa.enabled reaches the sync's ConfigMap",

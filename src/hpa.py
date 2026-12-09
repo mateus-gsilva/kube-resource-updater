@@ -546,6 +546,9 @@ def plan_autoscaler(
 
         t0 = cr_targets.get(key, m.target)
         p1 = fixed + sum(cur[c][r] for c in managed)
+        if p1 <= 0:
+            plan.notes.append(f"{r} {UTILIZATION} target not adjusted: the recommended request is zero")
+            continue
         exempt = oom_memory_up and r == "memory"
         new_p1, action = _decide_request(
             rc.hpa_mode, p0, t0, p1, usage, a.saturated, rc.hpa_target_min,
