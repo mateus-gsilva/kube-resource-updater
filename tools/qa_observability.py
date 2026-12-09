@@ -1702,8 +1702,8 @@ def section_docs_cover_the_surface() -> None:
     _check("[docs] ROADMAP no longer lists the delivered observability items",
            any(x in open(os.path.join(_REPO, "ROADMAP.md")).read()
                for x in ("Prometheus metrics endpoint for the sync", "**Grafana dashboard**", "kru diff")), False)
-    _check("[docs] CHANGELOG has an Unreleased observability entry",
-           "## Unreleased" in open(os.path.join(_REPO, "CHANGELOG.md")).read(), True)
+    _check("[docs] CHANGELOG has the 0.3.0 observability entry",
+           "## 0.3.0" in open(os.path.join(_REPO, "CHANGELOG.md")).read(), True)
 
 
 # --------------------------------------------------------------------------- #

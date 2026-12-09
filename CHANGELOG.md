@@ -4,7 +4,7 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
-## Unreleased
+## 0.3.0 — Namespace selection, recommendation controls, HPA-aware sizing and observability (2026-12-10)
 
 ### Upgrade notes
 

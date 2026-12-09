@@ -23,7 +23,7 @@ jobs:
       - name: Lint (ruff — correctness rules, config in pyproject.toml)
         run: ruff check src/ tools/ main.py tests/
 
-      # The canonical suite (~1,200 fail-first asserts incl. helm render
+      # The canonical suite (~3,100 fail-first asserts incl. helm render
       # checks against charts/kube-resource-updater). pytest is a thin
       # alias around the same script — running both would be redundant.
       - name: QA suite

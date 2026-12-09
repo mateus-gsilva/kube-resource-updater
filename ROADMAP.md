@@ -17,7 +17,7 @@ None open.
 | | Item |
 |---|---|
 | 🟢 | **GitHub assignees.** The `GitHubProvider` accepts `mr.assignees` but does not yet apply them (needs a PATCH to the Issues API); reviewer requests work. GitLab applies assignees, reviewers, and labels. TODO in `src/git_provider.py`. |
-| 🔴 | **Integration test suite.** The offline QA suite (~1,500 asserts) is comprehensive at the unit/render layer, but cluster-based integration tests (real apiserver + webhook + kubelet sequencing, failure injection, scale, upgrade path) are not yet automated. |
+| 🔴 | **Integration test suite.** The offline QA suite (~3,100 asserts) is comprehensive at the unit/render layer, but cluster-based integration tests (real apiserver + webhook + kubelet sequencing, failure injection, scale, upgrade path) are not yet automated. |
 
 ## Planned features
 

@@ -96,8 +96,8 @@ The `common` subchart is vendored and committed under
 with no `helm dependency build` and no registry access for it. Keep that archive in git.
 The chart assumes no GitOps engine; the three paths below differ only in who runs it.
 
-> The examples use `config.includeNamespaces`, which needs chart **>= 0.3.0** (the next
-> release; 0.2.0 does not have it). Pin the newest release tag you use.
+> The examples use `config.includeNamespaces`, which needs chart **>= 0.3.0** (0.2.0 does
+> not have it). Pin the newest release tag you use.
 
 ### Argo CD
 
@@ -280,7 +280,7 @@ EOF
 # Dry-run sync against the live cluster (no git writes); uses your kubeconfig
 CONFIG_FILE=./config.yaml DRY_RUN=true python3 main.py sync
 
-# QA: ~1,500 unit assertions across all features
+# QA: ~3,100 unit assertions across all features (needs `pip install -r requirements.txt`)
 python3 tools/qa_params.py
 ```
 

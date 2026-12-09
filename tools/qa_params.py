@@ -14683,7 +14683,7 @@ def section_release_docs_consistency() -> None:
 
     cl = open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8").read()
     unreleased = cl.split("## 0.2.0")[0]
-    _check("[upgrade] Unreleased opens with an Upgrade note",
+    _check("[upgrade] the 0.3.0 entry opens with an Upgrade note",
            "Upgrade note" in unreleased[:1500], True)
     _check("[upgrade] names the opt-out (crds.install: false)", "crds.install: false" in unreleased, True)
     _check("[upgrade] gives the adoption commands (annotate + label, Helm ownership)",
@@ -16649,7 +16649,6 @@ def section_integration_hpa_pipeline() -> None:
     # the sync discovers autoscalers only in the namespaces its policy selects
     import argparse as _argparse
     import main as _main
-    from types import SimpleNamespace as _Ns
     from src.discovery import list_enabled_namespaces as _real_list
     from src.workload import WorkloadRecommendation as _WRec
     cfg = _base_config()
@@ -16660,8 +16659,6 @@ def section_integration_hpa_pipeline() -> None:
     cfg.release_namespace = "kru"
     cfg.resource.hpa_mode = "adjust"
     fake_core = MagicMock()
-    fake_core.list_namespace.return_value = MagicMock(items=[
-        MagicMock(metadata=MagicMock(name_=None)) for _ in ()])
     namespaces = []
     for name in ("acme", "globex", "kru"):
         meta = MagicMock()
