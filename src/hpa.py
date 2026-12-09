@@ -527,7 +527,13 @@ def _anchor_verdict(anch, src: int, p0: int, scope, unsized: int) -> "str | None
     if anch["src"] != src:
         return "src"
     sp = anch["sp"]
-    if not (0 < sp < _SANE_CAP and _SANE_LOW * p0 * src <= sp <= _SANE_HIGH * p0 * src):
+    # The scale point legitimately sits between request x (the autoscaler's own target) and
+    # request x (the last target the tool asked for, `set`): the tool moves the target on
+    # purpose (a bound, a lower request), so the window is taken over both, or the tool's own
+    # moves would walk the anchor out of it and reset the target it had set.
+    ts = [src] + ([anch["set"]] if anch.get("set") else [])
+    lo_t, hi_t = min(ts), max(ts)
+    if not (0 < sp < _SANE_CAP and _SANE_LOW * p0 * lo_t <= sp <= _SANE_HIGH * p0 * hi_t):
         return "sanity"
     if anch.get("names") is not None and (
             list(anch["names"]) != list(scope) or anch.get("fixed") != unsized):

@@ -118,7 +118,23 @@ def mk_autoscaler(r):
                         target_name="web", metrics=ms, min_replicas=mn, max_replicas=mx,
                         current_replicas=r.choice([mn, 3, 3]), api_version="autoscaling/v2")
 
+class _Capture(logging.Handler):
+    """Collects the messages of one sync (every logger), silently."""
+
+    def __init__(self):
+        super().__init__(logging.INFO)
+        self.messages: list[str] = []
+
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+
+
+_capture = _Capture()
+_TRIGGERS = (("src", "was changed from"), ("sanity", "not within"), ("composition", "container composition changed"))
+
+
 def run_sync(cfg, conts, prom, state, events, autoscalers, pod_requests, now, failed=()):
+    _capture.messages = []
     rec = WorkloadRecommendation(name="web", namespace="ns", target_kind="Deployment", target_name="web",
                                  containers=copy.deepcopy(conts), annotations={})
     rec.skip_containers = []
@@ -256,6 +272,28 @@ def describe(cfg, conts, prom, events, asc):
             "hpa": asc and (asc.metrics, asc.min_replicas, asc.max_replicas)}
 
 
+def one(seed, nsyncs=3, settle_syncs=6):
+    """Run one world with the pipeline's INFO log captured silently (the re-anchor triggers are
+    asserted on it), whatever logging configuration the caller had."""
+    root = logging.getLogger()
+    saved, disabled = (root.handlers[:], root.level), logging.root.manager.disable
+    logging.disable(logging.NOTSET)
+    root.handlers, root.level = [_capture], logging.INFO
+    try:
+        return _one(seed, nsyncs, settle_syncs)
+    finally:
+        root.handlers, root.level = saved
+        logging.disable(disabled)
+
+
+def _anchor_sps(e) -> dict | None:
+    """`{metric: scale point}` of the entry's anchor annotation (None without one)."""
+    raw = (e.hpa_annotations or {}).get("kube-resource-updater.io/hpa-anchor")
+    if not raw:
+        return None
+    return {k: v["sp"] for k, v in (json.loads(raw).get("m") or {}).items()}
+
+
 def _bounds_conflict(cfg) -> bool:
     """A min* above its max* of the same dimension: the workload is skipped (bounds_conflict)."""
     rc = cfg.resource
@@ -264,7 +302,7 @@ def _bounds_conflict(cfg) -> bool:
     return any(lo and hi and lo > hi for lo, hi in pairs)
 
 
-def one(seed, nsyncs=3, settle_syncs=6):
+def _one(seed, nsyncs=3, settle_syncs=6):
     """Run one world; returns a list of (kind, detail) failures (empty = clean)."""
     r = random.Random(seed)
     cfg = rand_cfg(r)
@@ -288,6 +326,7 @@ def one(seed, nsyncs=3, settle_syncs=6):
     # run longer and must have settled (two consecutive syncs agree) by the last one.
     nsyncs = settle_syncs if (asc and stable_inputs) else nsyncs
     state, hist, fails = None, [], []
+    prev_sps = None
     k = -1
     while k + 1 < nsyncs:
         k += 1
@@ -312,7 +351,22 @@ def one(seed, nsyncs=3, settle_syncs=6):
             hist.append(None)
             continue
         hist.append(norm(e))
+        sps = _anchor_sps(e)
+        if (len(hist) >= 3 and hist[-2] is not None and hist[-2][0] == hist[-1][0] and sps != prev_sps
+                and prev_sps is not None):
+            # Sizing unchanged but the scale-point anchor moved: only a documented re-anchor
+            # trigger may do that, and it must be logged naming the trigger.
+            hit = [name for name, phrase in _TRIGGERS if any(phrase in m_ for m_ in _capture.messages)]
+            if not hit:
+                v_anchor = ("anchor re-anchored without a logged trigger", prev_sps, sps)
+            else:
+                v_anchor = None
+        else:
+            v_anchor = None
+        prev_sps = sps
         v = _viol(cfg, conts, e)
+        if v_anchor:
+            v.append(v_anchor)
         if state:
             v += _viol_vs_live(cfg, e, state["containers"], events)
             # a workload the deadband holds keeps its live requests
@@ -368,6 +422,7 @@ _CLASSES = (
     ("maxChangePercent", "maxChangePercent respected, the HPA step included"),
     ("held by the thresholds", "a workload the deadband holds keeps its live requests"),
     ("not idempotent", "identical inputs give an identical CR on sync 3 as on sync 2"),
+    ("re-anchored without a logged trigger", "the anchor moves with unchanged sizing only on a logged re-anchor trigger"),
 )
 
 
@@ -506,13 +561,18 @@ def regressions(check) -> None:
                        (22337, "sizing settles within 5 syncs"), (23669, "sizing settles within 5 syncs"),
                        (74750, "sizing settles within 5 syncs"),
                        # annotations / autoscaler section may change only while the sizing does
-                       (28102, "the autoscaler target moves only with the sizing")):
+                       (28102, "the autoscaler target moves only with the sizing"),
+                       # the tool's own target move (90 over the autoscaler's 70) walked the anchor out of the
+                       # sanity window and reset the target while the requests did not change
+                       (155731, "the anchor survives the tool's own target move")):
         check(f"[repro seed {seed}] {what}", [f[0] for f in one(seed) if f[0] != "world"], [])
 
 
 def run(seeds: int = SEEDS) -> int:
     """Run the seeded fuzz; prints one PASS/FAIL line per invariant; returns the failure count."""
-    logging.disable(logging.CRITICAL)
+    root = logging.getLogger()
+    saved = (root.handlers[:], root.level)
+    root.handlers, root.level = [_capture], logging.INFO
     bad: dict[str, list] = collections.defaultdict(list)
     try:
         for seed in range(seeds):
@@ -525,7 +585,7 @@ def run(seeds: int = SEEDS) -> int:
                 else:
                     bad[_classify(f[0])].append((seed, f[1:]))
     finally:
-        logging.disable(logging.NOTSET)
+        root.handlers, root.level = saved
     failures = 0
     print()
     print("=" * 80)
@@ -551,17 +611,17 @@ def run(seeds: int = SEEDS) -> int:
         print(f"  [{_PASS if ok else _FAIL}] {label}")
         if not ok:
             print(f"      expected: {expected!r}\n      got:      {got!r}")
-    logging.disable(logging.CRITICAL)
+    root.handlers, root.level = [_capture], logging.INFO
     try:
         regressions(check)
     finally:
-        logging.disable(logging.NOTSET)
+        root.handlers, root.level = saved
     return failures
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 2:
-        logging.disable(logging.CRITICAL)
+        logging.getLogger().handlers, logging.getLogger().level = [_capture], logging.INFO
         print(json.dumps(one(int(sys.argv[1])), indent=1, default=str)[:6000])
     else:
         sys.exit(1 if run() else 0)
