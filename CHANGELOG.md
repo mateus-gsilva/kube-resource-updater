@@ -31,6 +31,16 @@ ignored with a warning in annotations.
 `""`.** Empty means "the goal's value, else `0.90`" — the effective default is
 unchanged; values files that set a percentile keep it.
 
+**Fixed:**
+
+- `max*` ceilings were not re-applied to values kept from the live CR. growOnly
+  keeping an old value, a cooldown, or a sample-quality hold could write a
+  request/limit above a `maxCpu*` / `maxMemory*` ceiling lowered since (e.g.
+  live `limits.cpu: 400m` stayed at `400m` under `maxCpuLimitM: 300`). The
+  final bounds pass now clamps to the ceilings, lowers a request above a
+  clamped limit so `limits >= requests` holds, then applies the `min*` floors,
+  which still win.
+
 ---
 
 ## 0.2.0 — Direct write-back and change guardrails (2026-10-15)

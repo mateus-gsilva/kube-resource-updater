@@ -743,7 +743,12 @@ Modes apply independently to each container, request and limit dimension.
 4. apply_grow_shrink(old_res)  — operator POLICY clamp vs apiserver-source CR
    (the value wanted for step 7 is taken here, before the cap)
 4b. maxChangePercent           — per-sync step cap; OOM memory growth exempt
-5. enforce_floors              — hard INVARIANTS always win (min*)
+5. ceilings, then floors       — hard INVARIANTS always win (max*, then min*);
+                                 values kept from the live CR are clamped to a
+                                 lowered ceiling too, a limit ceiling below the
+                                 request lowers the request, and floors run
+                                 last (a min* floor above the other
+                                 dimension's max* raises the limit to it)
 5b. emitCpuLimits=false        — drop limits.cpu
 6. OOM suppression detection   — floor/history only for bumps that survived
 7. apply thresholds (workload) — no container's wanted change reaches the

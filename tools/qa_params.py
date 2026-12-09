@@ -116,6 +116,7 @@ Run:
 #   section_gitops_unreadable_live_state          gitops — unreadable live CRs leave that namespace's file untouched
 #   section_apply_thresholds                      Apply thresholds — unit AND percent deadband per resource
 #   section_goal_presets                          Goal presets — cpuGoal / memGoal precedence
+#   section_ceilings_on_kept_values               Ceilings re-applied to values kept from the live CR
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13184,6 +13185,101 @@ def section_goal_presets() -> None:
                                     "minMemoryChangeMi", "minMemoryChangePercent")), True)
 
 
+def section_ceilings_on_kept_values() -> None:
+    """`max*` ceilings re-applied to values kept from the live CR.
+
+    growOnly, cooldown and sample-quality holds carry live-CR values past
+    step 1 (where ceilings were applied). Step 5 must lower them to a ceiling
+    lowered since, keep `limits >= requests` by lowering the request to a
+    clamped limit, and still let `min*` floors win last (floors are
+    unconditional; a floor above a ceiling of the other dimension raises the
+    limit back to the floored request).
+    """
+    _section("Ceilings re-applied to values kept from the live CR")
+
+    import datetime as _dt
+    from types import SimpleNamespace
+    from src.health import HoldVerdict
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback_webhook import LAST_CHANGED_ANNOTATION, _build_containers_payload
+
+    M = 1024 * 1024
+    prom = SimpleNamespace(cpu_request_m=100, memory_request_bytes=1024 * M,
+                           cpu_limit_m=200, memory_limit_bytes=2048 * M)
+
+    def _live(req_cpu="100m", lim_cpu="400m", req_mem="1Gi", lim_mem="2Gi", anns=None):
+        return {"annotations": dict(anns or {}),
+                "containers": {"app": {"requests": {"cpu": req_cpu, "memory": req_mem},
+                                       "limits": {"cpu": lim_cpu, "memory": lim_mem}}}}
+
+    def _build(cfg, state, held=False):
+        rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                    containers=[_CRec(container_name="app")])
+        verdict = HoldVerdict(True, "crash-loop", "held for test") if held else None
+        gate = (patch("src.writeback_webhook.assess_container", return_value=verdict)
+                if held else _no_health_gate())
+        with gate, patch("src.writeback_webhook._query_prom_values", return_value=prom):
+            payload, _a, _h = _build_containers_payload(
+                rec, cfg, oom_state=state, oom_events={}, oom_eligible=True,
+                health_gate_enabled=held,
+            )
+        return payload[0] if payload else {}
+
+    def _cfg(**rc_attrs):
+        cfg = _base_config()
+        cfg.prometheus_url = "http://prom:9090"
+        for k, v in rc_attrs.items():
+            setattr(cfg.resource, k, v)
+        return cfg
+
+    # growOnly repro: live limit 400m, ceiling lowered to 300m.
+    cfg = _cfg(max_cpu_limit_m=300)
+    cfg.grow_only = True
+    out = _build(cfg, _live())
+    _check("[growOnly] kept live limit clamped to the lowered maxCpuLimitM",
+           out["limits"]["cpu"], "300m")
+    cfg = _cfg(max_memory_request_mi=512)
+    cfg.grow_only = True
+    out = _build(cfg, _live())
+    _check("[growOnly] kept live memory request clamped to maxMemoryRequestMi",
+           out["requests"]["memory"], "512Mi")
+
+    # Cooldown: live values kept, ceiling still wins.
+    now = _dt.datetime(2026, 12, 9, 12, 0, 0, tzinfo=_dt.timezone.utc)
+    recent = {LAST_CHANGED_ANNOTATION: "2026-12-09T11:00:00Z"}
+    with patch("src.writeback_webhook._utcnow", return_value=now):
+        out = _build(_cfg(cooldown_hours=24, max_cpu_limit_m=300), _live(anns=recent))
+    _check("[cooldown] kept live limit clamped to the lowered maxCpuLimitM",
+           out["limits"]["cpu"], "300m")
+
+    # Sample-quality hold: preserved values, ceiling still wins.
+    out = _build(_cfg(max_memory_limit_mi=1536), _live(), held=True)
+    _check("[health-hold] preserved memory limit clamped to maxMemoryLimitMi",
+           out["limits"]["memory"], "1536Mi")
+
+    # Limit ceiling below the kept request → request lowered too.
+    cfg = _cfg(max_cpu_limit_m=300)
+    cfg.grow_only = True
+    out = _build(cfg, _live(req_cpu="350m", lim_cpu="400m"))
+    _check("[lim>=req] limit ceiling under the kept request lowers the request too",
+           (out["requests"]["cpu"], out["limits"]["cpu"]), ("300m", "300m"))
+
+    # Floor vs ceiling of the other dimension: floors win (applied last).
+    cfg = _cfg(max_cpu_limit_m=300, min_cpu_request_m=350)
+    cfg.grow_only = True
+    out = _build(cfg, _live(req_cpu="350m", lim_cpu="400m"))
+    _check("[floor-vs-ceiling] minCpuRequestM above maxCpuLimitM: the floor wins, "
+           "limit raised to the floored request",
+           (out["requests"]["cpu"], out["limits"]["cpu"]), ("350m", "350m"))
+
+    # Kept values already inside the bounds are untouched.
+    cfg = _cfg(max_cpu_limit_m=1000)
+    cfg.grow_only = True
+    out = _build(cfg, _live())
+    _check("[no-op] kept values inside the ceilings unchanged",
+           (out["requests"]["cpu"], out["limits"]["cpu"]), ("100m", "400m"))
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -13558,6 +13654,7 @@ def main() -> int:
     section_gitops_unreadable_live_state()
     section_apply_thresholds()
     section_goal_presets()
+    section_ceilings_on_kept_values()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

@@ -1254,7 +1254,8 @@ def _build_containers_payload(
         # 3. Sticky OOM floor from prior bumps.
         # 4. grow/shrink vs apiserver-source old_res.
         # 4b. Per-sync change cap (maxChangePercent).
-        # 5. Final floors/ceilings pass (hard invariants always win over policy).
+        # 5. Final ceilings then floors pass (hard invariants always win over
+        #    policy; floors last).
         # 5b. CPU-limit emission policy.
         # 6. Detect "bump was reverted by policy": don't update oom_floor
         #    annotation, advance last_event for dedupe, log clear warning.
@@ -1385,10 +1386,16 @@ def _build_containers_payload(
                         rc.max_change_percent, _res_brief(res_pre_cap), _res_brief(res),
                     )
 
-        # ── (5) Final floors/ceilings pass ─────────────────────────────────
-        # Hard invariants always win. If grow/shrink kept a value below the
-        # floor or above the ceiling, this clamps it back into bounds.
-        res = _enforce_floors(res, bounds)
+        # ── (5) Final ceilings + floors pass ───────────────────────────────
+        # Hard invariants always win. Step 1 applied the bounds to the
+        # Prometheus values only; values carried over from the live CR
+        # (growOnly/shrinkOnly, cooldown, sample-quality hold) never passed
+        # them, so a ceiling lowered since is re-applied here first, then the
+        # floors. Floors run last and win: a min* floor above a max* ceiling
+        # of the other dimension (minCpuRequestM > maxCpuLimitM) raises the
+        # limit back to the floored request. Same-dimension min > max is
+        # rejected earlier (workload skipped).
+        res = _enforce_floors(_clamp_to_ceilings(res, bounds), bounds)
 
         # ── (5b) CPU-limit emission policy ────────────────────────────────
         # Applied last so no earlier step (Prometheus, cold-start synthesis,
@@ -1825,9 +1832,9 @@ def _apply_threshold_reason(
 def _clamp_to_ceilings(res: dict, bounds: ResourceBounds) -> dict:
     """Lower every request/limit above its configured maximum (0 = unset).
 
-    Restores `limits >= requests` afterwards (a lowered request ceiling never
-    pushes a limit up past its own ceiling: the limit only rises to the
-    already-clamped request).
+    Restores `limits >= requests` afterwards by LOWERING the request to a
+    clamped limit, so the result never exceeds any ceiling. Floors are the
+    caller's next step (`_enforce_floors`) and win over this.
     """
     out = {s: dict(res.get(s) or {}) for s in ("requests", "limits") if res.get(s) is not None}
     for (section, key), attr in _MAX_BOUND_ATTR.items():
@@ -1843,7 +1850,7 @@ def _clamp_to_ceilings(res: dict, bounds: ResourceBounds) -> dict:
         req = (out.get("requests") or {}).get(key)
         lim = (out.get("limits") or {}).get(key)
         if req and lim and parse(lim) < parse(req):
-            out["limits"][key] = req
+            out["requests"][key] = lim
     return out
 
 
