@@ -117,6 +117,7 @@ Run:
 #   section_prometheus_auth_headers                Prometheus — request headers, auth, empty-tenant guard
 #   section_webhook_tls_existing_secret            Webhook TLS — existingSecret mode (chart render + reconciler no-op + reload)
 #   section_limit_policy                           limitPolicy — compute | raiseLimitsIfNeeded | keepLimits
+#   section_review_fix_1_ratio_and_workload_isolation  Review fix 1 — limitRaiseRatio hardening + per-workload error isolation
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13627,6 +13628,113 @@ def section_limit_policy() -> None:
         _check("[chart] values.yaml documents @param config.limitPolicy", "@param config.limitPolicy " in _vals, True)
 
 
+def _run_cmd_sync(cfg, *, write_back=None, preflight=0):
+    """Drive main.cmd_sync end to end against fakes; returns (rc, write-back kwargs)."""
+    import argparse as _ap
+    import main as _main
+    from types import SimpleNamespace as _NsT
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                containers=[_CRec(container_name="app")])
+    captured: dict = {}
+    with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=preflight) as pf, \
+         patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns", annotations={})]), \
+         patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
+         patch("src.writeback_webhook.fetch_oom_state", return_value={}), \
+         patch("src.writeback_webhook.detect_oom_events", return_value={}), \
+         patch("main.write_back_webhook_all",
+               side_effect=write_back or (lambda **kw: captured.update(kw))):
+        mock_cfg_cls.load.return_value = cfg
+        rc = _main.cmd_sync(_ap.Namespace(mr=None))
+    return rc, captured, pf
+
+
+def _direct_cfg():
+    c = _base_config()
+    c.create_mr = False
+    c.writeback_mode = "direct"
+    c.prometheus_url = "http://prom:9090"
+    return c
+
+
+def section_review_fix_1_ratio_and_workload_isolation() -> None:
+    """Review fix 1: a hostile limitRaiseRatio cannot crash the sync, and any
+    single workload's failure is isolated (logged, skipped, counted)."""
+    _section("Review fix 1 — limitRaiseRatio hardening + per-workload error isolation")
+
+    from types import SimpleNamespace
+    from src.limit_policy import apply_limit_policy
+    from src.overrides import parse_annotations
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback import ResourceBounds
+    import src.writeback_webhook as _wb
+
+    P = "kube-resource-updater."
+    for bad in ("nan", "inf", "-inf", "1e9", "0.5", "-1", "abc", "11"):
+        _check(f"[ratio-annotation] {bad!r} rejected (warn + ignore)",
+               parse_annotations({P + "limitRaiseRatio": bad}, scope="workload"), {})
+    _check("[ratio-annotation] 1.5 accepted",
+           parse_annotations({P + "limitRaiseRatio": "1.5"}, scope="workload"), {"limitRaiseRatio": 1.5})
+
+    M = 1024 * 1024
+    for ratio, want in ((float("nan"), "300Mi"), (float("inf"), "3000Mi"), (1e9, "3000Mi"), (0.1, "300Mi")):
+        try:
+            out, _p, _n = apply_limit_policy(
+                {"requests": {"memory": "300Mi"}}, cpu_policy="compute", memory_policy="raiseLimitsIfNeeded",
+                raise_ratio=ratio, live=None, template={"limits": {"memory": "256Mi"}}, bounds=ResourceBounds())
+            got = out["limits"]["memory"]
+        except Exception as exc:  # noqa: BLE001
+            got = f"raised {type(exc).__name__}"
+        _check(f"[ratio-clamp] apply_limit_policy(ratio={ratio}) stays finite and sane", got, want)
+
+    # ── per-workload isolation ───────────────────────────────────────────
+    def _rec(name):
+        return _WRec(name=name, namespace="ns", target_kind="Deployment", target_name=name,
+                     containers=[_CRec(container_name="app")])
+    cfg = _base_config()
+    cfg.prometheus_url = "http://prom:9090"
+    real = _wb._build_containers_payload
+
+    def _flaky(rec, *a, **kw):
+        if rec.target_name == "boom":
+            raise ValueError("synthetic failure")
+        return [{"name": "app", "requests": {"cpu": "10m"}}], {}, {}
+    _wb.reset_workload_build_errors()
+    with patch("src.writeback_webhook._build_containers_payload", side_effect=_flaky):
+        entries, _held = _wb._build_entries([(_rec("boom"), cfg), (_rec("fine"), cfg)])
+    by_name = {e.cr_name: e for e in entries}
+    _check("[isolation] the healthy workload still gets its entry", "fine" in by_name and not by_name["fine"].dry_run, True)
+    _check("[isolation] the failing workload yields a placeholder that preserves its committed CR",
+           ("boom" in by_name, by_name.get("boom") and by_name["boom"].dry_run), (True, True))
+    _check("[isolation] the failure is counted", _wb.workload_build_errors(), [("ns", "boom")])
+    del real
+
+    # a real hostile config value through the real builder: no exception escapes
+    hostile = _base_config()
+    hostile.prometheus_url = "http://prom:9090"
+    hostile.resource.limit_policy = "raiseLimitsIfNeeded"
+    hostile.resource.limit_raise_ratio = float("nan")
+    r2 = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+               containers=[_CRec(container_name="app",
+                                 template_resources={"limits": {"memory": "256Mi"}})])
+    prom = SimpleNamespace(cpu_request_m=200, memory_request_bytes=512 * M, cpu_limit_m=800, memory_limit_bytes=1024 * M)
+    _wb.reset_workload_build_errors()
+    with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", return_value=prom):
+        entries, _h = _wb._build_entries([(r2, hostile)])
+    _check("[isolation] NaN ratio reaching the builder no longer aborts (clamped)",
+           (len(entries), _wb.workload_build_errors()), (1, []))
+
+    # ── cmd_sync: errors → exit 1 but the run completes ──────────────────
+    def _wb_with_error(**kw):
+        _wb._WORKLOAD_BUILD_ERRORS.append(("ns", "api"))
+        return [("https://x/pull/1", ["ns"])]
+    rc, _cap, _pf = _run_cmd_sync(_direct_cfg(), write_back=_wb_with_error)
+    _check("[isolation] a workload error makes the sync exit 1 after finishing the run", rc, 1)
+    rc, _cap, _pf = _run_cmd_sync(_direct_cfg(), write_back=lambda **kw: [("https://x/pull/1", ["ns"])])
+    _check("[isolation] a clean run still exits 0", rc, 0)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -14002,6 +14110,7 @@ def main() -> int:
     section_prometheus_auth_headers()
     section_webhook_tls_existing_secret()
     section_limit_policy()
+    section_review_fix_1_ratio_and_workload_isolation()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

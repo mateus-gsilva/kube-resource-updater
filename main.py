@@ -516,6 +516,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
             installation_id=cfg.git_installation_id,
             app_private_key=cfg.git_app_private_key,
         )
+        from src.writeback_webhook import reset_workload_build_errors
+        reset_workload_build_errors()
         try:
             results = write_back_webhook_all(
                 workloads_with_configs=pairs,
@@ -549,8 +551,14 @@ def cmd_sync(args: argparse.Namespace) -> int:
                        "nothing was pushed", exc.returncode)
             return 1
 
+    from src.writeback_webhook import workload_build_errors
+    n_errors = len(workload_build_errors())
+    if n_errors:
+        _log.error("[sync] %d workload(s) failed to compute and were skipped this sync "
+                   "(see the [workload-error] lines); exiting non-zero", n_errors)
+    exit_code = 1 if n_errors else 0
     if not results:
-        return 0
+        return exit_code
 
     with _log_module.phase_ctx("result"):
         # Subtitle reflects how many MR/push tuples the writeback returned.
@@ -577,7 +585,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 _log.info("")
             _log.info("%s: %s", label, url, extra={"result_type": label.lower(), "result_url": url})
             _log.info("-> namespaces: %s", ", ".join(namespaces))
-    return 0
+    return exit_code
 
 
 def cmd_webhook(args: argparse.Namespace) -> int:

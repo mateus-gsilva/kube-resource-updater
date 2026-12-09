@@ -34,6 +34,19 @@ RAISE = "raiseLimitsIfNeeded"
 KEEP = "keepLimits"
 
 _MIB = 1 << 20
+MIN_RAISE_RATIO = 1.0
+MAX_RAISE_RATIO = 10.0
+
+
+def _safe_ratio(ratio) -> float:
+    """Finite ratio inside [1, 10]; NaN/inf/garbage fall back to 1.0."""
+    try:
+        r = float(ratio)
+    except (TypeError, ValueError):
+        return MIN_RAISE_RATIO
+    if r != r or r in (float("inf"), float("-inf")):
+        return MIN_RAISE_RATIO if r != r else (MAX_RAISE_RATIO if r > 0 else MIN_RAISE_RATIO)
+    return min(max(r, MIN_RAISE_RATIO), MAX_RAISE_RATIO)
 
 
 def _parser(key: str):
@@ -71,6 +84,7 @@ def apply_limit_policy(
     bump. `passthrough` holds the resources whose final limit equals the
     template's own value. `notes` are human-readable lines for the log.
     """
+    raise_ratio = _safe_ratio(raise_ratio)
     out = {
         "requests": dict((res or {}).get("requests") or {}),
         "limits": dict((res or {}).get("limits") or {}),

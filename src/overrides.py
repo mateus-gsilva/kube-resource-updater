@@ -143,6 +143,17 @@ def _parse_str(s: str) -> str:
     return s
 
 
+def _parse_raise_ratio(s: str) -> float:
+    """`limitRaiseRatio`: finite and within [1, 10]; anything else is dropped
+    by the caller (warning), so a typo cannot produce absurd limits or crash
+    the sync."""
+    import math
+    val = float(s)
+    if not math.isfinite(val) or not (1.0 <= val <= 10.0):
+        raise ValueError(f"expected a number between 1.0 and 10.0, got {s!r}")
+    return val
+
+
 def _parse_limit_policy(s: str) -> str:
     """Canonical limit-policy name; raises on anything unknown (caller drops
     the annotation with a warning, so the inherited policy stays in force)."""
@@ -218,7 +229,7 @@ _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
     "limitPolicy":           ("resource", "limit_policy",            _parse_limit_policy),
     "cpuLimitPolicy":        ("resource", "cpu_limit_policy",        _parse_limit_policy),
     "memoryLimitPolicy":     ("resource", "memory_limit_policy",     _parse_limit_policy),
-    "limitRaiseRatio":       ("resource", "limit_raise_ratio",       _parse_float),
+    "limitRaiseRatio":       ("resource", "limit_raise_ratio",       _parse_raise_ratio),
 }
 
 # Public set of key names callers can introspect (e.g. for a `--list-keys`

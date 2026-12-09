@@ -179,6 +179,19 @@ _MR_DESCRIPTION_TRUNCATION_FOOTER_FMT = (
 _MR_DESCRIPTION_TRUNCATION_FOOTER = _MR_DESCRIPTION_TRUNCATION_FOOTER_FMT.format(n=0)
 
 
+# Workloads whose payload could not be built this sync (any exception). One
+# bad workload is logged, skipped and counted; it never aborts the run.
+_WORKLOAD_BUILD_ERRORS: list[tuple[str, str]] = []
+
+
+def workload_build_errors() -> list[tuple[str, str]]:
+    return list(_WORKLOAD_BUILD_ERRORS)
+
+
+def reset_workload_build_errors() -> None:
+    _WORKLOAD_BUILD_ERRORS.clear()
+
+
 @dataclass
 class WebhookEntry:
     """One workload's pending CR write — bundle of metadata + computed resources."""
@@ -301,6 +314,7 @@ def write_back_webhook_all(
     # can tell "no value" from "query failed".
     from src.prometheus import query_error_namespaces, reset_query_errors
     reset_query_errors()
+    reset_workload_build_errors()
     entries, held_report = _build_entries(
         workloads_with_configs,
         oom_state_lookup=oom_state_lookup,
@@ -505,15 +519,36 @@ def _build_entries(
         floor_enabled = floor_enabled_lookup.get(wl_key, True)
         floor_reset = floor_reset_lookup.get(wl_key, False)
 
-        containers_payload, oom_annotations, held = _build_containers_payload(
-            rec, cfg,
-            oom_state=oom_state,
-            oom_events=wl_events,
-            oom_eligible=eligible,
-            oom_floor_enabled=floor_enabled,
-            oom_floor_reset=floor_reset,
-            health_gate_enabled=gate_lookup.get(wl_key, True),
-        )
+        try:
+            containers_payload, oom_annotations, held = _build_containers_payload(
+                rec, cfg,
+                oom_state=oom_state,
+                oom_events=wl_events,
+                oom_eligible=eligible,
+                oom_floor_enabled=floor_enabled,
+                oom_floor_reset=floor_reset,
+                health_gate_enabled=gate_lookup.get(wl_key, True),
+            )
+        except Exception as exc:  # noqa: BLE001 — isolate one workload from the run
+            _log.error(
+                "[workload-error] %s/%s: could not compute its ResourceOverride (%s: %s) — "
+                "skipped this sync; its committed CR is left as it is",
+                rec.namespace, rec.target_name, type(exc).__name__, exc,
+                extra={"namespace": rec.namespace, "workload": rec.target_name, "status": "error"},
+            )
+            _WORKLOAD_BUILD_ERRORS.append(wl_key)
+            # A dry-run placeholder: carried forward as-is by the write-back
+            # (gitops keeps the committed doc, direct mode applies nothing),
+            # so a failure never reads as "workload gone".
+            try:
+                selector = _derive_selector(rec)
+            except Exception:  # noqa: BLE001
+                selector = {}
+            out.append(WebhookEntry(
+                namespace=rec.namespace, cr_name=cr_name, selector_labels=selector,
+                containers=[], create_mr=cfg.create_mr, dry_run=True,
+            ))
+            continue
         held_report.extend(
             HeldContainer(rec.namespace, rec.target_name, container, reason)
             for container, reason in sorted(held.items())
