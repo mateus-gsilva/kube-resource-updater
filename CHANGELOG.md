@@ -40,6 +40,13 @@ reaches those verbs in the code (the chart-level flag also overrides a namespace
 workload `dryRun: "false"` annotation), now pinned by a mock-client test. Set
 `dryRun: false` and upgrade to go live.
 
+**Docs — install from Git.** README section "Install from Git": Argo CD
+(multi-source `Application` with a `$values` file ref), Flux (`GitRepository` +
+`HelmRelease`) and plain `helm install` from a checkout, all pinned to a release
+tag. The vendored `common` subchart is committed, so a fresh clone renders with no
+`helm dependency build`; a QA check pins that (tracked, not ignored, matches
+`Chart.lock`, renders from tracked files only).
+
 ---
 
 ## 0.2.0 — Direct write-back and change guardrails (2026-10-15)

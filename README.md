@@ -85,6 +85,134 @@ Prefer config over annotations? List namespaces (exact names or `*` / `?` globs)
 > and a fully-annotated opt-in `Namespace` example covering the per-namespace
 > + per-workload override knobs.
 
+## Install from Git
+
+The chart installs straight from this repository, no registry needed: pin a release
+tag (`v<version>`, e.g. `v0.2.0`) and point your tool at `charts/kube-resource-updater`.
+The `common` subchart is vendored and committed under
+`charts/kube-resource-updater/charts/` (locked in `Chart.lock`), so a fresh clone renders
+with no `helm dependency build` and no registry access for it. Keep that archive in git.
+The chart assumes no GitOps engine; the three paths below differ only in who runs it.
+
+### Argo CD
+
+Multi-source `Application`: the chart from this repository at a release tag, plus your own
+gitops repository supplying the values file (`ref: values`).
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: kube-resource-updater
+  namespace: argocd
+spec:
+  project: default
+  sources:
+    - repoURL: https://github.com/mateus-gsilva/kube-resource-updater.git
+      targetRevision: v0.2.0            # a release tag: v<version>
+      path: charts/kube-resource-updater
+      helm:
+        releaseName: kube-resource-updater
+        valueFiles:
+          - $values/clusters/prod/kube-resource-updater/values.yaml
+    - repoURL: https://git.example.com/acme/gitops.git
+      targetRevision: main
+      ref: values                       # exposes this repo as $values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: kube-resource-updater
+  # The webhook's in-process cert reconciler writes the caBundle at runtime.
+  ignoreDifferences:
+    - group: admissionregistration.k8s.io
+      kind: MutatingWebhookConfiguration
+      jqPathExpressions: [".webhooks[]?.clientConfig.caBundle"]
+    - group: admissionregistration.k8s.io
+      kind: ValidatingWebhookConfiguration
+      jqPathExpressions: [".webhooks[]?.clientConfig.caBundle"]
+  syncPolicy:
+    automated: { prune: true, selfHeal: true }
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
+```
+
+`clusters/prod/kube-resource-updater/values.yaml` in `acme/gitops` holds the chart values, for example:
+
+```yaml
+config:
+  prometheusUrl: http://prometheus.monitoring.svc:9090
+  includeNamespaces: [my-app]
+  crWriteback:
+    repoUrl: https://git.example.com/acme/gitops.git
+    path: manifests/kube-resource-updater
+git:
+  existingSecret: kube-resource-updater-git      # key: token
+```
+
+With `config.writebackMode: direct` do not let this Application manage the `ResourceOverride`
+CRs themselves (see the Argo CD note under [Write-back modes](#write-back-modes)).
+
+### Flux
+
+A `GitRepository` for this repository and a `HelmRelease` that builds the chart from it:
+
+```yaml
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: kube-resource-updater
+  namespace: flux-system
+spec:
+  interval: 30m
+  url: https://github.com/mateus-gsilva/kube-resource-updater.git
+  ref:
+    tag: v0.2.0                         # a release tag: v<version>
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: kube-resource-updater
+  namespace: flux-system
+spec:
+  interval: 30m
+  releaseName: kube-resource-updater
+  targetNamespace: kube-resource-updater
+  install:
+    createNamespace: true
+  chart:
+    spec:
+      chart: ./charts/kube-resource-updater
+      sourceRef:
+        kind: GitRepository
+        name: kube-resource-updater
+  values:
+    config:
+      prometheusUrl: http://prometheus.monitoring.svc:9090
+      includeNamespaces: [my-app]
+      crWriteback:
+        repoUrl: https://git.example.com/acme/gitops.git
+        path: manifests/kube-resource-updater
+    git:
+      existingSecret: kube-resource-updater-git
+```
+
+Keep the values in a `ConfigMap` and reference it with `valuesFrom` if you prefer them out of the manifest.
+
+### Plain Helm
+
+No controller at all: clone a tag and install the directory.
+
+```bash
+git clone --depth 1 --branch v0.2.0 https://github.com/mateus-gsilva/kube-resource-updater.git
+helm install kube-resource-updater ./kube-resource-updater/charts/kube-resource-updater \
+  --namespace kube-resource-updater --create-namespace \
+  --values my-values.yaml
+```
+
+If a controller rebuilds chart dependencies itself and cannot reach the registry the
+subchart is declared against, install the published OCI chart from [Quick start](#quick-start)
+instead; it carries the subchart.
+
 ## OOM-aware
 
 Workloads that `OOMKilled` at limit `X` would otherwise loop forever — the Prometheus history caps at `X` so the percentile recommendation stays at `X`. The sync detects the OOM via `pod.status.containerStatuses[*].lastState.terminated.reason` and bumps the limit:

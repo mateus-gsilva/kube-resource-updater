@@ -14,6 +14,8 @@ helm install kube-resource-updater \
   --set git.token=<git-token>
 ```
 
+To install from this repository instead of the registry (Argo CD, Flux, or a plain checkout), see [Install from Git](../../README.md#install-from-git). The `common` subchart is committed under `charts/`, so no `helm dependency build` is needed.
+
 ## Introduction
 
 This chart bootstraps a [kube-resource-updater](https://github.com/mateus-gsilva/kube-resource-updater) deployment on a Kubernetes cluster using the [Helm](https://helm.sh) package manager. It installs:

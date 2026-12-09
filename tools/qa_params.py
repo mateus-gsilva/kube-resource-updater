@@ -117,6 +117,7 @@ Run:
 #   section_namespace_selection                    namespace selection — includeNamespaces / excludeNamespaces / defaultEnabled
 #   section_crd_install_independent_of_webhook    crds.install — CRD independent of the webhook; absent CRD = one clear error
 #   section_dry_run_least_privilege_rbac           dryRun — least-privilege RBAC + code path never writes
+#   section_install_from_git                       install from git — vendored subchart + README paths
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13270,6 +13271,96 @@ def section_dry_run_least_privilege_rbac() -> None:
     _check("[chart] gitops + dryRun: still no write verbs", write_verbs in r.stdout, False)
 
 
+def section_install_from_git() -> None:
+    """The chart installs straight from a git checkout (Argo CD multi-source,
+    Flux GitRepository + HelmRelease, or plain `helm install ./charts/...`):
+    the `common` subchart is vendored and committed, so rendering needs no
+    `helm dependency build`, and the README documents all three paths.
+    """
+    _section("install from git — vendored subchart + README paths")
+
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+
+    repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    chart_rel = "charts/kube-resource-updater"
+
+    def _git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+
+    in_git = _git("rev-parse", "--is-inside-work-tree").stdout.strip() == "true"
+    if not in_git:
+        print(f"  [{_SKIP}] not a git checkout — skipping the tracked-files checks")
+    else:
+        tracked = _git("ls-files", f"{chart_rel}/charts").stdout.split()
+        _check("[git] the vendored subchart archive is tracked",
+               [os.path.basename(t) for t in tracked if t.endswith(".tgz")] != [], True)
+        ign = _git("check-ignore", "-q", f"{chart_rel}/charts/common-2.38.0.tgz")
+        _check("[git] .gitignore does not hide the vendored archive (rc 1 = not ignored)",
+               ign.returncode, 1)
+
+    import yaml as _yaml
+    chart_yaml = _yaml.safe_load(open(os.path.join(repo, chart_rel, "Chart.yaml")))
+    lock = _yaml.safe_load(open(os.path.join(repo, chart_rel, "Chart.lock")))
+    locked = {d["name"]: d["version"] for d in lock["dependencies"]}
+    vendored = sorted(os.listdir(os.path.join(repo, chart_rel, "charts")))
+    _check("[deps] every Chart.yaml dependency is locked",
+           sorted(d["name"] for d in chart_yaml["dependencies"]), sorted(locked))
+    _check("[deps] every locked dependency has its archive vendored at the locked version",
+           vendored, sorted(f"{n}-{v}.tgz" for n, v in locked.items()))
+
+    helm = shutil.which("helm")
+    if helm:
+        # A fresh clone holds exactly the tracked files: render from a copy
+        # of those alone, with no `helm dependency build`.
+        with tempfile.TemporaryDirectory() as tmp:
+            if in_git:
+                files = _git("ls-files", chart_rel).stdout.split()
+            else:
+                files = []
+                for root, _d, names in os.walk(os.path.join(repo, chart_rel)):
+                    files += [os.path.relpath(os.path.join(root, n), repo) for n in names]
+            for f in files:
+                dst = os.path.join(tmp, f)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy(os.path.join(repo, f), dst)
+            r = subprocess.run(
+                [helm, "template", "kru", os.path.join(tmp, chart_rel),
+                 "--set", "config.crWriteback.repoUrl=https://x.git,config.crWriteback.path=o,"
+                          "config.prometheusUrl=http://p:9090,git.token=qa"],
+                capture_output=True, text=True)
+            _check("[render] helm template works on tracked files only (no dependency build)",
+                   r.returncode, 0)
+    else:
+        print(f"  [{_SKIP}] helm CLI not installed — skipping the fresh-checkout render")
+
+    readme = open(os.path.join(repo, "README.md"), encoding="utf-8").read()
+    m = re.search(r"^## Install from Git\n(.*?)(?=^## )", readme, re.S | re.M)
+    _check("[readme] has an 'Install from Git' section", m is not None, True)
+    sec = m.group(1) if m else ""
+    _check("[readme] Argo CD: Application sourcing the chart from the git repo",
+           all(t in sec for t in (
+               "kind: Application",
+               "repoURL: https://github.com/mateus-gsilva/kube-resource-updater.git",
+               "path: charts/kube-resource-updater")), True)
+    _check("[readme] Argo CD: pinned to a release tag (targetRevision: v<version>)",
+           re.search(r"targetRevision: v\d+\.\d+\.\d+", sec) is not None, True)
+    _check("[readme] Argo CD: multi-source with a values file ref ($values)",
+           all(t in sec for t in ("ref: values", "$values/", "valueFiles:")), True)
+    _check("[readme] Flux: GitRepository + HelmRelease from that repo",
+           all(t in sec for t in ("kind: GitRepository", "kind: HelmRelease",
+                                  "chart: ./charts/kube-resource-updater")), True)
+    _check("[readme] plain Helm: install from a checkout, no GitOps engine",
+           "helm install kube-resource-updater ./kube-resource-updater/charts/kube-resource-updater" in sec
+           or "helm install kube-resource-updater ./charts/kube-resource-updater" in sec, True)
+    _check("[readme] states that no `helm dependency build` is needed",
+           "helm dependency build" in sec, True)
+    _check("[readme] uses generic names only (example.com / acme)",
+           "example.com" in sec and "acme" in sec, True)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -13645,6 +13736,7 @@ def main() -> int:
     section_namespace_selection()
     section_crd_install_independent_of_webhook()
     section_dry_run_least_privilege_rbac()
+    section_install_from_git()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 
