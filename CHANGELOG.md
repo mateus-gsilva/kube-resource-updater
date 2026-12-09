@@ -40,6 +40,13 @@ reaches those verbs in the code (the chart-level flag also overrides a namespace
 workload `dryRun: "false"` annotation), now pinned by a mock-client test. Set
 `dryRun: false` and upgrade to go live.
 
+**Fixed — string booleans in the chart.** The chart branched on config booleans with a
+bare `if`, so `--set-string config.dryRun=false` (a string) counted as true: the dry-run
+RBAC cut dropped the write verbs while the sync ran live. Every chart branch on
+`dryRun`, `oomDetectionEnabled` and the `createMr` note now goes through one helper that
+parses `1` / `true` / `yes` like the Python side. Also fixed: `config.oomFloorEnabled:
+false` was rendered as `OOM_FLOOR_ENABLED=true` (a `default true` swallowed the false).
+
 **Docs — install from Git.** README section "Install from Git": Argo CD
 (multi-source `Application` with a `$values` file ref), Flux (`GitRepository` +
 `HelmRelease`) and plain `helm install` from a checkout, all pinned to a release

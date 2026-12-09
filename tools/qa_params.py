@@ -118,6 +118,7 @@ Run:
 #   section_crd_install_independent_of_webhook    crds.install — CRD independent of the webhook; absent CRD = one clear error
 #   section_dry_run_least_privilege_rbac           dryRun — least-privilege RBAC + code path never writes
 #   section_install_from_git                       install from git — vendored subchart + README paths
+#   section_chart_bool_strings                     chart — string booleans branch like the Python side
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13361,6 +13362,56 @@ def section_install_from_git() -> None:
            "example.com" in sec and "acme" in sec, True)
 
 
+def section_chart_bool_strings() -> None:
+    """Bools given as strings (`--set-string config.dryRun=false`) must branch
+    the chart the way the Python side parses them ("false" is false)."""
+    _section("chart — string booleans branch like the Python side")
+
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI / chart dir unavailable")
+        return
+    base = ["--set", "config.prometheusUrl=http://p:9090", "--set", "config.writebackMode=direct"]
+
+    def _role(*extra: str) -> str:
+        r = subprocess.run([helm, "template", "kru", chart_dir, *base, *extra,
+                            "--show-only", "templates/clusterrole.yaml"],
+                           capture_output=True, text=True)
+        return r.stdout if r.returncode == 0 else f"__ERR__{r.stderr}"
+
+    wv = '["create", "patch", "delete"]'
+    _check("[bool] dryRun string 'false' keeps the write RBAC (Python runs live)",
+           wv in _role("--set-string", "config.dryRun=false"), True)
+    _check("[bool] dryRun bool false keeps the write RBAC", wv in _role("--set", "config.dryRun=false"), True)
+    _check("[bool] dryRun string 'true' drops the write RBAC",
+           wv in _role("--set-string", "config.dryRun=true"), False)
+    _check("[bool] dryRun string 'yes' drops the write RBAC (Python parses yes as true)",
+           wv in _role("--set-string", "config.dryRun=yes"), False)
+    _check("[bool] dryRun bool true drops the write RBAC", wv in _role("--set", "config.dryRun=true"), False)
+    _check("[bool] oomDetectionEnabled string 'false' drops the pods rule",
+           'resources: ["pods"]' in _role("--set-string", "config.oomDetectionEnabled=false"), False)
+    _check("[bool] oomDetectionEnabled bool false drops the pods rule",
+           'resources: ["pods"]' in _role("--set", "config.oomDetectionEnabled=false"), False)
+    _check("[bool] oomDetectionEnabled string 'true' keeps the pods rule",
+           'resources: ["pods"]' in _role("--set-string", "config.oomDetectionEnabled=true"), True)
+
+    def _cron(*extra: str) -> str:
+        r = subprocess.run([helm, "template", "kru", chart_dir, *base, *extra,
+                            "--show-only", "templates/cronjob.yaml"], capture_output=True, text=True)
+        return r.stdout if r.returncode == 0 else f"__ERR__{r.stderr}"
+    c = _cron("--set-string", "config.oomDetectionEnabled=false")
+    _check("[bool] oomDetectionEnabled string 'false': no OOM tuning env injected",
+           "- name: OOM_BUMP_FACTOR" in c, False)
+    c = _cron("--set", "config.oomFloorEnabled=false")
+    _check("[bool] oomFloorEnabled=false reaches OOM_FLOOR_ENABLED as false (was forced true)",
+           'name: OOM_FLOOR_ENABLED\n                  value: "false"' in c, True)
+    _check("[bool] oomFloorEnabled unset defaults to true",
+           'name: OOM_FLOOR_ENABLED\n                  value: "true"' in _cron(), True)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -13737,6 +13788,7 @@ def main() -> int:
     section_crd_install_independent_of_webhook()
     section_dry_run_least_privilege_rbac()
     section_install_from_git()
+    section_chart_bool_strings()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

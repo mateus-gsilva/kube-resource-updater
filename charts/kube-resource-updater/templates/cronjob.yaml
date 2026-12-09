@@ -181,7 +181,7 @@ spec:
                 # release doesn't ship dead configuration.
                 - name: OOM_DETECTION_ENABLED
                   value: {{ .Values.config.oomDetectionEnabled | quote }}
-                {{- if .Values.config.oomDetectionEnabled }}
+                {{- if include "kube-resource-updater.bool" .Values.config.oomDetectionEnabled }}
                 - name: OOM_BUMP_FACTOR
                   value: {{ .Values.config.oomBumpFactor | quote }}
                 # `oomFloorEnabled` controls whether OOM bumps are sticky.
@@ -189,7 +189,7 @@ spec:
                 # next sync's Prom-driven recommendation can drop it again).
                 # Per-workload override via annotation `kube-resource-updater.oomFloorEnabled`.
                 - name: OOM_FLOOR_ENABLED
-                  value: {{ .Values.config.oomFloorEnabled | default true | quote }}
+                  value: {{ if kindIs "invalid" .Values.config.oomFloorEnabled }}"true"{{ else }}{{ include "kube-resource-updater.bool" .Values.config.oomFloorEnabled | default "false" | quote }}{{ end }}
                 {{- end }}
                 {{- with .Values.extraEnvVars }}
                 {{- toYaml . | nindent 16 }}
