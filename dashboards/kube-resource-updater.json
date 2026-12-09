@@ -1681,13 +1681,13 @@
     },
     {
       "type": "timeseries",
-      "title": "Cache age since last full list",
+      "title": "Cache age: last full list / last event",
       "id": 31,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Scraped from the webhook's /metrics.",
+      "description": "list resets on reconnect; event grows on a quiet cluster, so read it with the watch reconnects. Scraped from the webhook's /metrics.",
       "targets": [
         {
           "refId": "A",
@@ -1696,7 +1696,18 @@
             "uid": "${datasource}"
           },
           "expr": "resource_updater_webhook_cache_age_seconds",
-          "legendFormat": "{{cache}}",
+          "legendFormat": "list {{cache}}",
+          "range": true,
+          "instant": false
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "resource_updater_webhook_cache_last_event_age_seconds",
+          "legendFormat": "event {{cache}}",
           "range": true,
           "instant": false
         }

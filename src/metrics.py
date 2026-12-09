@@ -9,8 +9,8 @@ That gives the two consumers what each needs from the same instrumentation:
   - the webhook is long-lived and is **scraped**: `render()` is its `/metrics`;
   - the sync is a short CronJob and is **pushed**: at the end of a run it is
     sent to an OTLP collector (the OTel mirror) and/or a Pushgateway
-    (`push_to_gateway`, using PUT-add semantics so a failed run does not erase
-    the last-success timestamp).
+    (`push_to_gateway`: the run's metrics replace the group, and the last-success
+    timestamp is POSTed to its own group, see `runstats._push_job`).
 
 The sync's counts are therefore **gauges that describe the last run**, not
 counters: a CronJob is a fresh process every time, so a counter would restart
@@ -33,6 +33,12 @@ COUNTER, GAUGE, HISTOGRAM = "counter", "gauge", "histogram"
 
 # Seconds. Admission latency is dominated by an in-memory lookup (sub-ms) with a
 # long tail when the event loop is busy; Prometheus queries take 10 ms to 30 s.
+_ADMISSION_KNOWN = (
+    ("patched", ""), ("noop", "cache_unready"), ("noop", "namespace_not_enabled"),
+    ("noop", "pod_skip_annotation"), ("noop", "no_patch_ops"), ("no_cr", "no_matching_override"),
+    ("error", "invalid_review"), ("error", "cache_lookup_failed"), ("error", "patch_build_failed"),
+    ("error", "unhandled"),
+)
 ADMISSION_BUCKETS = (0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
 QUERY_BUCKETS = (0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0)
 GIT_BUCKETS = (0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0)
@@ -52,6 +58,9 @@ class Spec:
     component: str = "sync"         # "sync" | "webhook"
     buckets: tuple[float, ...] | None = None
     callback: bool = False          # sampled at scrape time from a registered callable
+    # Label values known up front. They are created at 0 so rate()/increase()
+    # see the first event instead of a series that appears already incremented.
+    known: tuple[tuple[str, ...], ...] = ()
 
     @property
     def base(self) -> str:
@@ -65,16 +74,16 @@ class Spec:
         return (self.name,)
 
 
-def _c(name, help, labels=(), component="webhook"):
-    return Spec(name, COUNTER, help, tuple(labels), component)
+def _c(name, help, labels=(), component="webhook", known=()):
+    return Spec(name, COUNTER, help, tuple(labels), component, known=tuple(known))
 
 
 def _g(name, help, labels=(), component="sync", callback=False):
     return Spec(name, GAUGE, help, tuple(labels), component, callback=callback)
 
 
-def _h(name, help, labels, buckets, component):
-    return Spec(name, HISTOGRAM, help, tuple(labels), component, buckets)
+def _h(name, help, labels, buckets, component, known=()):
+    return Spec(name, HISTOGRAM, help, tuple(labels), component, buckets, known=tuple(known))
 
 
 _RES = ("namespace", "workload", "container", "resource", "unit")
@@ -83,23 +92,29 @@ CATALOG: tuple[Spec, ...] = (
     # ── webhook ──────────────────────────────────────────────────────────────
     _c(PW + "admission_requests_total",
        "Pod admission requests by outcome (patched | noop | no_cr | error) and reason.",
-       ("outcome", "reason")),
+       ("outcome", "reason"), known=_ADMISSION_KNOWN),
     _h(PW + "admission_duration_seconds",
        "Time spent handling one pod admission request, by outcome.",
-       ("outcome",), ADMISSION_BUCKETS, "webhook"),
+       ("outcome",), ADMISSION_BUCKETS, "webhook",
+       known=(("patched",), ("noop",), ("no_cr",), ("error",))),
     _c(PW + "patch_operations_total",
        "JSON patch operations returned to the apiserver, by kind of patch (resources).",
-       ("kind",)),
+       ("kind",), known=(("resources",),)),
     _c(PW + "validation_requests_total",
        "ResourceOverride validation requests by outcome (allowed | rejected | error).",
-       ("outcome",)),
+       ("outcome",), known=(("allowed",), ("rejected",), ("error",))),
     _g(PW + "cache_objects", "Objects held by an in-memory cache.", ("cache",), "webhook", True),
     _g(PW + "cache_age_seconds",
        "Seconds since the cache last completed a full list (bootstrap or reconnect).",
        ("cache",), "webhook", True),
+    _g(PW + "cache_last_event_age_seconds",
+       "Seconds since the cache last saw a watch event or completed a list. Grows on a quiet "
+       "cluster: read it with cache_ready and watch_reconnects_total, not alone.",
+       ("cache",), "webhook", True),
     _g(PW + "cache_ready", "1 when the cache finished its initial list, else 0.",
        ("cache",), "webhook", True),
-    _c(PW + "watch_reconnects_total", "Watch loops restarted after a failure, by cache.", ("cache",)),
+    _c(PW + "watch_reconnects_total", "Watch loops restarted after a failure, by cache.", ("cache",),
+       known=(("resourceoverrides",), ("namespaces",))),
     _g(PW + "cert_expiry_seconds",
        "Seconds until the webhook serving certificate expires (negative once expired).",
        (), "webhook", True),
@@ -108,11 +123,12 @@ CATALOG: tuple[Spec, ...] = (
     _g(PW + "rollout_in_flight", "Workload restarts started and not yet complete.",
        (), "webhook", True),
     _c(PW + "rollout_restarts_total", "Workload restarts issued by autoRollout, by workload kind.",
-       ("kind",)),
+       ("kind",), known=(("Deployment",), ("StatefulSet",), ("DaemonSet",))),
     _c(PW + "rollout_timeouts_total",
        "autoRollout restarts given up on after rolloutTimeoutSeconds.", ()),
     _c(PW + "rollout_errors_total",
-       "autoRollout failures by reason (restart_failed | status_read_errors).", ("reason",)),
+       "autoRollout failures by reason (restart_failed | status_read_errors).", ("reason",),
+       known=(("restart_failed",), ("status_read_errors",))),
 
     # ── sync: run ────────────────────────────────────────────────────────────
     _g(PS + "run_success", "1 when the last sync run succeeded, 0 when it failed."),
@@ -225,6 +241,8 @@ class Metrics:
             else:
                 obj = Histogram(spec.name, spec.help, spec.labels, buckets=spec.buckets,
                                 registry=self.registry)
+            for values in spec.known:
+                obj.labels(*values)
             self._prom[spec.name] = obj
             return obj
 

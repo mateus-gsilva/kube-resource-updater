@@ -1497,6 +1497,7 @@ your Prometheus selects on (for example `release: <stack>`); `annotations` and
 | `resource_updater_webhook_validation_requests_total` | counter | `outcome` | ResourceOverride validation requests by outcome (allowed \| rejected \| error). |
 | `resource_updater_webhook_cache_objects` | gauge | `cache` | Objects held by an in-memory cache. |
 | `resource_updater_webhook_cache_age_seconds` | gauge | `cache` | Seconds since the cache last completed a full list (bootstrap or reconnect). |
+| `resource_updater_webhook_cache_last_event_age_seconds` | gauge | `cache` | Seconds since the cache last saw a watch event or completed a list. Grows on a quiet cluster: read it with cache_ready and watch_reconnects_total, not alone. |
 | `resource_updater_webhook_cache_ready` | gauge | `cache` | 1 when the cache finished its initial list, else 0. |
 | `resource_updater_webhook_watch_reconnects_total` | counter | `cache` | Watch loops restarted after a failure, by cache. |
 | `resource_updater_webhook_cert_expiry_seconds` | gauge | — | Seconds until the webhook serving certificate expires (negative once expired). |
@@ -1529,13 +1530,27 @@ zero on every push. Its metrics are therefore **gauges that describe the last
 run** (and histograms of that run's samples). They are written once, at the end
 of the run, to the same registry that is pushed:
 
-- **Pushgateway** (`observability.pushgateway.*`): the add (POST) protocol is
-  used, so a failed run replaces only the series it produced and does **not**
-  erase `last_success_timestamp`. Give each cluster its own `grouping`
-  (for example `cluster: prod-1`) so runs do not overwrite each other.
+- **Pushgateway** (`observability.pushgateway.*`): the gateway always describes
+  only the **latest run**. Run metrics are pushed with PUT, which replaces the
+  whole group, so a family the run did not produce (a namespace that had
+  workloads last time and none now) is cleared instead of left stale; an
+  early-return or failed run replaces the group too. `last_success_timestamp_seconds`
+  is the one exception: it is POSTed to its own group (`kind="last_success"`),
+  and only when the run succeeded, so a failed run never erases it. The group is
+  keyed by `job` plus `release` (the Helm release name) and `release_namespace`,
+  which the chart always adds, so two installs never replace each other; set
+  `observability.pushgateway.cluster` when several clusters share a gateway, and
+  `grouping` for anything else (values may not contain commas or `=`).
 - **OTLP** (`observability.otel.metrics.enabled`): the same instruments are
   exported through the OpenTelemetry meter. Counters are not used, so no
   backend sees a reset.
+
+**Exit budget.** At the end of a run the Pushgateway push and every OTLP
+flush/shutdown run in parallel under one deadline,
+`KRU_TELEMETRY_FLUSH_TIMEOUT_SECONDS` (default 5). That, plus well under a
+second, is the most telemetry can add to a sync however many backends hang
+(each backend gets the same full budget, none can starve another). The webhook
+exports in the background and never waits on a collector at admission time.
 
 Alert on staleness, not on a single failed run:
 `time() - resource_updater_sync_last_success_timestamp_seconds > 2 * 86400`.
@@ -1565,8 +1580,10 @@ ResourceOverride, or none exists yet), `unchanged`, `held` (a sample-quality
 gate preserved the committed values; the reason is `restarts`,
 `insufficient-data` or `no-restart-signal`), `skipped` (reasons
 `annotation_skip`, `cr_name_too_long`, `bounds_conflict`,
-`all_containers_skipped`, `no_prometheus_data`, `no_containers`) and `error`
-(`prometheus_query_failed`: every container's queries failed). Guard stages
+`all_containers_skipped`, `no_prometheus_data`, `empty_resources`, `no_containers`) and `error`
+(`prometheus_query_failed`: every container's queries failed). `skipped` also
+covers `empty_resources` (the pipeline left a container with neither requests nor
+limits). Guard stages
 counted by `clamps_fired` are the stage names of the decision record below.
 `prometheus_queries.kind` is `cpu_request`, `cpu_limit`, `mem_request`,
 `mem_limit`, `restarts`, `cpu_samples` or `mem_samples`; `result` is `ok`,
@@ -1578,7 +1595,8 @@ counted by `clamps_fired` are the stage names of the decision record below.
 Off by default: one series per container, per resource, per gauge.
 `resource` is `cpu` or `memory`; `unit` is `core` or `byte` and the values are
 in that unit. Publishing is capped at `KRU_METRICS_PER_CONTAINER_MAX`
-containers per run (the rest are dropped with a warning).
+**containers** per run (both resources of a kept container stay together), in
+namespace/workload/container order; the rest are dropped with a warning.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|

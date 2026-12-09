@@ -354,7 +354,7 @@ Metrics, traces and decision logs; all optional and off by default. See [docs/re
 | `observability.otel.headersSecret.key` | Key inside that Secret | `"headers"` |
 | `observability.metrics.perContainer.enabled` | Sync: publish the per-container decision gauges (current / raw Prometheus / recommended request and limit, delta, OOM bump) labelled namespace, workload, container, resource. Off by default: it is one series per container per resource per gauge. | `false` |
 | `observability.metrics.perContainer.maxSeries` | Hard cap on containers published per run (the rest are dropped with a warning) | `2000` |
-| `observability.pushgateway.url` | Sync: Pushgateway to push the run's metrics to at the end (e.g. `http://pushgateway:9091`). Empty = no push. Uses the add (POST) protocol so a failed run keeps the last-success timestamp. | `""` |
+| `observability.pushgateway.url` | Sync: Pushgateway to push the run's metrics to at the end (e.g. `http://pushgateway:9091`). Empty = no push. The run's metrics replace the group (PUT) so nothing stale lingers; the last-success timestamp lives in its own `kind=last_success` group and is only written on success. | `""` |
 | `observability.pushgateway.job` | Pushgateway `job` label | `"kube-resource-updater"` |
 | `observability.pushgateway.cluster` | Value of an extra `cluster` grouping label. Set it when several clusters push to one gateway. | `""` |
 | `observability.pushgateway.grouping` | Extra grouping labels (map). The chart always groups by `release` (release name) and `release_namespace`, so two installs never replace each other's run; values must not contain commas or `=`. | `{}` |

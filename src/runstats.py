@@ -464,15 +464,33 @@ def git_operation_name(argv: list[str]) -> str:
     return "other"
 
 
+# Exit codes that ANSWER a question instead of reporting a failure, per command:
+# `git diff --quiet` / `--exit-code` exit 1 when there are differences,
+# `ls-remote --exit-code` 2 when the ref is absent, `show-ref` / `rev-parse --verify`
+# 1 / 128 when it does not exist. Anything else non-zero is a real failure.
+def _expected_exit_codes(op: str, argv: list[str]) -> set[int]:
+    flags = {str(a) for a in argv}
+    if op == "diff" and flags & {"--quiet", "--exit-code"}:
+        return {0, 1}
+    if op == "ls-remote" and "--exit-code" in flags:
+        return {0, 2}
+    if op == "show-ref" and flags & {"--verify", "--quiet", "--exists"}:
+        return {0, 1}
+    if op == "rev-parse" and "--verify" in flags and "--quiet" in flags:
+        return {0, 1}
+    return {0}
+
+
 class _GitObs:
-    def __init__(self, op: str) -> None:
+    def __init__(self, op: str, argv: list[str] | None = None) -> None:
         self.op, self.outcome = op, "error"
+        self._expected = _expected_exit_codes(op, argv or [])
         self.t0 = time.monotonic()
         self.span = _telemetry.span(f"kru.git.{op}", kru__git__op=op)
 
     def result(self, completed):
         rc = getattr(completed, "returncode", 0)
-        self.outcome = "ok" if rc == 0 else "nonzero"
+        self.outcome = "ok" if rc in self._expected else "nonzero"
         return completed
 
     def __enter__(self) -> "_GitObs":
@@ -497,7 +515,7 @@ class _GitObs:
 
 def git_op(argv: list[str] | None = None, *, op: str | None = None) -> _GitObs:
     """`with runstats.git_op(argv) as g: return g.result(subprocess.run(...))`."""
-    return _GitObs(op or git_operation_name(argv or []))
+    return _GitObs(op or git_operation_name(argv or []), argv)
 
 
 @_safe
@@ -567,13 +585,18 @@ def _publish(stats: RunStats, status: str, duration: float) -> None:
 
 
 def _publish_containers(m, stats: RunStats) -> None:
+    """Publish per-container gauges, capped by CONTAINERS (both resources of a kept
+    container stay together), in a deterministic order: namespace, workload, container."""
     limit = _per_container_max()
-    rows = stats.containers
-    if len(rows) > limit:
-        _log.warning("[metrics] %d per-container series exceed KRU_METRICS_PER_CONTAINER_MAX=%d; "
-                     "publishing the first %d (raise the cap or disable the switch)",
-                     len(rows), limit, limit)
-        rows = rows[:limit]
+    keys = sorted({(r.namespace, r.workload, r.container) for r in stats.containers})
+    if len(keys) > limit:
+        _log.warning("[metrics] %d containers exceed KRU_METRICS_PER_CONTAINER_MAX=%d; publishing "
+                     "the first %d in namespace/workload/container order (raise the cap or disable "
+                     "the switch)", len(keys), limit, limit)
+        keep = set(keys[:limit])
+        rows = [r for r in stats.containers if (r.namespace, r.workload, r.container) in keep]
+    else:
+        rows = stats.containers
     res_labels = ("namespace", "workload", "container", "resource", "unit")
     for r in rows:
         lab = dict(zip(res_labels, (r.namespace, r.workload, r.container, r.resource, r.unit)))

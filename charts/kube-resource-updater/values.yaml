@@ -898,7 +898,7 @@ observability:
       ## @param observability.metrics.perContainer.maxSeries Hard cap on containers published per run (the rest are dropped with a warning)
       maxSeries: 2000
   pushgateway:
-    ## @param observability.pushgateway.url Sync: Pushgateway to push the run's metrics to at the end (e.g. `http://pushgateway:9091`). Empty = no push. Uses the add (POST) protocol so a failed run keeps the last-success timestamp.
+    ## @param observability.pushgateway.url Sync: Pushgateway to push the run's metrics to at the end (e.g. `http://pushgateway:9091`). Empty = no push. The run's metrics replace the group (PUT) so nothing stale lingers; the last-success timestamp lives in its own `kind=last_success` group and is only written on success.
     url: ""
     ## @param observability.pushgateway.job Pushgateway `job` label
     job: kube-resource-updater

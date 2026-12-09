@@ -205,39 +205,53 @@ def section_telemetry_failure_isolation() -> None:
     from opentelemetry.sdk.trace.export import SpanExporter
     from src import telemetry
 
+    calls = {"export": 0, "shutdown": 0}
+
     class Exploding(SpanExporter):
         def export(self, spans):
+            calls["export"] += 1
             raise RuntimeError("collector exploded")
 
         def shutdown(self):
+            calls["shutdown"] += 1
             raise RuntimeError("collector exploded on shutdown")
 
     _reset_telemetry()
     logging.getLogger("opentelemetry").setLevel(logging.CRITICAL)   # expected exporter noise
     telemetry.init("sync", environ={}, span_exporter=Exploding())
-    result = []
-    with telemetry.span("kru.work") as sp:
-        result.append(42)
-        sp.set(ok=True)
-    telemetry.shutdown()
+    result, escaped = [], None
+    try:
+        with telemetry.span("kru.work") as sp:
+            result.append(42)
+            sp.set(ok=True)
+        telemetry.shutdown()
+    except BaseException as exc:   # noqa: BLE001
+        escaped = exc
     _check("[otel-fail] work inside the span ran and returned", result, [42])
-    _check("[otel-fail] exporter raising on export/shutdown did not propagate", True, True)
+    _check("[otel-fail] the exporter really was exercised (export and shutdown both called and raised)",
+           (calls["export"] >= 1, calls["shutdown"] >= 1), (True, True))
+    _check("[otel-fail] ...and nothing escaped into the caller", escaped, None)
 
     # Real OTLP exporters pointed at a closed port: must not raise and must be bounded.
     _reset_telemetry()
     env = {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:9", "OTEL_EXPORTER_OTLP_TIMEOUT": "400",
            "KRU_TELEMETRY_FLUSH_TIMEOUT_SECONDS": "2"}
     t0 = time.monotonic()
-    telemetry.init("sync", environ=env)
-    _check("[otel-fail] endpoint set -> tracing active", telemetry.tracing_enabled(), True)
-    with telemetry.span("kru.sync.run"):
-        pass
-    from src import metrics
-    metrics.get().set("resource_updater_sync_run_duration_seconds", 1.0)
-    telemetry.flush_metrics()
-    telemetry.shutdown()
+    escaped = None
+    try:
+        with patch.dict(os.environ, env):
+            telemetry.init("sync", environ=env)
+            _check("[otel-fail] endpoint set -> tracing active", telemetry.tracing_enabled(), True)
+            with telemetry.span("kru.sync.run"):
+                pass
+            from src import metrics
+            metrics.get().set("resource_updater_sync_run_duration_seconds", 1.0)
+            telemetry.flush_metrics()
+            telemetry.shutdown()
+    except BaseException as exc:   # noqa: BLE001
+        escaped = exc
     elapsed = time.monotonic() - t0
-    _check("[otel-fail] unreachable collector: init+flush+shutdown returned without raising", True, True)
+    _check("[otel-fail] unreachable collector: init+flush+shutdown raised nothing", escaped, None)
     _check("[otel-fail] unreachable collector: bounded (< 8s with a 2s flush budget)", elapsed < 8.0, True)
     _reset_telemetry()
 
@@ -370,8 +384,19 @@ def section_metrics_catalog() -> None:
             raised = True
         _check(f"[metrics-strict] strict mode rejects {bad}", raised, True)
     lenient = metrics.Metrics("webhook", strict=False)
-    lenient.inc("resource_updater_webhook_admission_requests_total", outcome="x")
-    _check("[metrics-lenient] production mode drops a bad write instead of raising", True, True)
+    try:
+        lenient.inc("resource_updater_webhook_admission_requests_total", outcome="x")
+        lenient.inc("resource_updater_no_such_metric_total")
+        raised = False
+    except Exception:
+        raised = True
+    lenient.inc("resource_updater_webhook_admission_requests_total", outcome="patched", reason="")
+    ltext = lenient.render().decode()
+    _check("[metrics-lenient] production mode drops a bad write instead of raising", raised, False)
+    _check("[metrics-lenient] ...the bad write left no series, and the next good write still counts",
+           ('outcome="x"' in ltext,
+            'resource_updater_webhook_admission_requests_total{outcome="patched",reason=""} 1.0' in ltext),
+           (False, True))
 
     # Callback gauges are sampled at scrape time.
     box = {"n": 3}
@@ -1310,9 +1335,15 @@ def section_sync_prometheus_and_writeback() -> None:
     m, exporter = _fresh_sync()
     with patch.dict(os.environ, {"KRU_METRICS_PER_CONTAINER": "true", "KRU_METRICS_PER_CONTAINER_MAX": "2"}):
         runstats.observed_sync(pc_body)
-    series = {s.labels["container"] + "/" + s.labels["resource"] for fam in m.registry.collect()
+    series = {s.labels["container"] for fam in m.registry.collect()
               if fam.name == "resource_updater_container_recommended_request" for s in fam.samples}
-    _check("[sync-percontainer] cardinality cap honoured (2 rows of 4)", len(series), 2)
+    _check("[sync-percontainer] cardinality cap honoured (cap 2 = both containers)", series, {"web", "side"})
+    m, exporter = _fresh_sync()
+    with patch.dict(os.environ, {"KRU_METRICS_PER_CONTAINER": "true", "KRU_METRICS_PER_CONTAINER_MAX": "1"}):
+        runstats.observed_sync(pc_body)
+    series = {s.labels["container"] for fam in m.registry.collect()
+              if fam.name == "resource_updater_container_recommended_request" for s in fam.samples}
+    _check("[sync-percontainer] cap 1 keeps one container (sorted: side), not one row", series, {"side"})
     telemetry.shutdown()
     _reset_telemetry()
 
@@ -2145,6 +2176,97 @@ def argparse_ns():
     return argparse.Namespace(mr=None, explain=None)
 
 
+def section_fix_git_exit_codes_cap_and_zero_init() -> None:
+    _section("fix — expected git exit codes, per-container cap by container, zero-initialised counters")
+    from src import metrics, runstats
+    from src.writeback_webhook import _run
+
+    # ── #11: `git diff --cached --quiet` exiting 1 is an answer, not a failure ──
+    m, exporter = _fresh_sync()
+
+    def git_body() -> int:
+        def run_rc(rc, argv, **kw):
+            with patch("src.writeback_webhook.subprocess.run",
+                       return_value=MagicMock(returncode=rc, stdout="", stderr="")):
+                _run(argv, allow_nonzero=True, **kw)
+        run_rc(1, ["git", "-C", "d", "diff", "--cached", "--quiet"])      # changes staged: expected
+        run_rc(0, ["git", "-C", "d", "diff", "--cached", "--quiet"])
+        run_rc(1, ["git", "-C", "d", "push", "origin", "b"])              # rejected push: a real failure
+        run_rc(2, ["git", "-C", "d", "diff", "--cached", "--quiet"])      # git error, not "differences"
+        return 0
+    runstats.observed_sync(git_body)
+    G = "resource_updater_sync_git_operations"
+    _check("[git-exit] diff --quiet: exit 0 and exit 1 are both ok", _gauge(m, G, op="diff", outcome="ok"), 2.0)
+    _check("[git-exit] diff --quiet: exit 2 is still nonzero", _gauge(m, G, op="diff", outcome="nonzero"), 1.0)
+    _check("[git-exit] a rejected push stays nonzero", _gauge(m, G, op="push", outcome="nonzero"), 1.0)
+
+    # ── #12: cap by containers, both resources kept, deterministic order ──
+    from src.health import NOT_HELD
+    from src.writeback_webhook import _build_entries
+    live = {("acme", "api"): {"containers": {c: {"requests": {"cpu": "10m", "memory": "64Mi"},
+                                                  "limits": {"cpu": "20m", "memory": "128Mi"}}
+                                             for c in ("zeta", "alpha", "mid")}}}
+
+    def pc_body() -> int:
+        with _log_module.phase_ctx("recommend"):
+            with patch("src.writeback_webhook._query_prom_values", return_value=_prom()), \
+                 patch("src.writeback_webhook.assess_container", return_value=NOT_HELD):
+                _build_entries([(_wl(containers=("zeta", "alpha", "mid")), _cfg())], oom_state_lookup=live)
+        return 0
+    m, exporter = _fresh_sync()
+    with patch.dict(os.environ, {"KRU_METRICS_PER_CONTAINER": "true", "KRU_METRICS_PER_CONTAINER_MAX": "2"}):
+        runstats.observed_sync(pc_body)
+    rows = {(s.labels["container"], s.labels["resource"]) for fam in m.registry.collect()
+            if fam.name == "resource_updater_container_recommended_request" for s in fam.samples}
+    _check("[cap] the cap counts containers: 2 containers kept, both resources each, sorted order",
+           rows, {("alpha", "cpu"), ("alpha", "memory"), ("mid", "cpu"), ("mid", "memory")})
+
+    # ── #13: known label values start at 0 so rate()/increase() see the first event ──
+    text = metrics.Metrics("webhook").render().decode()
+    for series in (
+        'resource_updater_webhook_rollout_errors_total{reason="restart_failed"} 0.0',
+        'resource_updater_webhook_rollout_errors_total{reason="status_read_errors"} 0.0',
+        'resource_updater_webhook_watch_reconnects_total{cache="resourceoverrides"} 0.0',
+        'resource_updater_webhook_watch_reconnects_total{cache="namespaces"} 0.0',
+        'resource_updater_webhook_validation_requests_total{outcome="rejected"} 0.0',
+        'resource_updater_webhook_admission_requests_total{outcome="patched",reason=""} 0.0',
+        'resource_updater_webhook_rollout_restarts_total{kind="Deployment"} 0.0',
+        "resource_updater_webhook_rollout_timeouts_total 0.0",
+    ):
+        _check(f"[zero-init] {series.split('{')[0].replace('resource_updater_webhook_', '')}"
+               f"{('{' + series.split('{')[1].split('}')[0] + '}') if '{' in series else ''} starts at 0",
+               series in text, True)
+    _check("[zero-init] ...and a labelled sync gauge family still exposes nothing until it is set",
+           any(ln.startswith("resource_updater_sync_workloads") for ln in _series(
+               metrics.Metrics("sync").render().decode())), False)
+
+    # ── #13: cache staleness: age of the last EVENT, not only of the last full list ──
+    from src.webhook_cache import ResourceOverrideCache
+    api = MagicMock()
+    api.list_cluster_custom_object.return_value = {"metadata": {"resourceVersion": "1"}, "items": []}
+    cache = ResourceOverrideCache(api)
+    cache._initial_list()
+    first = cache.last_event_at()
+    time.sleep(0.02)
+    cache._apply_event({"type": "ADDED", "object": {"metadata": {"namespace": "acme", "name": "a"},
+                                                    "spec": {"selector": {"matchLabels": {"app": "a"}},
+                                                             "containers": [{"name": "c", "requests": {"cpu": "1m"}}]}}})
+    _check("[cache-age] a watch event advances the last-event time past the last full list",
+           cache.last_event_at() > first >= cache.stats()[1], True)
+    from src.webhook_server import _register_metric_callbacks
+    mm = metrics.configure("webhook", strict=True)
+    ns_cache = MagicMock()
+    ns_cache.stats.return_value = (0, time.time())
+    ns_cache.last_event_at.return_value = time.time()
+    ns_cache.ready.return_value = True
+    _register_metric_callbacks(cache, ns_cache, None, None)
+    t = mm.render().decode()
+    _check("[cache-age] both ages are exposed",
+           ('resource_updater_webhook_cache_age_seconds{cache="resourceoverrides"}' in t,
+            'resource_updater_webhook_cache_last_event_age_seconds{cache="resourceoverrides"}' in t), (True, True))
+    _reset_telemetry()
+
+
 def run() -> int:
     """Run every observability section; returns the failure count."""
     section_telemetry_settings()
@@ -2169,6 +2291,7 @@ def run() -> int:
     section_fix_flush_budget_and_span_tree()
     section_fix_chart_grouping_and_zero()
     section_fix_explain()
+    section_fix_git_exit_codes_cap_and_zero_init()
     return _failures
 
 

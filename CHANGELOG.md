@@ -23,8 +23,9 @@ the end of a run by a bounded few seconds at most. Reference:
   `resource_updater_webhook_*` counters and the shipped `PrometheusRule` are
   unchanged.
 - **Sync metrics, pushed once at the end of a run** to a Pushgateway
-  (`observability.pushgateway.url`, add semantics so a failed run keeps the
-  last-success timestamp) and/or over OTLP: run success, duration, phase
+  (`observability.pushgateway.url`; the run's metrics replace the group, the
+  last-success timestamp lives in its own group written only on success; grouped
+  per Helm release and namespace) and/or over OTLP: run success, duration, phase
   durations and last-success timestamp; workloads discovered and by outcome
   (`updated` / `unchanged` / `held` / `skipped` / `error`) and reason per
   namespace; which guard stages changed values; Prometheus query count, latency

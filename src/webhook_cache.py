@@ -147,11 +147,16 @@ class ResourceOverrideCache:
         # Wall-clock time of the last completed full list (bootstrap or
         # reconnect); feeds the cache_age_seconds metric.
         self._last_list_at: float | None = None
+        self._last_event_at: float | None = None
 
     def stats(self) -> tuple[int, float | None]:
         """`(objects cached, unix time of the last full list or None)` — for metrics."""
         with self._lock:
             return sum(len(idx.overrides) for idx in self._index.values()), self._last_list_at
+
+    def last_event_at(self) -> float | None:
+        """Unix time of the last watch event or full list (whichever is later) — for metrics."""
+        return self._last_event_at
 
     # ------------------------------------------------------------------ #
     # Lifecycle                                                            #
@@ -290,7 +295,7 @@ class ResourceOverrideCache:
                 for name, ro in idx.overrides.items()
             }
             self._index = new_index
-            self._last_list_at = time.time()
+            self._last_list_at = self._last_event_at = time.time()
         self._ready.set()
 
         cr_count = sum(len(idx.overrides) for idx in new_index.values())
@@ -339,6 +344,7 @@ class ResourceOverrideCache:
             w.stop()
 
     def _apply_event(self, event: dict) -> None:
+        self._last_event_at = time.time()
         kind = event.get("type")
         obj = event.get("object") or {}
         ro = _parse(obj)
@@ -494,11 +500,16 @@ class NamespaceCache:
         self._thread: threading.Thread | None = None
         self._resource_version: str | None = None
         self._last_list_at: float | None = None
+        self._last_event_at: float | None = None
 
     def stats(self) -> tuple[int, float | None]:
         """`(namespaces cached, unix time of the last full list or None)` — for metrics."""
         with self._lock:
             return len(self._namespaces), self._last_list_at
+
+    def last_event_at(self) -> float | None:
+        """Unix time of the last watch event or full list (whichever is later) — for metrics."""
+        return self._last_event_at
 
     # ------------------------------------------------------------------ #
     # Lifecycle                                                            #
@@ -611,7 +622,7 @@ class NamespaceCache:
             new_index[meta.name] = dict(meta.annotations or {})
         with self._lock:
             self._namespaces = new_index
-            self._last_list_at = time.time()
+            self._last_list_at = self._last_event_at = time.time()
         self._ready.set()
         enabled = sum(1 for ann in new_index.values() if is_namespace_enabled(ann))
         _log.info("namespace cache populated: %d total, %d opted in",
@@ -633,6 +644,7 @@ class NamespaceCache:
             w.stop()
 
     def _apply_event(self, event: dict) -> None:
+        self._last_event_at = time.time()
         kind = event.get("type")
         obj = event.get("object")
         if obj is None:

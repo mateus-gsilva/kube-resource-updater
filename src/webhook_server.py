@@ -380,11 +380,17 @@ def _register_metric_callbacks(cr_cache, ns_cache, rollout_trigger, cert_expiry_
         return [({"cache": name}, now - listed_at)
                 for name, c in caches.items() for listed_at in [c.stats()[1]] if listed_at is not None]
 
+    def _event_age():
+        now = time.time()
+        return [({"cache": name}, now - last) for name, c in caches.items()
+                for last in [c.last_event_at()] if last is not None]
+
     def _ready():
         return [({"cache": name}, 1.0 if c.ready() else 0.0) for name, c in caches.items()]
 
     _metrics.get().callback_gauge("resource_updater_webhook_cache_objects", _objects)
     _metrics.get().callback_gauge("resource_updater_webhook_cache_age_seconds", _age)
+    _metrics.get().callback_gauge("resource_updater_webhook_cache_last_event_age_seconds", _event_age)
     _metrics.get().callback_gauge("resource_updater_webhook_cache_ready", _ready)
     if rollout_trigger is not None:
         _metrics.get().callback_gauge("resource_updater_webhook_rollout_queue_depth",
