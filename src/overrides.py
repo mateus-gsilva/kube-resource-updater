@@ -143,6 +143,16 @@ def _parse_str(s: str) -> str:
     return s
 
 
+def _parse_limit_policy(s: str) -> str:
+    """Canonical limit-policy name; raises on anything unknown (caller drops
+    the annotation with a warning, so the inherited policy stays in force)."""
+    from src.config import LIMIT_POLICIES, _limit_policy
+    val = _limit_policy(s, default="")
+    if val not in LIMIT_POLICIES:
+        raise ValueError(f"expected one of {', '.join(LIMIT_POLICIES)}, got {s!r}")
+    return val
+
+
 # (target, field, parser) per camelCase key. "target" is the dataclass that
 # owns the attribute; "field" is its Python attribute name (snake_case).
 _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
@@ -201,6 +211,14 @@ _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
     "maxChangePercent":      ("resource", "max_change_percent",      _parse_float),
     # Hours between non-OOM changes of one workload's CR (0 = off).
     "cooldownHours":         ("resource", "cooldown_hours",          _parse_float),
+    # Limit policy (compute | raiseLimitsIfNeeded | keepLimits). `limitPolicy`
+    # sets both resources; the per-resource keys win within one merged
+    # annotation set. See `apply` for how `limitPolicy` resets helm-level
+    # per-resource values.
+    "limitPolicy":           ("resource", "limit_policy",            _parse_limit_policy),
+    "cpuLimitPolicy":        ("resource", "cpu_limit_policy",        _parse_limit_policy),
+    "memoryLimitPolicy":     ("resource", "memory_limit_policy",     _parse_limit_policy),
+    "limitRaiseRatio":       ("resource", "limit_raise_ratio",       _parse_float),
 }
 
 # Public set of key names callers can introspect (e.g. for a `--list-keys`
@@ -410,6 +428,13 @@ def apply(base: Config, overrides: Mapping[str, Any]) -> Config:
             config_overrides[attr] = value
         elif target == "resource":
             resource_overrides[attr] = value
+
+    # A generic `limitPolicy` replaces whatever the lower layers set per
+    # resource (helm cpuLimitPolicy / memoryLimitPolicy); per-resource keys in
+    # the same merged annotation set still win over it.
+    if "limitPolicy" in overrides:
+        resource_overrides.setdefault("cpu_limit_policy", None)
+        resource_overrides.setdefault("memory_limit_policy", None)
 
     new_resource = (
         dataclasses.replace(base.resource, **resource_overrides)

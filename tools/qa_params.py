@@ -116,6 +116,7 @@ Run:
 #   section_gitops_unreadable_live_state          gitops — unreadable live CRs leave that namespace's file untouched
 #   section_prometheus_auth_headers                Prometheus — request headers, auth, empty-tenant guard
 #   section_webhook_tls_existing_secret            Webhook TLS — existingSecret mode (chart render + reconciler no-op + reload)
+#   section_limit_policy                           limitPolicy — compute | raiseLimitsIfNeeded | keepLimits
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -12868,7 +12869,7 @@ def section_prometheus_auth_headers() -> None:
         _prom._restart_status.clear()
 
     # ── headers reach every Prometheus call ──────────────────────────────
-    _prom.configure_request_auth(headers={"X-Scope-OrgID": "acme"})
+    _prom.configure_request_auth(headers={"X-Tenant-Id": "acme"})
     _clear_caches()
     seen: list[dict] = []
 
@@ -12893,20 +12894,20 @@ def section_prometheus_auth_headers() -> None:
         _prom.check_connectivity(u)
         _prom.check_data_access(u)
     _check("[headers] every call carried headers (targets, status/config, 6 queries, buildinfo, sanity)",
-           len(seen) >= 12 and all(s.get("headers", {}).get("X-Scope-OrgID") == "acme" for s in seen), True)
+           len(seen) >= 12 and all(s.get("headers", {}).get("X-Tenant-Id") == "acme" for s in seen), True)
     _check("[headers] scrape-interval detection sent the tenant header",
-           all(s.get("headers", {}).get("X-Scope-OrgID") == "acme"
+           all(s.get("headers", {}).get("X-Tenant-Id") == "acme"
                for s in seen if "/targets" in s["url"] or "/status/config" in s["url"]), True)
 
     # ── bearer / basic ───────────────────────────────────────────────────
-    _prom.configure_request_auth(headers={"X-Scope-OrgID": "acme"}, bearer_token="tok-123")
+    _prom.configure_request_auth(headers={"X-Tenant-Id": "acme"}, bearer_token="tok-123")
     _clear_caches()
     seen.clear()
     with patch("src.prometheus.requests.get", side_effect=_fake_get):
         _prom.query_memory_max_bytes("http://prom-bearer:9090", "ns", "c", "w", "7d")
     h = seen[0].get("headers", {})
     _check("[bearer] Authorization: Bearer <token> sent", h.get("Authorization"), "Bearer tok-123")
-    _check("[bearer] tenant header kept next to the token", h.get("X-Scope-OrgID"), "acme")
+    _check("[bearer] tenant header kept next to the token", h.get("X-Tenant-Id"), "acme")
 
     _prom.configure_request_auth(basic_username="svc", basic_password="pw")
     _clear_caches()
@@ -12984,15 +12985,15 @@ def section_prometheus_auth_headers() -> None:
     for k in ("PROMETHEUS_HEADERS", "PROMETHEUS_BEARER_TOKEN",
               "PROMETHEUS_BASIC_AUTH_USERNAME", "PROMETHEUS_BASIC_AUTH_PASSWORD"):
         os.environ.pop(k, None)
-    cfg = _load("  prometheusHeaders:\n    X-Scope-OrgID: acme\n", {})
-    _check("[config] prometheusHeaders map parsed", cfg.prometheus_headers, {"X-Scope-OrgID": "acme"})
+    cfg = _load("  prometheusHeaders:\n    X-Tenant-Id: acme\n", {})
+    _check("[config] prometheusHeaders map parsed", cfg.prometheus_headers, {"X-Tenant-Id": "acme"})
     _check("[config] sanity query defaults to count(up)", cfg.prometheus_sanity_query, "count(up)")
-    cfg = _load("  prometheusHeaders:\n    X-Scope-OrgID: acme\n",
-                {"PROMETHEUS_HEADERS": _json.dumps({"x-scope-orgid": "globex", "X-Api-Key": "k"}),
+    cfg = _load("  prometheusHeaders:\n    X-Tenant-Id: acme\n",
+                {"PROMETHEUS_HEADERS": _json.dumps({"x-tenant-id": "globex", "X-Api-Key": "k"}),
                  "PROMETHEUS_BEARER_TOKEN": "tok"})
     _check("[config] env (Secret) headers override the ConfigMap ones case-insensitively",
            {k.lower(): v for k, v in cfg.prometheus_headers.items()},
-           {"x-scope-orgid": "globex", "x-api-key": "k"})
+           {"x-tenant-id": "globex", "x-api-key": "k"})
     _check("[config] bearer token read from env", cfg.prometheus_bearer_token, "tok")
     cfg = _load("  prometheusSanityQuery: ''\n", {})
     _check("[config] empty prometheusSanityQuery honoured (guard off)", cfg.prometheus_sanity_query, "")
@@ -13011,7 +13012,7 @@ def section_prometheus_auth_headers() -> None:
     base.create_mr = False
     base.git_token = "t"
     base.cr_writeback = CrWritebackConfig(repo_url="https://x", path="overrides")
-    _check("[validate] plain header ok", (setattr(base, "prometheus_headers", {"X-Scope-OrgID": "acme"}), _exit(base))[1], None)
+    _check("[validate] plain header ok", (setattr(base, "prometheus_headers", {"X-Tenant-Id": "acme"}), _exit(base))[1], None)
     base.prometheus_headers = {"Bad Name": "x"}
     _check("[validate] invalid header name rejected", _exit(base), 2)
     base.prometheus_headers = {"X-A": "a\r\nInjected: 1"}
@@ -13071,10 +13072,10 @@ def section_prometheus_auth_headers() -> None:
     _check("[chart] basic username without password key fails the render", rc != 0, True)
     r = subprocess.run([helm, "template", "kru", chart_dir,
                         "--set", "config.prometheusUrl=http://p:9090", "--set", "config.writebackMode=direct",
-                        "--set", "config.prometheusHeaders.X-Scope-OrgID=acme",
+                        "--set", "config.prometheusHeaders.X-Tenant-Id=acme",
                         "--show-only", "templates/configmap.yaml"], capture_output=True, text=True)
     _check("[chart] plain tenant header lands in the ConfigMap",
-           "prometheusHeaders:" in r.stdout and "X-Scope-OrgID: acme" in r.stdout, True)
+           "prometheusHeaders:" in r.stdout and "X-Tenant-Id: acme" in r.stdout, True)
     _check("[chart] no credential value ever lands in the ConfigMap",
            "PROMETHEUS_BEARER_TOKEN" in r.stdout, False)
     _prom.configure_request_auth()
@@ -13317,6 +13318,313 @@ def section_webhook_tls_existing_secret() -> None:
     src = _inspect.getsource(_main.cmd_webhook)
     _check("[wiring] cmd_webhook reads WEBHOOK_TLS_MODE", "WEBHOOK_TLS_MODE" in src, True)
     _check("[wiring] webhook server receives the reconciler for hot reload", "cert_reloader" in src, True)
+
+
+def section_limit_policy() -> None:
+    """`limitPolicy: compute | raiseLimitsIfNeeded | keepLimits` (per resource).
+
+    Motivation: runtimes that size themselves from the container limit at
+    render time (JVM heap from the memory limit) and admission policies that
+    require limits >= requests. Invariants checked end to end through the real
+    admission patch builder: a limit present in the pod template survives
+    (unless emitCpuLimits=false drops CPU) and limit >= request on every
+    container.
+    """
+    _section("limitPolicy — compute | raiseLimitsIfNeeded | keepLimits")
+
+    import copy as _copy
+    from types import SimpleNamespace
+    from src.config import ResourceConfig as _RC
+    from src.overrides import parse_annotations
+    from src.webhook_cache import ContainerOverride, ResourceOverride
+    from src.webhook_patch import build_patches
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback import _parse_cpu_m, _parse_memory_bytes
+    from src.writeback_webhook import OomEvent, _build_containers_payload
+
+    P = "kube-resource-updater."
+    M = 1024 * 1024
+
+    # ── config / annotations ─────────────────────────────────────────────
+    d = _RC()
+    _check("[default] limitPolicy defaults to compute (current behaviour)", d.limit_policy, "compute")
+    _check("[default] effective cpu/memory policy inherit the generic one",
+           (d.effective_cpu_limit_policy, d.effective_memory_limit_policy), ("compute", "compute"))
+    _check("[default] limitRaiseRatio defaults to 1.0", d.limit_raise_ratio, 1.0)
+    rc = _RC.from_dict({"limitPolicy": "keepLimits", "memoryLimitPolicy": "raiseLimitsIfNeeded",
+                        "limitRaiseRatio": "1.25"})
+    _check("[config] generic + per-resource policy parsed",
+           (rc.effective_cpu_limit_policy, rc.effective_memory_limit_policy, rc.limit_raise_ratio),
+           ("keepLimits", "raiseLimitsIfNeeded", 1.25))
+    _check("[config] env fallback parsed",
+           (lambda: (os.environ.__setitem__("LIMIT_POLICY", "keepLimits"),
+                     _RC.from_env().limit_policy,
+                     os.environ.pop("LIMIT_POLICY"))[1])(), "keepLimits")
+
+    base = _base_config()
+    eff = resolve_for_workload(base, {P + "limitPolicy": "keepLimits"}, {}).resource
+    _check("[hier] namespace limitPolicy applies to both resources",
+           (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("keepLimits", "keepLimits"))
+    eff = resolve_for_workload(base, {P + "limitPolicy": "keepLimits"},
+                               {P + "memoryLimitPolicy": "compute"}).resource
+    _check("[hier] workload per-resource key overrides the namespace generic key",
+           (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("keepLimits", "compute"))
+    helm = _base_config()
+    helm.resource.cpu_limit_policy = "keepLimits"
+    eff = resolve_for_workload(helm, {}, {P + "limitPolicy": "compute"}).resource
+    _check("[hier] a generic annotation replaces a helm per-resource value (hierarchy holds)",
+           (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("compute", "compute"))
+    eff = resolve_for_workload(base, {}, {P + "limitRaiseRatio": "2"}).resource
+    _check("[hier] limitRaiseRatio annotation", eff.limit_raise_ratio, 2.0)
+    parsed = parse_annotations({P + "limitPolicy": "bogus", P + "cpuLimitPolicy": "KEEPLIMITS",
+                                P + "memoryLimitPolicy": "", P + "limitRaiseRatio": "abc"},
+                               scope="workload")
+    _check("[annotation] unknown policy / empty / non-numeric ratio dropped (warning), valid kept",
+           parsed, {"cpuLimitPolicy": "keepLimits"})
+    eff = resolve_for_workload(base, {}, {P + "limitPolicy": "bogus"}).resource
+    _check("[annotation] a bad annotation leaves the inherited policy in force",
+           eff.effective_memory_limit_policy, "compute")
+
+    def _exit(rc_):
+        cfg_ = _base_config()
+        cfg_.create_mr = False
+        cfg_.prometheus_url = "http://prom:9090"
+        cfg_.resource = rc_
+        try:
+            cfg_.validate()
+            return None
+        except SystemExit as exc:
+            return exc.code
+    _check("[validate] unknown limitPolicy rejected", _exit(_RC(limit_policy="bogus")), 2)
+    _check("[validate] unknown per-resource policy rejected", _exit(_RC(cpu_limit_policy="nope")), 2)
+    _check("[validate] limitRaiseRatio < 1 rejected (would leave limit < request)",
+           _exit(_RC(limit_raise_ratio=0.9)), 2)
+    _check("[validate] valid policy accepted", _exit(_RC(limit_policy="keepLimits", limit_raise_ratio=1.5)), None)
+
+    # ── payload ──────────────────────────────────────────────────────────
+    def _cfg(**kw):
+        c = _base_config()
+        c.prometheus_url = "http://prom:9090"
+        for k, v in kw.items():
+            if hasattr(c.resource, k):
+                setattr(c.resource, k, v)
+            else:
+                setattr(c, k, v)
+        return c
+
+    def _rec(template=None):
+        return _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                     containers=[_CRec(container_name="app", template_resources=template or {})])
+
+    def _build(cfg, template=None, live=None, events=None, prom=None, state_extra=None):
+        prom = prom or SimpleNamespace(cpu_request_m=200, memory_request_bytes=128 * M,
+                                       cpu_limit_m=800, memory_limit_bytes=384 * M)
+        state = dict(state_extra or {})
+        if live is not None:
+            state["containers"] = {"app": live}
+        with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", return_value=prom):
+            payload, ann, _h = _build_containers_payload(
+                _rec(template), cfg, oom_state=state or None, oom_events=events or {},
+                oom_eligible=True, health_gate_enabled=False)
+        return payload, ann
+
+    def _admit(template, payload):
+        """Run the CR through the real patch builder on a pod with `template`; return final resources."""
+        pod = {"metadata": {"namespace": "ns", "annotations": {"a": "b"}},
+               "spec": {"containers": [{"name": "app", "resources": _copy.deepcopy(template)}]}}
+        if not template:
+            pod["spec"]["containers"][0].pop("resources")
+        ro = ResourceOverride(
+            namespace="ns", name="api", selector_match_labels={},
+            containers=tuple(ContainerOverride(name=e["name"], requests=e.get("requests", {}),
+                                               limits=e.get("limits", {}), limits_set="limits" in e)
+                             for e in payload))
+        res = pod["spec"]["containers"][0].setdefault("resources", {})
+        for op in build_patches(pod, [ro]):
+            if not op.path.startswith("/spec/containers/0/resources"):
+                continue
+            rest = op.path[len("/spec/containers/0/resources"):].strip("/")
+            if rest == "":
+                res.clear()
+                res.update(op.value)
+            elif op.op == "remove":
+                res.pop(rest, None)
+            else:
+                res[rest] = op.value
+        return res
+
+    def _ge(lim, req, key):
+        parse = _parse_cpu_m if key == "cpu" else _parse_memory_bytes
+        return parse(lim) >= parse(req)
+
+    T = {"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "500m", "memory": "256Mi"}}
+
+    # compute (default) is unchanged
+    p, _a = _build(_cfg(), T)
+    _check("[compute] default emits the Prometheus-computed limits",
+           p[0]["limits"], {"cpu": "800m", "memory": "384Mi"})
+
+    # keepLimits
+    p, _a = _build(_cfg(limit_policy="keepLimits"), T)
+    _check("[keep] no limits emitted at all (pod keeps its template limits)", "limits" in p[0], False)
+    _check("[keep] requests still computed", p[0]["requests"], {"cpu": "200m", "memory": "128Mi"})
+    _check("[keep] admitted pod still has the template limits", _admit(T, p)["limits"], T["limits"])
+    big = SimpleNamespace(cpu_request_m=900, memory_request_bytes=512 * M, cpu_limit_m=2000, memory_limit_bytes=1024 * M)
+    p, _a = _build(_cfg(limit_policy="keepLimits"), T, prom=big)
+    _check("[keep] request above the template limit is clamped to it (cpu + memory)",
+           p[0]["requests"], {"cpu": "500m", "memory": "256Mi"})
+    _check("[keep] clamped request keeps limit >= request after admission",
+           all(_ge(_admit(T, p)["limits"][k], p[0]["requests"][k], k) for k in ("cpu", "memory")), True)
+    p, _a = _build(_cfg(limit_policy="keepLimits"), {}, prom=big)
+    _check("[keep] template without limits: nothing emitted, nothing to clamp against",
+           ("limits" in p[0], p[0]["requests"]), (False, {"cpu": "900m", "memory": "512Mi"}))
+    p, _a = _build(_cfg(limit_policy="keepLimits"), {"limits": {"memory": "256Mi"}}, prom=big)
+    _check("[keep] only the resource that has a template limit is clamped",
+           p[0]["requests"], {"cpu": "900m", "memory": "256Mi"})
+    p, _a = _build(_cfg(limit_policy="keepLimits", min_memory_request_mi=512), T, prom=big)
+    _check("[keep] the limit clamp wins over a request floor (request > limit would be rejected)",
+           p[0]["requests"]["memory"], "256Mi")
+    live_hi = {"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "4", "memory": "2Gi"}}
+    p, _a = _build(_cfg(limit_policy="keepLimits", grow_only=True), T, live=live_hi)
+    _check("[keep] growOnly cannot resurrect a larger live CR limit", "limits" in p[0], False)
+    p, _a = _build(_cfg(limit_policy="keepLimits", max_change_percent=10), T, live=live_hi)
+    _check("[keep] maxChangePercent still caps the request, limit untouched",
+           ("limits" in p[0], p[0]["requests"]["memory"]), (False, "70Mi"))
+
+    # mixed resources: pin the kept limit, otherwise the webhook's whole-subtree replace would drop it
+    p, _a = _build(_cfg(memory_limit_policy="keepLimits"), T)
+    _check("[mixed] cpu computed + memory kept: memory limit pinned to the template value",
+           p[0]["limits"], {"cpu": "800m", "memory": "256Mi"})
+    _check("[mixed] admitted pod keeps its template memory limit",
+           _admit(T, p)["limits"]["memory"], "256Mi")
+    p, _a = _build(_cfg(cpu_limit_policy="keepLimits"), T)
+    _check("[mixed] cpu kept + memory computed: cpu limit pinned",
+           p[0]["limits"], {"cpu": "500m", "memory": "384Mi"})
+
+    # raiseLimitsIfNeeded
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), T)
+    _check("[raise] request below the limit: limit left alone (nothing emitted)",
+           "limits" in p[0], False)
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), T, prom=big)
+    _check("[raise] request above the limit: limit raised to the request (ratio 1.0)",
+           p[0]["limits"], {"cpu": "900m", "memory": "512Mi"})
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded", limit_raise_ratio=1.5), T, prom=big)
+    _check("[raise] configurable ratio: limit = request x 1.5",
+           p[0]["limits"], {"cpu": "1350m", "memory": "768Mi"})
+    only_mem = SimpleNamespace(cpu_request_m=200, memory_request_bytes=512 * M, cpu_limit_m=800, memory_limit_bytes=384 * M)
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), T, prom=only_mem)
+    _check("[raise] only the resource whose request exceeds its limit is raised (cpu limit pinned)",
+           p[0]["limits"], {"cpu": "500m", "memory": "512Mi"})
+    live_lim = {"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "1", "memory": "300Mi"}}
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), T, live=live_lim)
+    _check("[raise] the live CR limit is the baseline, emitted as is (not the template's)",
+           p[0]["limits"], {"cpu": "1", "memory": "300Mi"})
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), T, live=live_lim, prom=big)
+    _check("[raise] live baseline exceeded: raised from the live value to the request",
+           p[0]["limits"], {"cpu": "1", "memory": "512Mi"})
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), {}, prom=big)
+    _check("[raise] no limit anywhere: none invented", "limits" in p[0], False)
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded", limit_raise_ratio=2, max_memory_limit_mi=600), T, prom=big)
+    _check("[raise] ratio is trimmed by maxMemoryLimitMi but never below the request",
+           p[0]["limits"]["memory"], "600Mi")
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded", max_memory_limit_mi=400), T, prom=big)
+    _check("[raise] a ceiling below the request still yields limit >= request",
+           p[0]["limits"]["memory"], "512Mi")
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded", shrink_only=True), T, prom=big,
+                   live={"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "500m", "memory": "256Mi"}})
+    _check("[raise] shrinkOnly cannot leave limit < request (the invariant wins)",
+           _ge(p[0].get("limits", {}).get("memory", "256Mi"), p[0]["requests"]["memory"], "memory"), True)
+
+    # emitCpuLimits interplay
+    p, _a = _build(_cfg(limit_policy="keepLimits", emit_cpu_limits=False), T)
+    _check("[emitCpu] keepLimits + emitCpuLimits=false: cpu limit dropped, memory limit pinned",
+           p[0]["limits"], {"memory": "256Mi"})
+    _check("[emitCpu] admitted pod: memory limit kept, cpu limit gone",
+           _admit(T, p)["limits"], {"memory": "256Mi"})
+    p, _a = _build(_cfg(limit_policy="keepLimits", emit_cpu_limits=False), {"limits": {"cpu": "500m"}})
+    _check("[emitCpu] only a cpu template limit: explicit empty limits removes it", p[0]["limits"], {})
+    p, _a = _build(_cfg(cpu_limit_policy="raiseLimitsIfNeeded", emit_cpu_limits=False), T, prom=big)
+    _check("[emitCpu] emitCpuLimits=false wins over a cpu policy; memory policy compute untouched",
+           p[0]["limits"], {"memory": "1Gi"})
+    p, _a = _build(_cfg(limit_policy="keepLimits", emit_cpu_limits=False), T, prom=big)
+    _check("[emitCpu] no cpu clamp when no cpu limit will be in force (memory still clamped)",
+           p[0]["requests"], {"cpu": "900m", "memory": "256Mi"})
+
+    # OOM interplay: the bump still raises the memory limit — that is the point
+    trap = OomEvent(namespace="ns", workload_name="api", container="app",
+                    finished_at="2026-01-01T00:00:00Z", trap_limit_bytes=256 * M)
+    for pol in ("keepLimits", "raiseLimitsIfNeeded"):
+        p, ann = _build(_cfg(limit_policy=pol), T, events={"app": trap})
+        _check(f"[oom/{pol}] fresh OOM raises the memory limit to trap x oomBumpFactor",
+               p[0]["limits"]["memory"], "384Mi")
+        _check(f"[oom/{pol}] cpu limit still pinned to the template", p[0]["limits"]["cpu"], "500m")
+        _check(f"[oom/{pol}] floor annotation recorded",
+               ann.get("kube-resource-updater.io/oom-floor.app"), "384Mi")
+        _check(f"[oom/{pol}] limit >= request after admission",
+               all(_ge(_admit(T, p)["limits"][k], p[0]["requests"][k], k) for k in ("cpu", "memory")), True)
+        sticky = {"floor": {"app": 384 * M}, "last_event": {"app": "2026-01-01T00:00:00Z"},
+                  "containers": {"app": {"requests": p[0]["requests"], "limits": p[0]["limits"]}}}
+        p2, _a = _build(_cfg(limit_policy=pol), T, state_extra=sticky)
+        _check(f"[oom/{pol}] sticky floor keeps the bumped memory limit on later syncs",
+               p2[0]["limits"]["memory"], "384Mi")
+    p, _a = _build(_cfg(limit_policy="keepLimits"), T, events={"app": trap}, prom=big)
+    _check("[oom/keep] request clamp follows the bumped limit, not the template's",
+           _parse_memory_bytes(p[0]["requests"]["memory"]) <= _parse_memory_bytes(p[0]["limits"]["memory"]), True)
+    p, ann = _build(_cfg(limit_policy="keepLimits", shrink_only=True), T, events={"app": trap},
+                    live={"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "500m", "memory": "256Mi"}})
+    _check("[oom/keep] shrinkOnly still suppresses the bump (existing precedence kept)",
+           "kube-resource-updater.io/oom-floor.app" in ann, False)
+
+    # ── invariants over the whole matrix, end to end through admission ───
+    bad = []
+    for pol in ("compute", "keepLimits", "raiseLimitsIfNeeded"):
+        for emit_cpu in (True, False):
+            for tmpl in (T, {}, {"limits": {"memory": "256Mi"}}, {"limits": {"cpu": "500m"}}):
+                for pr in (None, big):
+                    for ev in (None, trap):
+                        for mn in (0, 300):
+                            cfg = _cfg(limit_policy=pol, emit_cpu_limits=emit_cpu, min_memory_request_mi=mn)
+                            payload, _a = _build(cfg, tmpl, prom=pr, events={"app": ev} if ev else None)
+                            if not payload:
+                                continue
+                            res = _admit(tmpl, payload)
+                            lim, req = res.get("limits", {}), res.get("requests", {})
+                            for k in ("cpu", "memory"):
+                                if lim.get(k) and req.get(k) and not _ge(lim[k], req[k], k):
+                                    bad.append(("lim<req", pol, emit_cpu, k, lim, req))
+                                if pol != "compute" and (tmpl.get("limits") or {}).get(k) and not lim.get(k) \
+                                        and not (k == "cpu" and not emit_cpu):
+                                    bad.append(("template limit lost", pol, emit_cpu, k, lim))
+    _check("[invariants] limit >= request and template limits preserved over policy x emitCpu x template x oom x floor",
+           bad[:3], [])
+
+    # ── chart ────────────────────────────────────────────────────────────
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if helm and os.path.isdir(chart_dir):
+        def _cm(*sets):
+            cmd = [helm, "template", "kru", chart_dir, "--set", "config.prometheusUrl=http://p:9090",
+                   "--set", "config.writebackMode=direct", "--show-only", "templates/configmap.yaml"]
+            for kv in sets:
+                cmd += ["--set", kv]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            return r.returncode, r.stdout + r.stderr
+        rc_, out = _cm()
+        _check("[chart] default renders limitPolicy: compute", (rc_, "limitPolicy: compute" in out), (0, True))
+        rc_, out = _cm("config.limitPolicy=keepLimits", "config.memoryLimitPolicy=raiseLimitsIfNeeded",
+                       "config.limitRaiseRatio=1.5")
+        _check("[chart] policies and ratio reach the ConfigMap",
+               ("limitPolicy: keepLimits" in out, "memoryLimitPolicy: raiseLimitsIfNeeded" in out,
+                "limitRaiseRatio: \"1.5\"" in out), (True, True, True))
+        rc_, _o = _cm("config.limitPolicy=bogus")
+        _check("[chart] unknown policy rejected by the schema", rc_ != 0, True)
+        rc_, _o = _cm("config.cpuLimitPolicy=bogus")
+        _check("[chart] unknown per-resource policy rejected by the schema", rc_ != 0, True)
+        with open(os.path.join(chart_dir, "values.yaml"), encoding="utf-8") as fh:
+            _vals = fh.read()
+        _check("[chart] values.yaml documents @param config.limitPolicy", "@param config.limitPolicy " in _vals, True)
 
 
 def section_overrides_unit_file() -> None:
@@ -13693,6 +14001,7 @@ def main() -> int:
     section_gitops_unreadable_live_state()
     section_prometheus_auth_headers()
     section_webhook_tls_existing_secret()
+    section_limit_policy()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

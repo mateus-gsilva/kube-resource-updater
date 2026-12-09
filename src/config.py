@@ -81,6 +81,20 @@ def _int_bound(val, default: int = 0, *, field: str = "") -> int:
     return int(val)
 
 
+# ── Limit policy ──────────────────────────────────────────────────────────── #
+LIMIT_POLICIES = ("compute", "raiseLimitsIfNeeded", "keepLimits")
+_LIMIT_POLICY_BY_LOWER = {p.lower(): p for p in LIMIT_POLICIES}
+
+
+def _limit_policy(val, default: "str | None" = "compute") -> "str | None":
+    """Canonical limit-policy name (case-insensitive); unknown strings pass
+    through unchanged so `Config.validate` can name them; empty -> `default`."""
+    if val is None or str(val).strip() == "":
+        return default
+    raw = str(val).strip()
+    return _LIMIT_POLICY_BY_LOWER.get(raw.lower(), raw)
+
+
 # ── Prometheus access (headers / auth) ───────────────────────────────────── #
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
 _PROM_AUTH_ENV = (
@@ -212,6 +226,30 @@ class ResourceConfig:
     # Minimum hours between two non-OOM changes of one workload's CR,
     # measured from the CR's `last-changed` annotation. 0 disables.
     cooldown_hours: float = 0.0
+    # ── Limit policy ─────────────────────────────────────────────────────
+    # How a container's LIMIT is decided, per resource (see
+    # docs/reference.md "Limit policy"):
+    #   compute              limits come from the Prometheus peak / multipliers
+    #   raiseLimitsIfNeeded  never change the pod's current limit (live CR
+    #                        value, else pod-template value) unless the new
+    #                        request exceeds it; then raise it to
+    #                        request x limit_raise_ratio
+    #   keepLimits           never emit a limit; the pod keeps its template
+    #                        limit and the request is clamped to it
+    # `limit_policy` is the default for both resources; the per-resource
+    # fields (None = inherit) override it.
+    limit_policy: str = "compute"
+    cpu_limit_policy: "str | None" = None
+    memory_limit_policy: "str | None" = None
+    limit_raise_ratio: float = 1.0
+
+    @property
+    def effective_cpu_limit_policy(self) -> str:
+        return self.cpu_limit_policy or self.limit_policy
+
+    @property
+    def effective_memory_limit_policy(self) -> str:
+        return self.memory_limit_policy or self.limit_policy
 
     @property
     def effective_cpu_request_margin(self) -> float:
@@ -284,6 +322,10 @@ class ResourceConfig:
             emit_cpu_limits=_bool(d.get("emitCpuLimits", True), default=True),
             max_change_percent=float(d.get("maxChangePercent", 0) or 0),
             cooldown_hours=float(d.get("cooldownHours", 0) or 0),
+            limit_policy=_limit_policy(d.get("limitPolicy")),
+            cpu_limit_policy=_limit_policy(d.get("cpuLimitPolicy"), default=None),
+            memory_limit_policy=_limit_policy(d.get("memoryLimitPolicy"), default=None),
+            limit_raise_ratio=float(d.get("limitRaiseRatio", 1.0) or 1.0),
         )
 
     @classmethod
@@ -322,6 +364,10 @@ class ResourceConfig:
             emit_cpu_limits=os.environ.get("EMIT_CPU_LIMITS", "true").lower() in ("1", "true", "yes"),
             max_change_percent=float(os.environ.get("MAX_CHANGE_PERCENT", "0") or 0),
             cooldown_hours=float(os.environ.get("COOLDOWN_HOURS", "0") or 0),
+            limit_policy=_limit_policy(os.environ.get("LIMIT_POLICY")),
+            cpu_limit_policy=_limit_policy(os.environ.get("CPU_LIMIT_POLICY"), default=None),
+            memory_limit_policy=_limit_policy(os.environ.get("MEMORY_LIMIT_POLICY"), default=None),
+            limit_raise_ratio=float(os.environ.get("LIMIT_RAISE_RATIO", "1.0") or 1.0),
         )
 
 
@@ -417,7 +463,7 @@ class Config:
     direct_adopt_foreign_crs: bool = False
     # ── Prometheus access ────────────────────────────────────────────────
     # Static request headers for every Prometheus call (e.g. a multi-tenant
-    # `X-Scope-OrgID`), merged from `config.prometheusHeaders` (ConfigMap,
+    # `X-Tenant-Id`), merged from `config.prometheusHeaders` (ConfigMap,
     # plain values) and the PROMETHEUS_HEADERS env (JSON object, from a
     # Secret). Credentials only ever arrive via env: PROMETHEUS_BEARER_TOKEN
     # or PROMETHEUS_BASIC_AUTH_USERNAME / _PASSWORD. The sanity query must
@@ -564,6 +610,23 @@ class Config:
             errors.append(
                 f"config.maxChangePercent = {rc.max_change_percent} is negative — "
                 f"use 0 to disable the per-sync change cap"
+            )
+
+        for attr, label in [
+            ("limit_policy",         "config.limitPolicy"),
+            ("cpu_limit_policy",     "config.cpuLimitPolicy"),
+            ("memory_limit_policy",  "config.memoryLimitPolicy"),
+        ]:
+            val = getattr(rc, attr)
+            if val is not None and val not in LIMIT_POLICIES:
+                errors.append(
+                    f"{label} = {val!r} is not a valid limit policy. "
+                    f"Allowed values: {', '.join(LIMIT_POLICIES)}."
+                )
+        if not (1.0 <= rc.limit_raise_ratio <= 10.0):
+            errors.append(
+                f"config.limitRaiseRatio = {rc.limit_raise_ratio} is out of range [1.0, 10.0] — "
+                f"a ratio below 1 would leave the raised limit under the request"
             )
 
         if rc.cooldown_hours < 0:

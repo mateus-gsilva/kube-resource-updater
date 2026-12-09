@@ -158,6 +158,10 @@ def _log_global_config(cfg: Config) -> None:
     if cfg.is_direct:     flags.append("writebackMode=direct")
     elif not cfg.create_mr: flags.append("createMr=false")
     if rc.round_values:   flags.append("roundValues=true")
+    if rc.effective_cpu_limit_policy != "compute":
+        flags.append(f"cpuLimitPolicy={rc.effective_cpu_limit_policy}")
+    if rc.effective_memory_limit_policy != "compute":
+        flags.append(f"memoryLimitPolicy={rc.effective_memory_limit_policy}")
     if flags:
         _log.info("[config] flags: %s", "  ".join(flags))
 
@@ -194,6 +198,9 @@ def _log_effective_overrides(rec: WorkloadRecommendation, eff: Config, base: Con
         ("emitCpuLimits",    rc.emit_cpu_limits,          brc.emit_cpu_limits,         str),
         ("maxChangePct",     rc.max_change_percent,       brc.max_change_percent,      lambda v: f"{v:g}%"),
         ("cooldownHours",    rc.cooldown_hours,           brc.cooldown_hours,          lambda v: f"{v:g}h"),
+        ("cpuLimitPolicy",   rc.effective_cpu_limit_policy,    brc.effective_cpu_limit_policy,    str),
+        ("memoryLimitPolicy", rc.effective_memory_limit_policy, brc.effective_memory_limit_policy, str),
+        ("limitRaiseRatio",  rc.limit_raise_ratio,        brc.limit_raise_ratio,       lambda v: f"{v:g}x"),
     ]:
         if val != dval:
             parts.append(f"{name}={fmt(val)}")

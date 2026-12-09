@@ -17,7 +17,7 @@ _log = _log_module.get(__name__)
 # --------------------------------------------------------------------------- #
 # Request headers + auth                                                      #
 # --------------------------------------------------------------------------- #
-# Static headers (e.g. a multi-tenant `X-Scope-OrgID`) and optional bearer /
+# Static headers (e.g. a multi-tenant `X-Tenant-Id`) and optional bearer /
 # basic auth applied to EVERY Prometheus call: queries, scrape-interval
 # detection, connectivity and the data-access sanity query. Process-wide
 # because the tool talks to exactly one Prometheus; set once at startup via
@@ -755,8 +755,8 @@ DEFAULT_SANITY_QUERY = "count(up)"
 def check_data_access(url: str, query: str = DEFAULT_SANITY_QUERY) -> tuple[bool, str]:
     """Prove the configured URL + credentials can actually READ data.
 
-    Multi-tenant backends (Mimir, Cortex, Thanos receive, ...) answer HTTP 200
-    with an EMPTY result when the tenant header is missing or wrong, so a
+    Multi-tenant backends answer HTTP 200 with an EMPTY result when the tenant
+    header is missing or wrong, so a
     reachable URL proves nothing: every per-container query would then
     "succeed" with no series and the sync would run on nothing. A sanity query
     that must return at least one series (`count(up)` by default — every
@@ -785,7 +785,7 @@ def check_data_access(url: str, query: str = DEFAULT_SANITY_QUERY) -> tuple[bool
     if not result:
         return False, (f"{query!r} returned no series — the backend answered but holds no "
                        f"data for this caller. On a multi-tenant backend this is the wrong or "
-                       f"missing tenant header (e.g. config.prometheusHeaders X-Scope-OrgID); "
+                       f"missing tenant header (config.prometheusHeaders); "
                        f"otherwise the URL points at an empty Prometheus. Set "
                        f"config.prometheusSanityQuery to '' only if this backend has no `up` series")
     return True, f"{len(result)} series"

@@ -347,7 +347,7 @@ values, which would be ignored without a word.
 {{- end }}
 {{- if eq $tlsMode "existingSecret" }}
 {{- if not $tls.secretName }}
-{{- fail "webhook.tls.mode=existingSecret requires webhook.tls.secretName — the kubernetes.io/tls Secret (tls.crt + tls.key) to mount, e.g. produced by cert-manager." }}
+{{- fail "webhook.tls.mode=existingSecret requires webhook.tls.secretName — the kubernetes.io/tls Secret (tls.crt + tls.key) to mount, e.g. produced by a certificate controller." }}
 {{- end }}
 {{- if not $tls.caBundle }}
 {{- fail "webhook.tls.mode=existingSecret requires webhook.tls.caBundle — the base64-encoded PEM of the CA that signed the serving cert; without it the apiserver cannot verify the webhook." }}

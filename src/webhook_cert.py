@@ -27,8 +27,8 @@ Design choices, briefly:
     disk on aiohttp startup. Simpler than hot-reloading aiohttp's TLS
     context, and the rolling restart respects the PDB.
   * **Externally managed certs (`mode="existingSecret"`).** When the operator
-    provides the serving cert (cert-manager, an external-secrets operator, a
-    corporate PKI) the chart mounts that `kubernetes.io/tls` Secret and
+    provides the serving cert (any certificate controller, a secret-sync
+    operator, a corporate PKI) the chart mounts that `kubernetes.io/tls` Secret and
     supplies the caBundle itself. The reconciler then NEVER creates or
     patches the Secret nor any webhook configuration's caBundle — it makes no
     API call at all. It only watches the mounted files: a rotated cert is

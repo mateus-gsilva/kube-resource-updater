@@ -35,6 +35,11 @@ from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
 from src import log as _log_module
 from src.health import NOT_HELD, assess_container
+from src.limit_policy import (
+    COMPUTE as _LP_COMPUTE,
+    apply_limit_policy,
+    ensure_limit_covers_request,
+)
 from src.writeback import (
     ResourceBounds,
     _apply_grow_shrink,
@@ -1245,6 +1250,24 @@ def _build_containers_payload(
                     "limits": {"cpu": f"{cpu_cap_m}m", "memory": _fmt_memory(str(mem_lim_b))},
                 }
 
+        # ── (1b) Limit policy — seed ──────────────────────────────────────
+        # keepLimits / raiseLimitsIfNeeded decide the limit from the pod's
+        # own limits instead of the Prometheus peak. Seeded BEFORE the OOM
+        # steps so the bump starts from the limit the pod really runs with
+        # (the OOM trap), and asserted again after the policies below.
+        cpu_lp = rc.effective_cpu_limit_policy
+        mem_lp = rc.effective_memory_limit_policy
+        lp_managed = cpu_lp != _LP_COMPUTE or mem_lp != _LP_COMPUTE
+        lp_live = prev_res_lookup.get(c.container_name) if prev_res_lookup else None
+        lp_template = getattr(c, "template_resources", None) or {}
+        lp_passthrough: set[str] = set()
+        if lp_managed:
+            res, lp_passthrough, _lp_notes = apply_limit_policy(
+                res, cpu_policy=cpu_lp, memory_policy=mem_lp,
+                raise_ratio=rc.limit_raise_ratio, live=lp_live, template=lp_template,
+                bounds=bounds, emit_cpu_limits=rc.emit_cpu_limits,
+            )
+
         # ── OPERATION ORDER ────────────────────────────────
         # 1. Initial floors/ceilings already applied inside _build_container_resources.
         # 2. OOM bump if fresh event (computes desired lim/req; may be reverted
@@ -1327,6 +1350,15 @@ def _build_containers_payload(
             if floor_bytes:
                 res = _apply_oom_floor(res, floor_bytes, rc.memory_limit_multiplier)
 
+        # Memory limit an OOM bump / sticky floor imposed (0 = none). Used by
+        # the limit-policy assert below so a kept limit still rises for it.
+        oom_limit_bytes = 0
+        if oom_bump_attempted or (oom_floor_enabled and prior_floor.get(c.container_name)):
+            oom_limit_bytes = max(
+                oom_bump_target_bytes if oom_bump_attempted else 0,
+                prior_floor.get(c.container_name, 0) if oom_floor_enabled else 0,
+            )
+
         # ── (4) grow/shrink vs apiserver-source old_res ───────────────────
         # Operator policy — clamps res relative to what's currently in the
         # CR on the apiserver (source of truth for "what new pods will get").
@@ -1377,6 +1409,38 @@ def _build_containers_payload(
         # Hard invariants always win. If grow/shrink kept a value below the
         # floor or above the ceiling, this clamps it back into bounds.
         res = _enforce_floors(res, bounds)
+
+        # ── (5a) Limit policy — assert ────────────────────────────────────
+        # Final say on the limit of every policy-managed resource, after all
+        # request logic (Prometheus, floors, growOnly/shrinkOnly, change cap).
+        # A grow/shrink that suppressed the OOM bump keeps it suppressed: the
+        # OOM limit only applies while the memory limit still carries it.
+        if lp_managed:
+            mem_now = (res.get("limits") or {}).get("memory")
+            oom_survives = bool(mem_now) and _parse_memory_bytes(mem_now) >= oom_limit_bytes
+            res_pre_lp = res
+            res, lp_passthrough, lp_notes = apply_limit_policy(
+                res, cpu_policy=cpu_lp, memory_policy=mem_lp,
+                raise_ratio=rc.limit_raise_ratio, live=lp_live, template=lp_template,
+                bounds=bounds, oom_limit_bytes=oom_limit_bytes if oom_survives else 0,
+                emit_cpu_limits=rc.emit_cpu_limits,
+            )
+            for note in lp_notes:
+                _log.info("  [limit-policy] %s/%s/%s: %s",
+                          rec.namespace, rec.target_name, c.container_name, note)
+            if (cpu_lp != _LP_COMPUTE and not rc.emit_cpu_limits
+                    and (lp_template.get("limits") or {}).get("cpu")):
+                _log.info(
+                    "  [limit-policy] %s/%s/%s: emitCpuLimits=false overrides cpuLimitPolicy=%s — "
+                    "the template's CPU limit is removed",
+                    rec.namespace, rec.target_name, c.container_name, cpu_lp)
+            floor_req = (res_pre_lp.get("requests") or {})
+            if (res.get("requests") or {}) != floor_req:
+                _log.info(
+                    "  [limit-policy] %s/%s/%s: request lowered to stay within the kept limit "
+                    "(wins over minimum-request floors; a request above its limit is rejected "
+                    "at admission)", rec.namespace, rec.target_name, c.container_name)
+        res = ensure_limit_covers_request(res)
 
         # ── (5b) CPU-limit emission policy ────────────────────────────────
         # Applied last so no earlier step (Prometheus, cold-start synthesis,
@@ -1448,6 +1512,12 @@ def _build_containers_payload(
 
         requests = res.get("requests") or {}
         limits = res.get("limits") or {}
+        if lp_managed and rc.emit_cpu_limits and not any(k not in lp_passthrough for k in limits):
+            # Every limit is the pod template's own: emit none, so the webhook
+            # leaves the template's limits sub-tree alone. (With
+            # emitCpuLimits=false the sub-tree must be replaced to drop the
+            # CPU limit, so the kept memory limit is pinned instead.)
+            limits = {}
         if not requests and not limits:
             continue
 
