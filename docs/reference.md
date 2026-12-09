@@ -105,7 +105,32 @@ kubectl annotate namespace my-app kube-resource-updater.enabled=true
 
 That's the only required annotation. Everything else (skip a specific workload, change percentile per namespace, enable autoRollout, turn off OOM detection) is also annotation-driven — see [Annotations reference](#annotations-reference).
 
-The webhook short-circuits admission for namespaces without this annotation; the sync ignores them entirely. Workloads in opted-in namespaces are filtered further by their PodTemplate labels — they must have at least one of `app.kubernetes.io/instance` / `app.kubernetes.io/name` / `app.kubernetes.io/component` so the tool can derive a stable CR selector.
+The webhook short-circuits admission for namespaces that are not selected (see [Namespace selection](#namespace-selection)); the sync ignores them entirely. Workloads in opted-in namespaces are filtered further by their PodTemplate labels — they must have at least one of `app.kubernetes.io/instance` / `app.kubernetes.io/name` / `app.kubernetes.io/component` so the tool can derive a stable CR selector.
+
+### Namespace selection
+
+The annotation is one of three ways to bring a namespace in. A namespace is **managed** when all of these hold:
+
+1. it is not force-excluded — `kube-system` and the release namespace are never managed, whatever the annotation or the lists say (the webhook's own `namespaceSelector` excludes the release namespace, so managing it would write CRs nothing applies; the sync logs one INFO line if it finds the annotation there);
+2. its name does not match `config.excludeNamespaces` — **always wins**, over the annotation too;
+3. it is not annotated `kube-resource-updater.enabled: "false"`;
+4. and at least one of: it is annotated `enabled: "true"`, its name matches `config.includeNamespaces`, or `config.defaultEnabled` is `true`.
+
+| Setting | Type | Meaning |
+|---|---|---|
+| `config.includeNamespaces` | list | Namespaces managed without an annotation. Exact names or globs: `*` = any run of characters, `?` = one character (`team-*`, `app-?`). No character classes; entries must be valid namespace names. |
+| `config.excludeNamespaces` | list | Namespaces never managed. Same entry syntax. |
+| `config.defaultEnabled` | bool | Cluster-wide opt-out: every namespace is managed unless excluded, annotated `"false"`, or force-excluded. Keep control-plane / platform namespaces in `excludeNamespaces`. |
+
+Per-namespace annotation overrides (percentile, margins, `autoRollout`, ...) still apply to namespaces selected through the config; a namespace with no annotations simply uses the cluster defaults. An unparseable `enabled` value counts as "not set".
+
+**Removing a namespace from the selection.** Dropping a namespace from `includeNamespaces`, adding it to `excludeNamespaces`, or annotating it `enabled: "false"` stops managing it, and the next sync removes its `ResourceOverride`s: in `direct` mode it deletes the tool-owned CRs, in `gitops` mode the namespace's file leaves the MR / push and your GitOps engine deletes the CRs. Pods keep the resources they were admitted with until they restart; after that new pods revert to the resources in the workload manifest. One asymmetry is intentional: an **empty selection** (no namespace selected at all) prunes nothing, so a mistyped list, a missing annotation or an API blip cannot wipe every CR in one run. The sync logs a WARNING when the selection is empty while managed CRs remain, and leaves them for you to delete.
+
+**Webhook consistency.** The sync and the webhook evaluate the same policy (`src/namespaces.py`), both fed from the chart ConfigMap. The `MutatingWebhookConfiguration` `namespaceSelector` cannot select on annotations or on lists, so it does not narrow by them: the apiserver sends pod admissions from every namespace outside `webhook.namespaceSelector` (by default `kube-system` and the release namespace are excluded) and the webhook allows the unselected ones in-process, from a cached Namespace informer. The webhook reads the ConfigMap once, at start. The chart puts a `checksum/config` annotation (sha256 of the rendered ConfigMap) on the webhook pod template, so a change to these lists rolls the Deployment (`helm upgrade` or your GitOps sync) and the new policy applies once the new pod is ready; the sync picks it up on its next run. Narrowing `webhook.namespaceSelector` only removes namespaces from the webhook's reach (it never patches them even when selected); it cannot add any.
+
+**Dry run and the webhook.** With `config.dryRun: true` the webhook performs no auto-rollout restarts: it logs `[rollout] DRY RUN: would restart ...` for each one instead. Admission is not affected: existing `ResourceOverride` CRs are still applied at admission, so a dry-run install next to CRs that already exist keeps patching new pods with them. Dry run stops the sync's writes and the webhook's restarts, not the CRs already in the cluster.
+
+Direct mode and `defaultEnabled`: the sync ServiceAccount's cluster-wide grant then applies to the whole cluster in practice — see [Kubernetes RBAC](#kubernetes-rbac).
 
 ### Step 2 — The CronJob fires
 
@@ -1005,6 +1030,17 @@ One install serves one cluster; per-namespace / per-workload tuning goes through
 | `mr.workBranch` | `MR_WORK_BRANCH` | `resource-updater/sync` | Source branch of the MR/PR. Must start with `resource-updater/` (the tool force-pushes it); one per cluster when several share a repo, e.g. `resource-updater/<cluster>` |
 | `dryRun` | `DRY_RUN` | `false` | `true` skips all git operations |
 
+### Namespace selection keys
+
+See [Namespace selection](#namespace-selection) for the precise rule.
+
+| Config key | Env var (deprecated) | Default | Description |
+|---|---|---|---|
+| `includeNamespaces` | `INCLUDE_NAMESPACES` (CSV) | `[]` | Namespaces managed without a Namespace annotation; exact names or `*` / `?` globs |
+| `excludeNamespaces` | `EXCLUDE_NAMESPACES` (CSV) | `[]` | Namespaces never managed; always wins |
+| `defaultEnabled` | `DEFAULT_ENABLED` | `false` | Manage every namespace except excluded / opted-out ones |
+| `releaseNamespace` | `POD_NAMESPACE` | `""` | Chart-injected; never managed, even when annotated |
+
 ### Prometheus
 
 | Config key | Env var (deprecated) | Default | Description |
@@ -1382,12 +1418,14 @@ Gated on `config.oomDetectionEnabled` (default true):
 |---|---|---|
 | `pods` | `get`, `list` | Scan `containerStatuses[*].lastState.terminated.reason` at sync time |
 
-Gated on `config.writebackMode: direct`:
+Gated on `config.writebackMode: direct` and `config.dryRun: false`:
 
 | Resource | Verbs | Reason |
 |---|---|---|
 | `resourceoverrides.kube-resource-updater.io` | `create`, `patch`, `delete` | Server-side apply of each CR; deletion of tool-owned CRs no longer wanted |
 | `events` | `create`, `patch` | `ResourcesUpdated` audit Event per change |
+
+With `config.dryRun: true` the direct-mode rows above are not rendered: a dry run reads (`get`/`list` on `resourceoverrides`, namespaces, workloads, pods) and logs the would-be applies and deletes, so the ServiceAccount holds no write verb at all. The chart-level flag is what the RBAC follows, and in the code it overrides any namespace / workload `dryRun: "false"` annotation, so a dry-run install can never reach a write verb. Switch to live by setting `config.dryRun: false` and upgrading.
 
 Blast radius: the direct-mode grant is cluster-wide on purpose — namespaces opt in by annotation at any time, so a fixed namespace list would go stale. The sync therefore holds create/patch/delete on every `ResourceOverride` in the cluster, which is the ability to change pod resources anywhere the webhook admits pods. The code narrows what it does with it: the only delete call is the orphan prune, which lists with a `managed-by` label selector and re-checks the label on each listed object before deleting it; namespaces with a discovery, Prometheus or live-CR read failure that sync are left untouched; CRs whose `spec` another field manager owns are never applied or deleted (unless `direct.adoptForeignCRs`).
 
@@ -1481,6 +1519,12 @@ config:
 Auto-discovery (Service-DNS + Prometheus CR `externalUrl` fallback) was dropped
 in 1.20.0; see the [Prometheus URL](#prometheus-url) section above for the
 rationale.
+
+### CRD parameters
+
+| Parameter | Default | Description |
+|---|---|---|
+| `crds.install` | `true` | Render the `ResourceOverride` CRD, independent of `webhook.enabled` (the sync reads it in every mode, dry run included). Kept on `helm uninstall`. `false` when something else owns the CRD. A sync against a cluster without the CRD stops with one `[crd]` error. |
 
 ### CronJob parameters
 

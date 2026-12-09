@@ -1,6 +1,12 @@
-{{- if .Values.webhook.enabled -}}
+{{- if .Values.crds.install -}}
 {{- /*
 ResourceOverride CRD — declarative resource overrides applied by the mutation webhook.
+
+Rendered whenever `crds.install` is true (the default), independent of
+`webhook.enabled`: the sync CronJob reads the CRD's resources in every mode
+(live-state baseline, OOM state, direct write-back, dry run), so a CronJob-only
+install needs the CRD too. Set `crds.install: false` when something else owns
+it (another release, a CRD-only chart, kubectl apply).
 
 Schema design notes:
   - Cluster-scoped CRD, namespace-scoped resource. Each CR lives in the namespace

@@ -24,6 +24,7 @@ Environment variables:
                     /etc/kube-resource-updater/config.yaml)
 """
 import argparse
+import dataclasses
 import os
 import subprocess
 import sys
@@ -35,6 +36,7 @@ from src import log as _log_module
 from src.config import Config
 from src.discovery import list_enabled_namespaces
 from src.k8s import load_config
+from src.namespaces import NamespacePolicy
 from src.overrides import is_workload_skipped, resolve_for_workload, resolve_skip_containers
 from src.prometheus import check_connectivity
 from src.workload import WorkloadRecommendation, list_workloads
@@ -199,6 +201,31 @@ def cmd_check_prometheus(_args: argparse.Namespace) -> int:
     return 0 if status.startswith("OK") else 1
 
 
+def _warn_if_managed_crs_remain() -> None:
+    """An empty namespace selection prunes nothing, on purpose: a mistyped list or
+    a transient API failure must not wipe every CR in one run. Say so when tool-owned
+    CRs are still in the cluster, so a deselection that was meant to clean up does
+    not look like it worked."""
+    from kubernetes.client.rest import ApiException
+    from src.writeback_webhook import MANAGED_BY_LABEL, MANAGED_BY_VALUE
+    try:
+        items = (client.CustomObjectsApi().list_cluster_custom_object(
+            "kube-resource-updater.io", "v1", "resourceoverrides",
+            label_selector=f"{MANAGED_BY_LABEL}={MANAGED_BY_VALUE}") or {}).get("items") or []
+    except ApiException as exc:
+        _log.debug("[discovery] could not list managed ResourceOverrides: %s", exc)
+        return
+    if not items:
+        return
+    namespaces = {(i.get("metadata") or {}).get("namespace") for i in items}
+    _log.warning(
+        "[discovery] no namespace is selected, but %d managed ResourceOverride(s) remain in %d "
+        "namespace(s). An empty selection prunes nothing (intentional: a mistyped list or an API "
+        "blip must not wipe every CR). If you meant to deselect everything, delete them yourself; "
+        "otherwise check config.includeNamespaces / defaultEnabled and the namespace annotations.",
+        len(items), len(namespaces))
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     cfg = Config.load()
     _log_module.setup(level=cfg.log_level, fmt=cfg.log_format, color=cfg.log_color)
@@ -253,13 +280,18 @@ def cmd_sync(args: argparse.Namespace) -> int:
     # listing log lines below (the banner itself is emitted from inside
     # the block too).
     with _log_module.phase_ctx("discovery"):
-        # 1. Find namespaces opted in via annotation.
-        targets = list_enabled_namespaces()
+        # 1. Find namespaces opted in via annotation or selected by config
+        #    (includeNamespaces / defaultEnabled, minus excludeNamespaces).
+        targets = list_enabled_namespaces(policy=NamespacePolicy.from_config(cfg))
         if not targets:
             _log_module.log_phase_banner(_log, "discovery")
-            _log.info("No namespaces with annotation 'kube-resource-updater.enabled: \"true\"'.")
-            _log.info("Add it to a Namespace to opt in:")
+            _log.info("No namespaces selected: none carries the annotation "
+                      "'kube-resource-updater.enabled: \"true\"' and none is selected by "
+                      "config.includeNamespaces / config.defaultEnabled.")
+            _log.info("Opt a Namespace in with:")
             _log.info("  metadata.annotations: kube-resource-updater.enabled: \"true\"")
+            _log.info("or list it in config.includeNamespaces.")
+            _warn_if_managed_crs_remain()
             return 0
 
         # 2. List workloads in each opted-in namespace.
@@ -393,11 +425,16 @@ def cmd_sync(args: argparse.Namespace) -> int:
         # Fetched unconditionally — gating it on OOM detection or the health
         # gate turned growOnly / shrinkOnly into a silent no-op whenever both
         # of those were disabled.
-        from src.writeback_webhook import fetch_oom_state
+        from src.writeback_webhook import ResourceOverrideCrdMissing, fetch_oom_state
         co_api = client.CustomObjectsApi()
         live_state_failed: set[str] = set()
-        oom_state_lookup = fetch_oom_state(co_api, opt_in_namespaces,
-                                           failed_namespaces=live_state_failed)
+        try:
+            oom_state_lookup = fetch_oom_state(co_api, opt_in_namespaces,
+                                               failed_namespaces=live_state_failed)
+        except ResourceOverrideCrdMissing as exc:
+            # One clear error and a failed Job, not a warning per namespace.
+            _log.error("[crd] %s", exc)
+            return 1
 
         if cfg.resource.oom_detection_enabled:
             from src.writeback_webhook import detect_oom_events
@@ -563,6 +600,9 @@ def cmd_webhook(args: argparse.Namespace) -> int:
     """
     cfg = Config.load()
     _log_module.setup(level=cfg.log_level, fmt=cfg.log_format, color=cfg.log_color)
+    # Webhook-only installs have no git / Prometheus settings, so not the full
+    # `validate()`: just the namespace lists the webhook acts on.
+    cfg.validate_namespace_selection()
     load_config()
 
     from src.k8s import custom_objects_api
@@ -641,6 +681,13 @@ def cmd_webhook(args: argparse.Namespace) -> int:
         auto_rollout_max_concurrent=auto_rollout_max_concurrent,
         auto_rollout_min_interval_seconds=auto_rollout_min_interval,
         auto_rollout_timeout_seconds=auto_rollout_timeout,
+        # Same policy the sync uses. The webhook knows its own namespace even
+        # when the ConfigMap predates `releaseNamespace`.
+        dry_run=cfg.dry_run,
+        namespace_policy=dataclasses.replace(
+            NamespacePolicy.from_config(cfg),
+            release_namespace=cfg.release_namespace or namespace,
+        ),
     )
     return 0
 

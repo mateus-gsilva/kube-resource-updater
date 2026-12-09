@@ -5,7 +5,7 @@ APP VERSION: {{ .Chart.AppVersion }}
 kube-resource-updater has been deployed as a CronJob.
 
 Schedule: {{ .Values.cronjob.schedule }} ({{ .Values.cronjob.timeZone }})
-Mode:     {{ if .Values.config.dryRun }}DRY RUN (no git operations){{ else if .Values.config.createMr }}MR{{ else }}direct push{{ end }}
+Mode:     {{ if include "kube-resource-updater.bool" .Values.config.dryRun }}DRY RUN (no git operations){{ else if include "kube-resource-updater.bool" .Values.config.createMr }}MR{{ else }}direct push{{ end }}
 Namespace: {{ .Release.Namespace }}
 
 To trigger a manual run:

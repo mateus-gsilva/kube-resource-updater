@@ -14,13 +14,15 @@ helm install kube-resource-updater \
   --set git.token=<git-token>
 ```
 
+To install from this repository instead of the registry (Argo CD, Flux, or a plain checkout), see [Install from Git](../../README.md#install-from-git). The `common` subchart is committed under `charts/`, so no `helm dependency build` is needed.
+
 ## Introduction
 
 This chart bootstraps a [kube-resource-updater](https://github.com/mateus-gsilva/kube-resource-updater) deployment on a Kubernetes cluster using the [Helm](https://helm.sh) package manager. It installs:
 
 - A **CronJob** that runs the sync loop on a schedule (default every 6h): lists opted-in namespaces, queries Prometheus, computes CPU/memory recommendations, detects `OOMKilled` events, and writes `ResourceOverride` CRs to Git (direct push or Merge Request).
 - A **mutating + validating admission webhook** Deployment that patches pod resources from matching CRs at admission time and rejects conflicting CRs. It manages its own serving certificate in-process — no cert-manager dependency.
-- The **`ResourceOverride` CRD** (`kube-resource-updater.io/v1`).
+- The **`ResourceOverride` CRD** (`kube-resource-updater.io/v1`), with or without the webhook (`crds.install`, default `true`).
 - All cluster-scoped RBAC, bindings, and a ServiceAccount.
 - Optional `PodDisruptionBudget`, `ServiceMonitor`, `PrometheusRule`, `NetworkPolicy`, and `extraDeploy` resources.
 
@@ -80,7 +82,7 @@ Two long-lived workloads share the same image and `ConfigMap`:
 | `CronJob` `kube-resource-updater` | Periodic sync: list opted-in namespaces, query Prometheus, compute recommendations, scan pod statuses for OOMKilled events, write CRs to Git (direct push or Merge Request). |
 | `Deployment` `kube-resource-updater-webhook` | Long-running: serves `MutatingAdmissionReview` (patches pod resources from matching `ResourceOverride` CRs) + `ValidatingAdmissionReview` (rejects selector-overlap conflicts). Also runs the in-process cert reconciler, the status writer, and the auto-rollout watcher. |
 
-Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`. Everything else (per-workload skip, autoRollout, OOM detection toggles, percentile / window / margin overrides) is annotation-driven and follows the **workload > namespace > Helm default** hierarchy.
+Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by `config.includeNamespaces` / `config.defaultEnabled` (minus `config.excludeNamespaces`) — see [Namespace selection](../../docs/reference.md#namespace-selection). Everything else (per-workload skip, autoRollout, OOM detection toggles, percentile / window / margin overrides) is annotation-driven and follows the **workload > namespace > Helm default** hierarchy.
 
 ## Parameters
 
@@ -143,7 +145,7 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`. Every
 | `config.writebackMode` | Write-back mode: "gitops" (commit to git) \| "direct" (apply to the cluster API) | `gitops` |
 | `config.direct.adoptForeignCRs` | Take over CRs whose spec another field manager owns (e.g. still applied by Argo CD). Default false — such CRs are skipped (no apply, no delete) with an error; enable for one deliberate migration sync. | `false` |
 | `config.gitProvider` | Git provider override: "" (auto-detect from repoUrl) \| "auto" \| "gitlab" \| "github" When empty, the tool infers the provider from the repoUrl host (github.com / github.* → GitHub; everything else → GitLab). Override here to force a specific provider or to wire GitHub Enterprise Server alongside a custom gitApiUrl. | `""` |
-| `config.dryRun` | Skip git/MR operations (log only) | `false` |
+| `config.dryRun` | Skip git/MR operations and cluster writes (log only). The webhook logs, rather than performs, its autoRollout restarts (existing CRs are still applied at admission). In `direct` mode the sync ServiceAccount then gets read verbs only — no create/patch/delete on `resourceoverrides`, no `events`. A namespace/workload `dryRun: "false"` annotation cannot lift it; flip this value (and upgrade) to go live. | `false` |
 | `config.createMr` | Open a GitLab MR (default) — false = direct push to crWriteback.branch | `true` |
 | `config.gitAuthorName` | Git commit author name | `kube-resource-updater` |
 | `config.gitAuthorEmail` | Git commit author email | `kube-resource-updater@cluster.local` |
@@ -187,6 +189,9 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`. Every
 | `config.maxRestartsInWindow` | Restarts tolerated inside the widest request window before holding (0 = gate off) | `3` |
 | `config.minSampleCoverage` | Fraction of the window's evaluation points that must carry data before a percentile is trusted (0 = gate off) | `0.25` |
 | `config.skipContainers` | Comma-separated container names to skip cluster-wide | `""` |
+| `config.includeNamespaces` | Namespaces managed without a Namespace annotation: list of exact names or `*` / `?` globs | `[]` |
+| `config.excludeNamespaces` | Namespaces never managed, even when annotated or included (always wins): exact names or globs | `[]` |
+| `config.defaultEnabled` | Manage every namespace except excluded ones and those annotated `enabled: "false"` (cluster-wide opt-out). `kube-system` and the release namespace stay excluded. | `false` |
 | `config.crWriteback.repoUrl` | Git repo URL where ResourceOverride CRs are committed (REQUIRED in gitops mode) | `""` |
 | `config.crWriteback.branch` | Branch within crWriteback.repoUrl (defaults to "main") | `main` |
 | `config.crWriteback.path` | In-repo directory where files land (REQUIRED in gitops mode) | `""` |
@@ -294,6 +299,17 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`. Every
 | `containerSecurityContext.readOnlyRootFilesystem` | Mount the container root filesystem as read-only | `true` |
 | `containerSecurityContext.capabilities.drop` | List of Linux capabilities to drop | `["ALL"]` |
 | `resources` | Container resource requests and limits | `{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"cpu":"500m","memory":"256Mi"}}` |
+
+### CustomResourceDefinition
+
+| Name | Description | Value |
+| ---- | ----------- | ----- |
+| `crds.install` | Render the `ResourceOverride` CRD. Independent of `webhook.enabled`: the sync CronJob reads `resourceoverrides` in every mode (including dry run), so a CronJob-only install needs the CRD too. Kept on `helm uninstall` (`helm.sh/resource-policy: keep`). Set `false` when another release or `kubectl apply` owns it. | `true` |
+
+> **Upgrading a CronJob-only install that applied the CRD by hand:** either set `crds.install: false`, or let the release adopt it first:
+> `kubectl annotate crd resourceoverrides.kube-resource-updater.io meta.helm.sh/release-name=<release> meta.helm.sh/release-namespace=<namespace> --overwrite` and
+> `kubectl label crd resourceoverrides.kube-resource-updater.io app.kubernetes.io/managed-by=Helm --overwrite`.
+> Without one of the two the upgrade fails with "exists and cannot be imported into the current release".
 
 ### Mutation Webhook
 

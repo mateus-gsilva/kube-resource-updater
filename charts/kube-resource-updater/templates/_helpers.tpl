@@ -271,3 +271,15 @@ and dials the apiserver to patch the MWC/VWC caBundle. The Secret name
 and DNS SANs are computed inside the Python code from `POD_NAMESPACE`
 + the webhook fullname helper, not from chart templates.
 */}}
+
+{{/*
+Boolean normaliser: renders "true" or nothing, so `{{ if include "kube-resource-updater.bool" X }}`
+branches the way the Python side parses the same value (`1` / `true` / `yes`, any case).
+A bare `{{ if "false" }}` is truthy for a string, which is what `--set-string` and
+quoted values produce, so every chart branch on a config boolean goes through this.
+*/}}
+{{- define "kube-resource-updater.bool" -}}
+{{- if kindIs "string" . -}}
+{{- if has (lower (trim .)) (list "1" "true" "yes") -}}true{{- end -}}
+{{- else if . -}}true{{- end -}}
+{{- end -}}

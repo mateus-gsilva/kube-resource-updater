@@ -496,10 +496,70 @@ class Config:
     # (e.g. still applied by Argo CD). Off by default — such CRs are skipped
     # with an error; turn on for one deliberate migration sync.
     direct_adopt_foreign_crs: bool = False
+    # Namespace selection on top of the `enabled` Namespace annotation. A
+    # namespace is managed when annotated "true" OR listed in
+    # include_namespaces (or default_enabled), and is not listed in
+    # exclude_namespaces and not annotated "false". Entries are exact names or
+    # `*` / `?` globs. See src/namespaces.py.
+    include_namespaces: list[str] = field(default_factory=list)
+    exclude_namespaces: list[str] = field(default_factory=list)
+    default_enabled: bool = False
+    # Namespace the release runs in (chart-injected). Never managed, even when
+    # annotated — the webhook excludes it from admission.
+    release_namespace: str = ""
 
     @property
     def is_direct(self) -> bool:
         return self.writeback_mode == "direct"
+
+    def _namespace_selection_errors(self) -> list[str]:
+        """Problems in the namespace selection lists (shared by the sync's full
+        `validate()` and the webhook's `validate_namespace_selection()`)."""
+        import re
+
+        errors: list[str] = []
+        # Entries are namespace names (DNS-1123 labels) with `*` / `?` as the
+        # only wildcards. `[` / `]` are rejected explicitly: the matcher is
+        # fnmatch, which would honour a character class and select more (or
+        # less) than the operator meant.
+        ns_entry_re = re.compile(r"^[a-z0-9*?]([a-z0-9*?-]*[a-z0-9*?])?$")
+        for label, entries in (("config.includeNamespaces", self.include_namespaces),
+                               ("config.excludeNamespaces", self.exclude_namespaces)):
+            for entry in entries:
+                if "[" in entry or "]" in entry:
+                    errors.append(
+                        f"{label} entry {entry!r} uses '[' / ']' — character classes are not "
+                        f"supported; '*' (any characters) and '?' (one character) are the only "
+                        f"wildcards."
+                    )
+                elif len(entry) > 63 or not ns_entry_re.match(entry):
+                    errors.append(
+                        f"{label} entry {entry!r} is not a valid namespace name or glob — "
+                        f"use lowercase letters, digits and '-' (max 63 characters), with "
+                        f"'*' / '?' as the only wildcards."
+                    )
+        _never = {"kube-system"} | ({self.release_namespace} if self.release_namespace else set())
+        for entry in self.include_namespaces:
+            if entry in _never:
+                _log.warning(
+                    "[config] config.includeNamespaces lists %r, which is never managed "
+                    "(system / release namespace) — the entry has no effect.", entry)
+        return errors
+
+    def validate_namespace_selection(self) -> None:
+        """Exit 2 on a bad includeNamespaces / excludeNamespaces entry.
+
+        The webhook calls this instead of `validate()`: a webhook-only install
+        (`cronjob.enabled: false`) has no git or Prometheus settings, which the
+        full validation requires.
+        """
+        import sys
+
+        errors = self._namespace_selection_errors()
+        if errors:
+            for msg in errors:
+                _log.error("[config] %s", msg)
+            sys.exit(2)
 
     def validate(self) -> None:
         """Fail fast at runtime when configuration is missing or inconsistent.
@@ -585,6 +645,8 @@ class Config:
                     f"config.min{name} ({min_val}) > config.max{name} ({max_val}) — "
                     f"any computed value would be clamped outside the stated bounds"
                 )
+
+        errors.extend(self._namespace_selection_errors())
 
         # ── (3) Out-of-range numerics ─────────────────────────────────────
         for attr, label, low, high in [
@@ -991,6 +1053,10 @@ class Config:
             git_app_private_key=os.environ.get("GITHUB_APP_PRIVATE_KEY", ""),
             writeback_mode=str(cfg.get("writebackMode", "gitops") or "gitops").strip().lower(),
             direct_adopt_foreign_crs=_bool((cfg.get("direct") or {}).get("adoptForeignCRs", False)),
+            include_namespaces=_parse_csv(cfg.get("includeNamespaces")),
+            exclude_namespaces=_parse_csv(cfg.get("excludeNamespaces")),
+            default_enabled=_bool(cfg.get("defaultEnabled", False)),
+            release_namespace=str(cfg.get("releaseNamespace", "") or "").strip(),
         )
 
     @classmethod
@@ -1061,6 +1127,10 @@ class Config:
             git_app_private_key=os.environ.get("GITHUB_APP_PRIVATE_KEY", ""),
             writeback_mode=(os.environ.get("WRITEBACK_MODE", "gitops") or "gitops").strip().lower(),
             direct_adopt_foreign_crs=os.environ.get("DIRECT_ADOPT_FOREIGN_CRS", "false").lower() in ("1", "true", "yes"),
+            include_namespaces=_parse_csv(os.environ.get("INCLUDE_NAMESPACES", "")),
+            exclude_namespaces=_parse_csv(os.environ.get("EXCLUDE_NAMESPACES", "")),
+            default_enabled=os.environ.get("DEFAULT_ENABLED", "false").lower() in ("1", "true", "yes"),
+            release_namespace=os.environ.get("POD_NAMESPACE", "").strip(),
         )
 
     @classmethod

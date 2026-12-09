@@ -43,7 +43,7 @@ rules:
   - apiGroups: ["batch"]
     resources: ["cronjobs"]
     verbs: ["get", "list"]
-  {{- if .Values.config.oomDetectionEnabled }}
+  {{- if include "kube-resource-updater.bool" .Values.config.oomDetectionEnabled }}
   # OOM-aware. Slow-path lists pods at sync time to scan
   # `containerStatuses[*].lastState.terminated.reason == "OOMKilled"`
   # events on opted-in workloads. Pods listed namespace-scoped (only
@@ -59,11 +59,13 @@ rules:
   - apiGroups: ["kube-resource-updater.io"]
     resources: ["resourceoverrides"]
     verbs: ["get", "list"]
-  {{- if eq (.Values.config.writebackMode | default "gitops") "direct" }}
+  {{- if and (eq (.Values.config.writebackMode | default "gitops") "direct") (not (include "kube-resource-updater.bool" .Values.config.dryRun)) }}
   # Direct write-back (`config.writebackMode: direct`): server-side apply of
   # each CR, cleanup of tool-owned CRs no longer wanted, and one Event per
   # change as the audit trail. Absent in gitops mode, where CR writes go
-  # through git and the GitOps engine.
+  # through git and the GitOps engine, and absent when `config.dryRun: true`:
+  # a dry run only reads, so the sync ServiceAccount keeps read verbs only
+  # (the code never calls a write verb in dry run).
   - apiGroups: ["kube-resource-updater.io"]
     resources: ["resourceoverrides"]
     verbs: ["create", "patch", "delete"]

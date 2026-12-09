@@ -120,6 +120,20 @@ Run:
 #   section_goal_presets                          Goal presets — cpuGoal / memGoal precedence
 #   section_effective_overrides_log               Effective-override log — thresholds + goal-derived margins
 #   section_ceilings_on_kept_values               Ceilings re-applied to values kept from the live CR
+#   section_namespace_selection                    namespace selection — includeNamespaces / excludeNamespaces / defaultEnabled
+#   section_crd_install_independent_of_webhook    crds.install — CRD independent of the webhook; absent CRD = one clear error
+#   section_dry_run_least_privilege_rbac           dryRun — least-privilege RBAC + code path never writes
+#   section_install_from_git                       install from git — vendored subchart + README paths
+#   section_chart_bool_strings                     chart — string booleans branch like the Python side
+#   section_webhook_rolls_on_config_change         webhook — Deployment rolls when the ConfigMap changes
+#   section_namespace_policy_edges                 namespace policy — empty annotation is unset
+#   section_release_namespace_never_managed        release namespace — never managed, even when annotated
+#   section_webhook_validates_namespace_config     webhook — namespace selection validated at start
+#   section_rollout_respects_namespace_policy      autoRollout — gated on the shared namespace policy
+#   section_webhook_dry_run_rollout                dryRun — the webhook never restarts workloads
+#   section_webhook_wiring_uses_policy             webhook wiring — the policy reaches the cache, the rollout trigger and admission
+#   section_empty_selection_warning                namespace selection — empty selection warns; removal documented
+#   section_release_docs_consistency               docs — release tag in the Git examples; crds.install upgrade note
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -7846,13 +7860,13 @@ def section_trivial_log_and_defaults() -> None:
     import src.discovery
     disc_src = inspect.getsource(src.discovery)
     _check("[trivial-23] discovery.py logs the not-opted-in breadcrumb",
-           "not opted in, skipping" in disc_src, True)
+           "not selected (%s), skipping" in disc_src, True)
     _check("[trivial-23-debug] not-opted-in breadcrumb is DEBUG (not INFO) — "
            "1.22.9 demotion so 95+/100 cluster runs don't flood stdout",
-           '_log.debug("[discovery] namespace %s not opted in, skipping"' in disc_src,
+           '_log.debug("[discovery] namespace %s not selected (%s), skipping"' in disc_src,
            True)
     _check("[trivial-23-debug] no INFO-level not-opted-in breadcrumb remains",
-           '_log.info("[discovery] namespace %s not opted in, skipping"' in disc_src,
+           '_log.info("[discovery] namespace %s not selected (%s), skipping"' in disc_src,
            False)
 
     # ── #32 config.py default email no longer uses .local TLD ────────
@@ -13675,6 +13689,1001 @@ def section_ceilings_on_kept_values() -> None:
            (out["requests"]["cpu"], out["limits"]["cpu"]), ("100m", "400m"))
 
 
+def section_namespace_selection() -> None:
+    """Namespace selection by config — includeNamespaces / excludeNamespaces /
+    defaultEnabled — on top of the `enabled` Namespace annotation.
+
+    One policy (`src/namespaces.NamespacePolicy`) decides for the sync AND the
+    webhook, so the two can never disagree about which namespaces are managed.
+    """
+    _section("namespace selection — includeNamespaces / excludeNamespaces / defaultEnabled")
+
+    import shutil
+    import subprocess
+    import tempfile
+    from src.namespaces import NamespacePolicy
+
+    ON = {"kube-resource-updater.enabled": "true"}
+    OFF = {"kube-resource-updater.enabled": "false"}
+
+    def _p(**kw) -> NamespacePolicy:
+        return NamespacePolicy(**kw)
+
+    # ── Default policy == the historical annotation-only behaviour ───────
+    d = _p()
+    _check("[policy] annotation true -> enabled", d.is_enabled("a", ON), True)
+    _check("[policy] no annotation -> disabled", d.is_enabled("a", {}), False)
+    _check("[policy] unknown namespace (None annotations) -> disabled", d.is_enabled("a", None), False)
+    _check("[policy] annotation false -> disabled", d.is_enabled("a", OFF), False)
+    _check("[policy] kube-system annotated true stays force-excluded",
+           d.is_enabled("kube-system", ON), False)
+
+    # ── includeNamespaces ───────────────────────────────────────────────
+    inc = _p(include=("apps", "team-*"))
+    _check("[include] exact name enabled without any annotation", inc.is_enabled("apps", {}), True)
+    _check("[include] glob match enabled", inc.is_enabled("team-payments", {}), True)
+    _check("[include] glob must match the whole name", inc.is_enabled("my-team-x", {}), False)
+    _check("[include] unlisted, unannotated namespace stays off", inc.is_enabled("other", {}), False)
+    _check("[include] unlisted but annotated true still enabled (annotation OR list)",
+           inc.is_enabled("other", ON), True)
+    _check("[include] namespace annotation false opts an included namespace out",
+           inc.is_enabled("apps", OFF), False)
+    _check("[include] '?' matches exactly one character",
+           _p(include=("app-?",)).is_enabled("app-1", {}), True)
+    _check("[include] '?' does not match two characters",
+           _p(include=("app-?",)).is_enabled("app-12", {}), False)
+    _check("[include] unparseable annotation value is treated as unset",
+           inc.is_enabled("apps", {"kube-resource-updater.enabled": "maybe"}), True)
+    _check("[include] kube-system listed explicitly stays force-excluded",
+           _p(include=("kube-system",)).is_enabled("kube-system", {}), False)
+    _check("[include] kube-system matched by a broad glob stays force-excluded",
+           _p(include=("*",)).is_enabled("kube-system", {}), False)
+    rel = _p(include=("*",), release_namespace="kru")
+    _check("[include] release namespace matched by a glob stays force-excluded",
+           rel.is_enabled("kru", {}), False)
+    _check("[include] other namespaces still match the broad glob", rel.is_enabled("x", {}), True)
+
+    # ── excludeNamespaces always wins ───────────────────────────────────
+    exc = _p(include=("team-*",), exclude=("team-secret", "legacy-*"))
+    _check("[exclude] excluded name loses the include match", exc.is_enabled("team-secret", {}), False)
+    _check("[exclude] excluded name loses the annotation", exc.is_enabled("team-secret", ON), False)
+    _check("[exclude] glob exclude wins over annotation", exc.is_enabled("legacy-db", ON), False)
+    _check("[exclude] non-excluded sibling still included", exc.is_enabled("team-a", {}), True)
+
+    # ── defaultEnabled (cluster-wide opt-out) ───────────────────────────
+    dflt = _p(default_enabled=True, exclude=("monitoring",), release_namespace="kru")
+    _check("[default] any ordinary namespace enabled", dflt.is_enabled("random", {}), True)
+    _check("[default] excluded namespace off", dflt.is_enabled("monitoring", {}), False)
+    _check("[default] annotation false opts out", dflt.is_enabled("random", OFF), False)
+    _check("[default] annotation true cannot override the exclude list",
+           dflt.is_enabled("monitoring", ON), False)
+    _check("[default] kube-system stays force-excluded", dflt.is_enabled("kube-system", {}), False)
+    _check("[default] release namespace stays force-excluded", dflt.is_enabled("kru", {}), False)
+    _check("[default] annotation true still enables", dflt.is_enabled("random", ON), True)
+
+    # decide() explains the verdict (feeds the debug log).
+    verdict, why = _p(include=("apps",)).decide("apps", {})
+    _check("[decide] returns (enabled, reason)", (verdict, bool(why)), (True, True))
+
+    # ── Config: parsing + validation + env ──────────────────────────────
+    from src.config import Config as _Config
+    cfg_text = (
+        "config:\n  prometheusUrl: http://p\n  defaultEnabled: true\n"
+        "  includeNamespaces: [apps, \"team-*\"]\n  excludeNamespaces: \"monitoring, vault\"\n"
+        "  releaseNamespace: kru\n"
+    )
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fh:
+        fh.write(cfg_text)
+        path = fh.name
+    try:
+        cfg = _Config.from_file(path)
+    finally:
+        os.unlink(path)
+    _check("[config] includeNamespaces read as a list", cfg.include_namespaces, ["apps", "team-*"])
+    _check("[config] excludeNamespaces accepts a CSV string", cfg.exclude_namespaces, ["monitoring", "vault"])
+    _check("[config] defaultEnabled read", cfg.default_enabled, True)
+    _check("[config] releaseNamespace read", cfg.release_namespace, "kru")
+    pol = NamespacePolicy.from_config(cfg)
+    _check("[config] policy built from Config",
+           (pol.include, pol.exclude, pol.default_enabled, pol.release_namespace),
+           (("apps", "team-*"), ("monitoring", "vault"), True, "kru"))
+
+    base = _base_config()
+    _check("[config] defaults: empty lists, defaultEnabled false",
+           (base.include_namespaces, base.exclude_namespaces, base.default_enabled),
+           ([], [], False))
+
+    def _validates(**kw) -> bool:
+        c = _base_config()
+        c.prometheus_url = "http://p"
+        c.writeback_mode = "direct"
+        for k, v in kw.items():
+            setattr(c, k, v)
+        try:
+            c.validate()
+            return True
+        except SystemExit:
+            return False
+    _check("[validate] valid lists accepted",
+           _validates(include_namespaces=["apps", "team-*"], exclude_namespaces=["a-?"]), True)
+    _check("[validate] uppercase namespace name rejected", _validates(include_namespaces=["Apps"]), False)
+    _check("[validate] character class rejected (only * and ? are wildcards)",
+           _validates(include_namespaces=["app[12]"]), False)
+    _check("[validate] over-long entry rejected", _validates(exclude_namespaces=["a" * 64]), False)
+
+    env_keys = {"INCLUDE_NAMESPACES": "apps,team-*", "EXCLUDE_NAMESPACES": "vault",
+                "DEFAULT_ENABLED": "true", "POD_NAMESPACE": "kru"}
+    with patch.dict(os.environ, env_keys):
+        ecfg = _Config.from_env()
+    _check("[env] INCLUDE_NAMESPACES / EXCLUDE_NAMESPACES / DEFAULT_ENABLED",
+           (ecfg.include_namespaces, ecfg.exclude_namespaces, ecfg.default_enabled),
+           (["apps", "team-*"], ["vault"], True))
+
+    # ── Sync discovery honours the policy ───────────────────────────────
+    from src.discovery import list_enabled_namespaces
+
+    def _ns(name, annotations=None):
+        m = MagicMock()
+        m.metadata.name = name
+        m.metadata.annotations = annotations
+        return m
+    api = MagicMock()
+    api.list_namespace.return_value.items = [
+        _ns("apps"), _ns("team-a"), _ns("annotated", dict(ON)), _ns("other"),
+        _ns("kube-system", dict(ON)), _ns("apps-off", dict(OFF)), _ns("team-secret"),
+    ]
+    got = list_enabled_namespaces(
+        core_api=api, policy=_p(include=("apps", "team-*", "apps-off"), exclude=("team-secret",)))
+    _check("[discovery] include list + annotation, minus excluded / opted-out / kube-system",
+           sorted(t.name for t in got), ["annotated", "apps", "team-a"])
+    got_default = list_enabled_namespaces(core_api=api)
+    _check("[discovery] no policy -> annotation-only (back-compat)",
+           sorted(t.name for t in got_default), ["annotated"])
+    by = {t.name: t for t in list_enabled_namespaces(core_api=api, policy=_p(include=("apps",)))}
+    _check("[discovery] included namespace carries its (empty) annotations for overrides",
+           by["apps"].annotations, {})
+
+    # ── Webhook: same policy through the NamespaceCache ─────────────────
+    from src.webhook_cache import NamespaceCache
+    cache = NamespaceCache(api=None, policy=_p(include=("apps", "team-*"), exclude=("team-secret",)))  # type: ignore[arg-type]
+    cache._namespaces = {"apps": {}, "team-secret": dict(ON), "plain": {}, "ann": dict(ON),
+                         "off": dict(OFF)}
+    _check("[webhook] included namespace admitted without annotation", cache.is_enabled("apps"), True)
+    _check("[webhook] glob-included namespace not yet in the cache is still enabled",
+           cache.is_enabled("team-new"), True)
+    _check("[webhook] exclude wins over annotation", cache.is_enabled("team-secret"), False)
+    _check("[webhook] annotated namespace still enabled", cache.is_enabled("ann"), True)
+    _check("[webhook] unlisted, unannotated namespace skipped", cache.is_enabled("plain"), False)
+    _check("[webhook] annotation false skipped", cache.is_enabled("off"), False)
+    plain_cache = NamespaceCache(api=None)  # type: ignore[arg-type]
+    plain_cache._namespaces = {"ann": dict(ON), "plain": {}}
+    _check("[webhook] cache without a policy keeps annotation-only behaviour",
+           (plain_cache.is_enabled("ann"), plain_cache.is_enabled("plain")), (True, False))
+
+    import inspect
+    from src import webhook_server
+    _check("[webhook] run() accepts the namespace policy",
+           "namespace_policy" in inspect.signature(webhook_server.run).parameters, True)
+    import main as _main
+    _check("[webhook] cmd_webhook builds the policy from the same Config",
+           "NamespacePolicy.from_config" in inspect.getsource(_main.cmd_webhook), True)
+    _check("[sync] cmd_sync discovers through the same policy",
+           "NamespacePolicy.from_config" in inspect.getsource(_main.cmd_sync), True)
+
+    # ── Chart: ConfigMap carries the lists; schema validates them ───────
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI / chart dir unavailable — skipping chart render checks")
+        return
+    base_set = ("config.crWriteback.repoUrl=https://x.git,config.crWriteback.path=overrides,"
+                "config.prometheusUrl=http://prom:9090,git.token=qa")
+
+    def _render(extra: str, *show: str) -> subprocess.CompletedProcess:
+        cmd = [helm, "template", "kru", chart_dir, "--namespace", "kru-system",
+               "--set", base_set + ("," + extra if extra else ""), "--set", "webhook.enabled=true"]
+        for s in show:
+            cmd += ["--show-only", s]
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    r = _render("config.includeNamespaces={apps,team-*},config.excludeNamespaces={vault},"
+                "config.defaultEnabled=true", "templates/configmap.yaml")
+    _check("[chart] helm template succeeds with the new values", r.returncode, 0)
+    import yaml as _yaml
+    cm = _yaml.safe_load(_yaml.safe_load(r.stdout)["data"]["config.yaml"])["config"] if r.returncode == 0 else {}
+    _check("[chart] ConfigMap carries includeNamespaces", cm.get("includeNamespaces"), ["apps", "team-*"])
+    _check("[chart] ConfigMap carries excludeNamespaces", cm.get("excludeNamespaces"), ["vault"])
+    _check("[chart] ConfigMap carries defaultEnabled", cm.get("defaultEnabled"), True)
+    _check("[chart] ConfigMap carries the release namespace for the force-exclude",
+           cm.get("releaseNamespace"), "kru-system")
+    r0 = _render("", "templates/configmap.yaml")
+    cm0 = _yaml.safe_load(_yaml.safe_load(r0.stdout)["data"]["config.yaml"])["config"] if r0.returncode == 0 else {}
+    _check("[chart] defaults render empty lists + defaultEnabled false",
+           (cm0.get("includeNamespaces"), cm0.get("excludeNamespaces"), cm0.get("defaultEnabled")),
+           ([], [], False))
+    bad = _render("config.defaultEnabled=notabool")
+    _check("[chart] schema rejects a non-boolean defaultEnabled", bad.returncode != 0, True)
+    bad = _render("config.includeNamespaces=apps")
+    _check("[chart] schema rejects includeNamespaces given as a scalar", bad.returncode != 0, True)
+
+    # The MutatingWebhookConfiguration cannot select on annotations or lists,
+    # so it must NOT narrow by them: scope is decided in-process by the policy.
+    mw = _render("config.includeNamespaces={apps}", "templates/webhook/mutatingwebhookconfiguration.yaml")
+    docs = _yaml.safe_load(mw.stdout) if mw.returncode == 0 else {}
+    exprs = (((docs.get("webhooks") or [{}])[0]).get("namespaceSelector") or {}).get("matchExpressions") or []
+    in_ops = [e for e in exprs if e.get("operator") == "In"]
+    _check("[chart] webhook namespaceSelector is not narrowed by includeNamespaces", in_ops, [])
+    _check("[chart] webhook namespaceSelector still excludes the release namespace",
+           any(e.get("operator") == "NotIn" and "kru-system" in e.get("values", []) for e in exprs), True)
+
+
+def section_crd_install_independent_of_webhook() -> None:
+    """`crds.install` renders the ResourceOverride CRD regardless of the webhook,
+    and a sync against a cluster without the CRD fails once, clearly.
+
+    The sync lists resourceoverrides unconditionally (live-state baseline,
+    direct mode), so a CronJob-only / dry-run install used to hit a 404 per
+    namespace.
+    """
+    _section("crds.install — CRD independent of the webhook; absent CRD = one clear error")
+
+    import argparse as _argparse
+    import shutil
+    import subprocess
+    from kubernetes.client.rest import ApiException
+    from src.config import Config as _Config, CrWritebackConfig as _CRW, ResourceConfig as _RC
+    from src.discovery import NamespaceTarget as _NsT
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback_webhook import ResourceOverrideCrdMissing, fetch_oom_state
+    import main as _main
+
+    # ── Sync: a 404 on the list means the CRD is absent ─────────────────
+    co = MagicMock()
+    co.list_namespaced_custom_object.side_effect = ApiException(status=404, reason="Not Found")
+    raised = None
+    try:
+        fetch_oom_state(co, ["ns-a", "ns-b", "ns-c"], failed_namespaces=set())
+    except ResourceOverrideCrdMissing as exc:
+        raised = exc
+    _check("[fetch] 404 raises ResourceOverrideCrdMissing", raised is not None, True)
+    _check("[fetch] only one list call before giving up (no per-namespace repeats)",
+           co.list_namespaced_custom_object.call_count, 1)
+    _check("[fetch] the error names the chart switch", "crds.install" in str(raised), True)
+
+    co = MagicMock()
+    co.list_namespaced_custom_object.side_effect = ApiException(status=403, reason="Forbidden")
+    failed: set = set()
+    try:
+        fetch_oom_state(co, ["ns-a", "ns-b"], failed_namespaces=failed)
+        got403 = "no-raise"
+    except ResourceOverrideCrdMissing:
+        got403 = "crd-missing"
+    _check("[fetch] 403 is not mistaken for a missing CRD (per-namespace skip kept)",
+           (got403, failed), ("no-raise", {"ns-a", "ns-b"}))
+
+    cfg = _Config(gitlab_url="", gitlab_token="", gitlab_username="", git_author_name="k",
+                  git_author_email="k@e", dry_run=True, create_mr=True, min_cpu_limit_m=0,
+                  min_memory_limit_mi=0, prometheus_url="http://prom:9090", resource=_RC(),
+                  cr_writeback=_CRW(), writeback_mode="direct")
+    rec = _WRec(name="a", namespace="ns-a", target_kind="Deployment", target_name="a",
+                containers=[_CRec(container_name="app")])
+    nss = [_NsT(name="ns-a", annotations={}), _NsT(name="ns-b", annotations={})]
+    writes = []
+    with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), \
+         patch("main.load_config"), patch("main._log") as mlog, \
+         patch("main.list_enabled_namespaces", return_value=nss), \
+         patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
+         patch("src.writeback_webhook.fetch_oom_state",
+               side_effect=ResourceOverrideCrdMissing("CRD absent — set crds.install=true")), \
+         patch("src.writeback_webhook.detect_oom_events", return_value={}), \
+         patch("main.write_back_webhook_all", side_effect=lambda **kw: writes.append(kw)):
+        mock_cfg_cls.load.return_value = cfg
+        rc = _main.cmd_sync(_argparse.Namespace(mr=None))
+    errs = [c for c in mlog.error.call_args_list]
+    _check("[sync] absent CRD fails the run (exit 1)", rc, 1)
+    _check("[sync] exactly one error line", len(errs), 1)
+    _check("[sync] the error points at crds.install",
+           "crds.install" in (errs[0].args[0] % errs[0].args[1:] if errs else ""), True)
+    _check("[sync] nothing is written", writes, [])
+
+    # ── Chart ───────────────────────────────────────────────────────────
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI / chart dir unavailable — skipping chart render checks")
+        return
+    base_set = ("config.crWriteback.repoUrl=https://x.git,config.crWriteback.path=overrides,"
+                "config.prometheusUrl=http://prom:9090,git.token=qa")
+
+    def _render(extra: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [helm, "template", "kru", chart_dir, "--set", base_set + ("," + extra if extra else "")],
+            capture_output=True, text=True)
+
+    def _has_crd(out: str) -> bool:
+        return "kind: CustomResourceDefinition" in out
+
+    r = _render("webhook.enabled=false")
+    _check("[chart] default render ok", r.returncode, 0)
+    _check("[chart] CronJob-only install (webhook off) still ships the CRD", _has_crd(r.stdout), True)
+    _check("[chart] CRD keeps helm.sh/resource-policy: keep",
+           'helm.sh/resource-policy": keep' in r.stdout, True)
+    r = _render("webhook.enabled=false,crds.install=false")
+    _check("[chart] crds.install=false renders no CRD", (r.returncode, _has_crd(r.stdout)), (0, False))
+    r = _render("webhook.enabled=true")
+    _check("[chart] webhook on: CRD still rendered (unchanged)", _has_crd(r.stdout), True)
+    r = _render("webhook.enabled=true,crds.install=false")
+    _check("[chart] webhook on + crds.install=false: CRD left to the operator",
+           (r.returncode, _has_crd(r.stdout)), (0, False))
+    r = _render("crds.install=maybe")
+    _check("[chart] schema rejects a non-boolean crds.install", r.returncode != 0, True)
+
+
+def section_dry_run_least_privilege_rbac() -> None:
+    """`config.dryRun: true` -> the sync ServiceAccount gets read verbs only.
+
+    The chart drops create/patch/delete on resourceoverrides and create/patch on
+    events in dry run; this section proves the code never calls those verbs
+    when dry run is on (so the RBAC cut cannot turn into a 403 at runtime).
+    """
+    _section("dryRun — least-privilege RBAC + code path never writes")
+
+    import shutil
+    import subprocess
+    from src.config import CrWritebackConfig as _CRW
+    from src.writeback_webhook import PruneScope, WebhookEntry, _apply_direct, write_back_webhook_all
+
+    READ_ONLY = {"list_namespaced_custom_object", "list_cluster_custom_object"}
+
+    def _entry(ns, name, dry=False):
+        return WebhookEntry(namespace=ns, cr_name=name, selector_labels={"app": name},
+                            containers=[{"name": "app", "requests": {"cpu": "200m"}}], dry_run=dry)
+
+    # A live CR that differs (would be applied), carries Argo CD tracking
+    # metadata (would be stripped) and a co-owned field (would be re-patched),
+    # plus an orphan the prune would delete: every write branch is reachable.
+    live = {"containers": {"app": {"requests": {"cpu": "100m"}}},
+            "annotations": {"argocd.argoproj.io/tracking-id": "x"}, "labels": {},
+            "managed_fields": [], "selector": {"app": "api"}, "uid": "u1", "resource_version": "3"}
+    orphan = {"metadata": {"namespace": "ns", "name": "gone",
+                           "labels": {"app.kubernetes.io/managed-by": "kube-resource-updater"}}}
+
+    def _apis():
+        co = MagicMock()
+        co.api_client.call_api.return_value = {"metadata": {}, "spec": {"containers": []}}
+        co.list_cluster_custom_object.return_value = {"items": [orphan]}
+        co.list_namespaced_custom_object.return_value = {"items": []}
+        return co, MagicMock()
+
+    def _verbs(co, core):
+        return sorted({c[0] for c in co.method_calls} | {c[0] for c in core.method_calls})
+
+    # 1. global dry run (the chart-level `config.dryRun`)
+    co, core = _apis()
+    _apply_direct([_entry("ns", "api")], state_lookup={("ns", "api"): live}, global_dry_run=True,
+                  custom_objects_api=co, core_v1_api=core, prune_scope=PruneScope())
+    _check("[code] global dry run: only list verbs reach the API", set(_verbs(co, core)) <= READ_ONLY, True)
+    _check("[code] global dry run: no Event written", core.method_calls, [])
+    _check("[code] global dry run: no server-side apply", co.api_client.call_api.called, False)
+
+    # 2. a per-workload dry-run entry alongside nothing global. (An unrelated
+    # orphan CR would still be pruned there — per-entry dryRun only freezes its
+    # own workload — so the orphan is left out of this case.)
+    co, core = _apis()
+    co.list_cluster_custom_object.return_value = {"items": []}
+    _apply_direct([_entry("ns", "api", dry=True)], state_lookup={("ns", "api"): live},
+                  global_dry_run=False, custom_objects_api=co, core_v1_api=core)
+    _check("[code] per-entry dry run: only list verbs reach the API", set(_verbs(co, core)) <= READ_ONLY, True)
+    _check("[code] per-entry dry run: no Event written", core.method_calls, [])
+
+    # 3. whole write-back path with the chart-level flag; an entry that is NOT
+    # dry itself (a namespace annotation `dryRun: "false"`) must still not write.
+    co, core = _apis()
+    with patch("src.writeback_webhook._build_entries",
+               return_value=([_entry("ns", "api", dry=False)], [])), \
+         patch("src.writeback_webhook._commit_repo") as commit:
+        write_back_webhook_all(
+            workloads_with_configs=[(None, None)], cr_writeback=_CRW(), provider=None,
+            git_author_name="", git_author_email="", dry_run=True, writeback_mode="direct",
+            oom_state_lookup={("ns", "api"): live}, custom_objects_api=co, core_v1_api=core,
+            prune_scope=PruneScope())
+    _check("[code] write_back_webhook_all(dry_run=True, direct): only list verbs",
+           set(_verbs(co, core)) <= READ_ONLY, True)
+    _check("[code] ... no Event, no git", (core.method_calls, commit.called), ([], False))
+
+    # ── Chart ───────────────────────────────────────────────────────────
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI / chart dir unavailable — skipping chart render checks")
+        return
+
+    def _role(*sets: str) -> subprocess.CompletedProcess:
+        cmd = [helm, "template", "kru", chart_dir, "--set", "config.prometheusUrl=http://p:9090",
+               "--show-only", "templates/clusterrole.yaml"]
+        for kv in sets:
+            cmd += ["--set", kv]
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    write_verbs = '["create", "patch", "delete"]'
+    r = _role("config.writebackMode=direct", "config.dryRun=true")
+    _check("[chart] direct + dryRun renders", r.returncode, 0)
+    _check("[chart] dryRun: no create/patch/delete on resourceoverrides", write_verbs in r.stdout, False)
+    _check("[chart] dryRun: no events grant", 'resources: ["events"]' in r.stdout, False)
+    _check("[chart] dryRun: read access to resourceoverrides kept",
+           'resources: ["resourceoverrides"]' in r.stdout and '["get", "list"]' in r.stdout, True)
+    r = _role("config.writebackMode=direct", "config.dryRun=false")
+    _check("[chart] direct, dryRun off: write verbs granted (unchanged)", write_verbs in r.stdout, True)
+    _check("[chart] direct, dryRun off: events granted (unchanged)", 'resources: ["events"]' in r.stdout, True)
+    r = _role("config.crWriteback.repoUrl=https://e/r.git", "config.crWriteback.path=o", "git.token=t",
+              "config.dryRun=true")
+    _check("[chart] gitops + dryRun: still no write verbs", write_verbs in r.stdout, False)
+
+
+def section_install_from_git() -> None:
+    """The chart installs straight from a git checkout (Argo CD multi-source,
+    Flux GitRepository + HelmRelease, or plain `helm install ./charts/...`):
+    the `common` subchart is vendored and committed, so rendering needs no
+    `helm dependency build`, and the README documents all three paths.
+    """
+    _section("install from git — vendored subchart + README paths")
+
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+
+    repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    chart_rel = "charts/kube-resource-updater"
+
+    def _git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+
+    in_git = _git("rev-parse", "--is-inside-work-tree").stdout.strip() == "true"
+    if not in_git:
+        print(f"  [{_SKIP}] not a git checkout — skipping the tracked-files checks")
+    else:
+        tracked = _git("ls-files", f"{chart_rel}/charts").stdout.split()
+        _check("[git] the vendored subchart archive is tracked",
+               [os.path.basename(t) for t in tracked if t.endswith(".tgz")] != [], True)
+        ign = _git("check-ignore", "-q", f"{chart_rel}/charts/common-2.38.0.tgz")
+        _check("[git] .gitignore does not hide the vendored archive (rc 1 = not ignored)",
+               ign.returncode, 1)
+
+    import yaml as _yaml
+    chart_yaml = _yaml.safe_load(open(os.path.join(repo, chart_rel, "Chart.yaml")))
+    lock = _yaml.safe_load(open(os.path.join(repo, chart_rel, "Chart.lock")))
+    locked = {d["name"]: d["version"] for d in lock["dependencies"]}
+    vendored = sorted(os.listdir(os.path.join(repo, chart_rel, "charts")))
+    _check("[deps] every Chart.yaml dependency is locked",
+           sorted(d["name"] for d in chart_yaml["dependencies"]), sorted(locked))
+    _check("[deps] every locked dependency has its archive vendored at the locked version",
+           vendored, sorted(f"{n}-{v}.tgz" for n, v in locked.items()))
+
+    helm = shutil.which("helm")
+    if helm:
+        # A fresh clone holds exactly the tracked files: render from a copy
+        # of those alone, with no `helm dependency build`.
+        with tempfile.TemporaryDirectory() as tmp:
+            if in_git:
+                files = _git("ls-files", chart_rel).stdout.split()
+            else:
+                files = []
+                for root, _d, names in os.walk(os.path.join(repo, chart_rel)):
+                    files += [os.path.relpath(os.path.join(root, n), repo) for n in names]
+            for f in files:
+                dst = os.path.join(tmp, f)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy(os.path.join(repo, f), dst)
+            r = subprocess.run(
+                [helm, "template", "kru", os.path.join(tmp, chart_rel),
+                 "--set", "config.crWriteback.repoUrl=https://x.git,config.crWriteback.path=o,"
+                          "config.prometheusUrl=http://p:9090,git.token=qa"],
+                capture_output=True, text=True)
+            _check("[render] helm template works on tracked files only (no dependency build)",
+                   r.returncode, 0)
+    else:
+        print(f"  [{_SKIP}] helm CLI not installed — skipping the fresh-checkout render")
+
+    readme = open(os.path.join(repo, "README.md"), encoding="utf-8").read()
+    m = re.search(r"^## Install from Git\n(.*?)(?=^## )", readme, re.S | re.M)
+    _check("[readme] has an 'Install from Git' section", m is not None, True)
+    sec = m.group(1) if m else ""
+    _check("[readme] Argo CD: Application sourcing the chart from the git repo",
+           all(t in sec for t in (
+               "kind: Application",
+               "repoURL: https://github.com/mateus-gsilva/kube-resource-updater.git",
+               "path: charts/kube-resource-updater")), True)
+    _check("[readme] Argo CD: pinned to a release tag (targetRevision: v<version>)",
+           re.search(r"targetRevision: v\d+\.\d+\.\d+", sec) is not None, True)
+    _check("[readme] Argo CD: multi-source with a values file ref ($values)",
+           all(t in sec for t in ("ref: values", "$values/", "valueFiles:")), True)
+    _check("[readme] Flux: GitRepository + HelmRelease from that repo",
+           all(t in sec for t in ("kind: GitRepository", "kind: HelmRelease",
+                                  "chart: ./charts/kube-resource-updater")), True)
+    _check("[readme] plain Helm: install from a checkout, no GitOps engine",
+           "helm install kube-resource-updater ./kube-resource-updater/charts/kube-resource-updater" in sec
+           or "helm install kube-resource-updater ./charts/kube-resource-updater" in sec, True)
+    _check("[readme] states that no `helm dependency build` is needed",
+           "helm dependency build" in sec, True)
+    _check("[readme] uses generic names only (example.com / acme)",
+           "example.com" in sec and "acme" in sec, True)
+
+
+def section_chart_bool_strings() -> None:
+    """Bools given as strings (`--set-string config.dryRun=false`) must branch
+    the chart the way the Python side parses them ("false" is false)."""
+    _section("chart — string booleans branch like the Python side")
+
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI / chart dir unavailable")
+        return
+    base = ["--set", "config.prometheusUrl=http://p:9090", "--set", "config.writebackMode=direct"]
+
+    def _role(*extra: str) -> str:
+        r = subprocess.run([helm, "template", "kru", chart_dir, *base, *extra,
+                            "--show-only", "templates/clusterrole.yaml"],
+                           capture_output=True, text=True)
+        return r.stdout if r.returncode == 0 else f"__ERR__{r.stderr}"
+
+    wv = '["create", "patch", "delete"]'
+    _check("[bool] dryRun string 'false' keeps the write RBAC (Python runs live)",
+           wv in _role("--set-string", "config.dryRun=false"), True)
+    _check("[bool] dryRun bool false keeps the write RBAC", wv in _role("--set", "config.dryRun=false"), True)
+    _check("[bool] dryRun string 'true' drops the write RBAC",
+           wv in _role("--set-string", "config.dryRun=true"), False)
+    _check("[bool] dryRun string 'yes' drops the write RBAC (Python parses yes as true)",
+           wv in _role("--set-string", "config.dryRun=yes"), False)
+    _check("[bool] dryRun bool true drops the write RBAC", wv in _role("--set", "config.dryRun=true"), False)
+    _check("[bool] oomDetectionEnabled string 'false' drops the pods rule",
+           'resources: ["pods"]' in _role("--set-string", "config.oomDetectionEnabled=false"), False)
+    _check("[bool] oomDetectionEnabled bool false drops the pods rule",
+           'resources: ["pods"]' in _role("--set", "config.oomDetectionEnabled=false"), False)
+    _check("[bool] oomDetectionEnabled string 'true' keeps the pods rule",
+           'resources: ["pods"]' in _role("--set-string", "config.oomDetectionEnabled=true"), True)
+
+    def _cron(*extra: str) -> str:
+        r = subprocess.run([helm, "template", "kru", chart_dir, *base, *extra,
+                            "--show-only", "templates/cronjob.yaml"], capture_output=True, text=True)
+        return r.stdout if r.returncode == 0 else f"__ERR__{r.stderr}"
+    c = _cron("--set-string", "config.oomDetectionEnabled=false")
+    _check("[bool] oomDetectionEnabled string 'false': no OOM tuning env injected",
+           "- name: OOM_BUMP_FACTOR" in c, False)
+    c = _cron("--set", "config.oomFloorEnabled=false")
+    _check("[bool] oomFloorEnabled=false reaches OOM_FLOOR_ENABLED as false (was forced true)",
+           'name: OOM_FLOOR_ENABLED\n                  value: "false"' in c, True)
+    _check("[bool] oomFloorEnabled unset defaults to true",
+           'name: OOM_FLOOR_ENABLED\n                  value: "true"' in _cron(), True)
+
+
+def section_webhook_rolls_on_config_change() -> None:
+    """The webhook reads the ConfigMap once at start, so the pod template must
+    carry a checksum of it: a config change then rolls the Deployment."""
+    _section("webhook — Deployment rolls when the ConfigMap changes")
+
+    import shutil
+    import subprocess
+    import yaml as _yaml
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI / chart dir unavailable")
+        return
+
+    def _tpl(*extra: str) -> dict:
+        r = subprocess.run([helm, "template", "kru", chart_dir, "--set", "config.prometheusUrl=http://p:9090",
+                            "--set", "config.writebackMode=direct", "--set", "webhook.enabled=true", *extra,
+                            "--show-only", "templates/webhook/deployment.yaml"],
+                           capture_output=True, text=True)
+        return _yaml.safe_load(r.stdout) if r.returncode == 0 else {}
+
+    def _sum(d: dict):
+        return (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get(
+            "annotations", {}).get("checksum/config")
+
+    a = _sum(_tpl())
+    b = _sum(_tpl("--set", "config.includeNamespaces={apps}"))
+    c = _sum(_tpl("--set", "config.includeNamespaces={apps}"))
+    _check("[checksum] the webhook pod template carries checksum/config", bool(a), True)
+    _check("[checksum] a ConfigMap change changes it (Deployment rolls)", a != b, True)
+    _check("[checksum] the same config renders the same checksum", b, c)
+    anns = ((_tpl("--set", "podAnnotations.team=x").get("spec") or {}).get("template") or {}).get(
+        "metadata", {}).get("annotations", {})
+    _check("[checksum] user podAnnotations are kept next to it",
+           (anns.get("team"), bool(anns.get("checksum/config"))), ("x", True))
+    doc = open(os.path.join(os.path.dirname(__file__), "..", "docs", "reference.md"), encoding="utf-8").read()
+    _check("[docs] reference no longer claims a roll without the checksum",
+           "checksum/config" in doc, True)
+
+
+def section_namespace_policy_edges() -> None:
+    """An empty / unparseable `enabled` annotation is "not set", never an opt-out."""
+    _section("namespace policy — empty annotation is unset")
+
+    from src.namespaces import NamespacePolicy
+
+    KEY = "kube-resource-updater.enabled"
+    dflt = NamespacePolicy(default_enabled=True)
+    for raw in ("", "  ", "maybe"):
+        _check(f"[unset] enabled={raw!r} under defaultEnabled stays enabled (not an opt-out)",
+               dflt.is_enabled("apps", {KEY: raw}), True)
+        _check(f"[unset] enabled={raw!r} with includeNamespaces stays enabled",
+               NamespacePolicy(include=("apps",)).is_enabled("apps", {KEY: raw}), True)
+        _check(f"[unset] enabled={raw!r} without any config selects nothing",
+               NamespacePolicy().is_enabled("apps", {KEY: raw}), False)
+    _check("[unset] an explicit false still opts out under defaultEnabled",
+           dflt.is_enabled("apps", {KEY: "false"}), False)
+
+
+def section_release_namespace_never_managed() -> None:
+    """The release namespace is never managed — by the sync or the webhook —
+    even when it carries `enabled: "true"` (the webhook selector excludes it, so
+    managing it in the sync would write CRs nothing applies)."""
+    _section("release namespace — never managed, even when annotated")
+
+    from src.discovery import list_enabled_namespaces
+    from src.namespaces import NamespacePolicy
+
+    KEY = "kube-resource-updater.enabled"
+    rel = NamespacePolicy(release_namespace="kru", include=("*",), default_enabled=True)
+    _check("[release] annotated true is still never managed", rel.is_enabled("kru", {KEY: "true"}), False)
+    _check("[release] never managed by the lists / defaultEnabled either", rel.is_enabled("kru", {}), False)
+    _check("[release] the decision names the reason",
+           "release namespace" in rel.decide("kru", {KEY: "true"})[1], True)
+
+    def _ns(name, annotations=None):
+        m = MagicMock()
+        m.metadata.name = name
+        m.metadata.annotations = annotations
+        return m
+    api = MagicMock()
+    api.list_namespace.return_value.items = [_ns("kru", {KEY: "true"}), _ns("apps", {KEY: "true"})]
+    with patch("src.discovery._log") as dlog:
+        got = list_enabled_namespaces(core_api=api, policy=NamespacePolicy(release_namespace="kru"))
+    _check("[sync] annotated release namespace is skipped", [t.name for t in got], ["apps"])
+    infos = [c.args[0] % c.args[1:] for c in dlog.info.call_args_list]
+    _check("[sync] exactly one INFO line says why", sum("kru" in m and "release namespace" in m for m in infos), 1)
+
+
+def section_webhook_validates_namespace_config() -> None:
+    """cmd_webhook validates the namespace selection lists (webhook-only
+    installs never run the sync's full validate, which needs git settings),
+    and `[` / `]` are rejected explicitly so fnmatch classes never apply."""
+    _section("webhook — namespace selection validated at start")
+
+    import argparse as _argparse
+    import main as _main
+
+    def _cfg(**kw) -> Config:
+        c = _base_config()
+        c.prometheus_url = ""
+        c.cr_writeback = CrWritebackConfig()   # webhook-only: no git settings
+        for k, v in kw.items():
+            setattr(c, k, v)
+        return c
+
+    def _ok(c) -> bool:
+        try:
+            c.validate_namespace_selection()
+            return True
+        except SystemExit:
+            return False
+
+    _check("[webhook-validate] valid lists pass without any git / Prometheus settings",
+           _ok(_cfg(include_namespaces=["apps", "team-*"], exclude_namespaces=["a?"])), True)
+    _check("[webhook-validate] '[' rejected", _ok(_cfg(include_namespaces=["app[12]"])), False)
+    _check("[webhook-validate] ']' rejected", _ok(_cfg(exclude_namespaces=["app]"])), False)
+    _check("[webhook-validate] uppercase rejected", _ok(_cfg(include_namespaces=["Apps"])), False)
+
+    import logging
+    msgs: list[str] = []
+
+    class _H(logging.Handler):
+        def emit(self, record):
+            msgs.append(record.getMessage())
+    h = _H()
+    logging.getLogger("src.config").addHandler(h)
+    try:
+        _ok(_cfg(include_namespaces=["app[12]"]))
+    finally:
+        logging.getLogger("src.config").removeHandler(h)
+    _check("[webhook-validate] the error names the character-class rule",
+           any("[" in m and "character class" in m for m in msgs), True)
+
+    ran = []
+    args = _argparse.Namespace(port=8443, cert_dir="/x", metrics_port=8080)
+    with patch("main.Config") as mcfg, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("src.webhook_cert.CertReconciler"), patch("src.k8s.custom_objects_api"), \
+         patch("src.webhook_server.run", side_effect=lambda **kw: ran.append(kw)):
+        mcfg.load.return_value = _cfg(include_namespaces=["BAD"])
+        try:
+            _main.cmd_webhook(args)
+            exited = False
+        except SystemExit:
+            exited = True
+    _check("[webhook-validate] cmd_webhook exits before serving on a bad list", (exited, ran), (True, []))
+
+
+def section_rollout_respects_namespace_policy() -> None:
+    """A CR in a namespace the policy does not select must not trigger a
+    restart (the CR may still exist, e.g. left over after an exclude)."""
+    _section("autoRollout — gated on the shared namespace policy")
+
+    from src.namespaces import NamespacePolicy
+    from src.webhook_cache import ContainerOverride, NamespaceCache, ResourceOverride
+    from src.webhook_rollout import RolloutTrigger
+
+    def _ro(ns, cpu):
+        return ResourceOverride(
+            namespace=ns, name="api", selector_match_labels={"app": "api"},
+            containers=(ContainerOverride(name="main", requests={"cpu": cpu}, limits={}),))
+
+    def _trigger(policy):
+        apps = MagicMock()
+        d = MagicMock()
+        d.metadata.name = "api"
+        d.metadata.annotations = {"kube-resource-updater.autoRollout": "true"}
+        d.spec.template.metadata.labels = {"app": "api"}
+        apps.list_namespaced_deployment.return_value = MagicMock(items=[d])
+        apps.list_namespaced_stateful_set.return_value = MagicMock(items=[])
+        apps.list_namespaced_daemon_set.return_value = MagicMock(items=[])
+        cache = NamespaceCache(api=None, policy=policy)  # type: ignore[arg-type]
+        cache._namespaces = {"apps": {}, "vault": {}}
+        return RolloutTrigger(apps_api=apps, ns_cache=cache, helm_default_enabled=False,
+                              debounce_seconds=999), apps
+
+    pol = NamespacePolicy(include=("apps", "vault"), exclude=("vault",))
+    t, apps = _trigger(pol)
+    t.handle_event("ADDED", _ro("vault", "100m"), None)
+    t.handle_event("MODIFIED", _ro("vault", "200m"), _ro("vault", "100m"))
+    _check("[rollout-policy] excluded namespace: no workload lookup, nothing scheduled",
+           (apps.list_namespaced_deployment.called, len(t._pending)), (False, 0))
+    t.handle_event("ADDED", _ro("apps", "100m"), None)
+    t.handle_event("MODIFIED", _ro("apps", "200m"), _ro("apps", "100m"))
+    _check("[rollout-policy] selected namespace still schedules a restart", len(t._pending), 1)
+    t2, apps2 = _trigger(NamespacePolicy())     # annotation-only: neither namespace annotated
+    t2.handle_event("MODIFIED", _ro("apps", "200m"), _ro("apps", "100m"))
+    _check("[rollout-policy] unselected (not annotated, not listed) namespace: no restart",
+           len(t2._pending), 0)
+
+
+def section_webhook_dry_run_rollout() -> None:
+    """`config.dryRun: true` -> the webhook logs the restarts it would do and
+    performs none. Admission still applies existing CRs."""
+    _section("dryRun — the webhook never restarts workloads")
+
+    import argparse as _argparse
+    import main as _main
+    from src.webhook_cache import ContainerOverride, ResourceOverride
+    from src.webhook_rollout import RolloutTrigger
+
+    def _ro(cpu):
+        return ResourceOverride(
+            namespace="apps", name="api", selector_match_labels={"app": "api"},
+            containers=(ContainerOverride(name="main", requests={"cpu": cpu}, limits={}),))
+
+    def _run(dry_run):
+        apps = MagicMock()
+        d = MagicMock()
+        d.metadata.name = "api"
+        d.metadata.annotations = {"kube-resource-updater.autoRollout": "true"}
+        d.spec.template.metadata.labels = {"app": "api"}
+        apps.list_namespaced_deployment.return_value = MagicMock(items=[d])
+        apps.list_namespaced_stateful_set.return_value = MagicMock(items=[])
+        apps.list_namespaced_daemon_set.return_value = MagicMock(items=[])
+        t = RolloutTrigger(apps_api=apps, ns_cache=MagicMock(), helm_default_enabled=False,
+                           debounce_seconds=1, dry_run=dry_run)
+        with patch("src.webhook_rollout._log") as rlog:
+            t.handle_event("MODIFIED", _ro("200m"), _ro("100m"))
+            t._fire_due(force=True)
+        patches = [c for c in apps.method_calls if c[0].startswith("patch_")]
+        infos = [c.args[0] % c.args[1:] for c in rlog.info.call_args_list]
+        return t, patches, infos
+
+    t, patches, infos = _run(False)
+    _check("[dry-rollout] live: the restart is scheduled and patched", (len(patches) >= 1), True)
+    t, patches, infos = _run(True)
+    _check("[dry-rollout] dryRun: nothing scheduled, no workload patched", (len(t._pending), patches), (0, []))
+    _check("[dry-rollout] dryRun: the would-be restart is logged",
+           any("DRY RUN" in m and "apps" in m and "api" in m for m in infos), True)
+
+    got = {}
+    args = _argparse.Namespace(port=8443, cert_dir="/x", metrics_port=8080)
+    cfg = _base_config()
+    cfg.dry_run = True
+    with patch("main.Config") as mcfg, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("src.webhook_cert.CertReconciler"), patch("src.k8s.custom_objects_api"), \
+         patch("src.webhook_server.run", side_effect=lambda **kw: got.update(kw)):
+        mcfg.load.return_value = cfg
+        _main.cmd_webhook(args)
+    _check("[dry-rollout] cmd_webhook passes dry_run=config.dryRun to the server", got.get("dry_run"), True)
+    doc = open(os.path.join(os.path.dirname(__file__), "..", "docs", "reference.md"), encoding="utf-8").read()
+    _check("[dry-rollout] reference documents that admission still applies existing CRs",
+           "still applied at admission" in doc, True)
+
+
+def section_webhook_wiring_uses_policy() -> None:
+    """Behavioural wiring tests: the real `run()` and `cmd_webhook` must hand the
+    namespace policy (and dryRun) to the cache and the rollout trigger, and the
+    admission handler must honour it. Dropping the policy argument anywhere on
+    the way keeps the pure-policy tests green, so this drives the real wiring."""
+    _section("webhook wiring — the policy reaches the cache, the rollout trigger and admission")
+
+    import argparse as _argparse
+    import asyncio
+    import tempfile
+    import main as _main
+    from src import webhook_server
+    from src.namespaces import NamespacePolicy
+    from src.webhook_cache import NamespaceCache as _RealNsCache
+
+    class _Stop(Exception):
+        pass
+
+    pol = NamespacePolicy(include=("apps",), exclude=("vault",), release_namespace="kru")
+    made: list = []
+    triggers: list = []
+
+    def _make_cache(*a, **k):
+        c = _RealNsCache(*a, **k)
+        made.append(c)
+        return c
+
+    with tempfile.TemporaryDirectory() as cert_dir:
+        for n in ("tls.crt", "tls.key"):
+            open(os.path.join(cert_dir, n), "w").close()
+        with patch("src.webhook_server.client"), \
+             patch("src.webhook_server.NamespaceCache", side_effect=_make_cache), \
+             patch.object(_RealNsCache, "start"), patch.object(_RealNsCache, "stop"), \
+             patch("src.webhook_server.ResourceOverrideCache"), \
+             patch("src.webhook_server.StatusUpdater"), \
+             patch("src.webhook_server.RolloutTrigger",
+                   side_effect=lambda **kw: triggers.append(kw) or MagicMock()), \
+             patch("src.webhook_server.ssl.create_default_context", side_effect=_Stop):
+            try:
+                webhook_server.run(8443, cert_dir, 8080, MagicMock(), auto_rollout_enabled=True,
+                                   namespace_policy=pol, dry_run=True)
+            except _Stop:
+                pass
+    cache = made[0] if made else None
+    _check("[wiring] run() builds the namespace cache with the policy it was given",
+           bool(cache) and (cache.is_enabled("apps"), cache.is_enabled("vault"), cache.is_enabled("other")),
+           (True, False, False))
+    _check("[wiring] run() hands the rollout trigger that cache and dryRun",
+           bool(triggers) and (triggers[0].get("ns_cache") is cache, triggers[0].get("dry_run")),
+           (True, True))
+
+    # cmd_webhook -> run(): the policy comes from the same Config the sync uses.
+    got: dict = {}
+    cfg = _base_config()
+    cfg.include_namespaces = ["apps"]
+    cfg.exclude_namespaces = ["vault"]
+    cfg.release_namespace = ""
+    args = _argparse.Namespace(port=8443, cert_dir="/x", metrics_port=8080)
+    with patch("main.Config") as mcfg, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("src.webhook_cert.CertReconciler"), patch("src.k8s.custom_objects_api"), \
+         patch.dict(os.environ, {"POD_NAMESPACE": "kru"}), \
+         patch("src.webhook_server.run", side_effect=lambda **kw: got.update(kw)):
+        mcfg.load.return_value = cfg
+        _main.cmd_webhook(args)
+    p = got.get("namespace_policy")
+    _check("[wiring] cmd_webhook passes the Config's policy to run()",
+           bool(p) and (p.include, p.exclude, p.release_namespace), (("apps",), ("vault",), "kru"))
+
+    # Admission: the handler consults the policy-backed cache.
+    def _admit(namespace: str, policy):
+        cr_cache = MagicMock()
+        cr_cache.ready.return_value = True
+        cr_cache.lookup.return_value = []
+        ns_cache = _RealNsCache(api=None, policy=policy)  # type: ignore[arg-type]
+        ns_cache._ready.set()
+        metrics = webhook_server._Metrics()
+        handler = webhook_server._make_mutate_handler(cr_cache, ns_cache, metrics, None)
+        req = MagicMock()
+        review = {"request": {"uid": "u", "object": {"metadata": {"namespace": namespace, "labels": {}}}}}
+
+        async def _json():
+            return review
+        req.json = _json
+        asyncio.run(handler(req))
+        return metrics.admissions_skipped_namespace_not_enabled, cr_cache.lookup.called
+    _check("[admission] included namespace (no annotation) reaches the CR lookup",
+           _admit("apps", pol), (0, True))
+    _check("[admission] excluded namespace is skipped before any lookup",
+           _admit("vault", pol), (1, False))
+    _check("[admission] without a policy an unannotated namespace is skipped",
+           _admit("apps", None), (1, False))
+
+
+def section_empty_selection_warning() -> None:
+    """An empty namespace selection prunes nothing (intentional) but must say so
+    loudly when managed CRs remain; removing a namespace from the selection is
+    documented as deleting its CRs on the next sync."""
+    _section("namespace selection — empty selection warns; removal semantics documented")
+
+    import argparse as _argparse
+    from kubernetes.client.rest import ApiException
+    import main as _main
+
+    def _sync(items=None, error=None):
+        cfg = _base_config()
+        cfg.writeback_mode = "direct"
+        cfg.prometheus_url = "http://prom:9090"
+        co = MagicMock()
+        if error:
+            co.list_cluster_custom_object.side_effect = error
+        else:
+            co.list_cluster_custom_object.return_value = {"items": items or []}
+        with patch("main.Config") as mcfg, patch("main._log_module.setup"), patch("main.load_config"), \
+             patch("main._log") as mlog, patch("main.list_enabled_namespaces", return_value=[]), \
+             patch("main.client") as mclient:
+            mclient.CustomObjectsApi.return_value = co
+            mcfg.load.return_value = cfg
+            rc = _main.cmd_sync(_argparse.Namespace(mr=None))
+        warns = [c.args[0] % c.args[1:] for c in mlog.warning.call_args_list]
+        return rc, warns, co
+
+    def _cr(ns, name):
+        return {"metadata": {"namespace": ns, "name": name}}
+    rc, warns, co = _sync([_cr("a", "x"), _cr("a", "y"), _cr("b", "z")])
+    _check("[empty] still exits 0 and prunes nothing", (rc, co.delete_namespaced_custom_object.called), (0, False))
+    _check("[empty] one WARNING with the CR and namespace counts",
+           len(warns) == 1 and "3" in warns[0] and "2 namespace" in warns[0], True)
+    _check("[empty] the WARNING says nothing is pruned (intentional)",
+           "prunes nothing" in (warns[0] if warns else ""), True)
+    _check("[empty] the listing is limited to tool-owned CRs",
+           "managed-by=kube-resource-updater" in str(co.list_cluster_custom_object.call_args), True)
+    rc, warns, _co = _sync([])
+    _check("[empty] no managed CRs left: no warning", (rc, warns), (0, []))
+    rc, warns, _co = _sync(error=ApiException(status=404))
+    _check("[empty] listing failure (e.g. no CRD) is not a warning", (rc, warns), (0, []))
+
+    root = os.path.join(os.path.dirname(__file__), "..")
+    ref = open(os.path.join(root, "docs", "reference.md"), encoding="utf-8").read()
+    vals = open(os.path.join(root, "charts", "kube-resource-updater", "values.yaml"), encoding="utf-8").read()
+    _check("[docs] reference: removing a namespace deletes its CRs on the next sync",
+           "Removing a namespace from the selection" in ref, True)
+    _check("[docs] reference: empty selection prunes nothing, on purpose",
+           "empty selection" in ref and "prunes nothing" in ref, True)
+    _check("[docs] values.yaml carries the same warning",
+           "Removing a namespace from the selection" in vals, True)
+
+
+def section_release_docs_consistency() -> None:
+    """The Install-from-Git examples pin the release that has the new keys, and the
+    CHANGELOG carries a prominent upgrade note for the crds.install default."""
+    _section("docs — release tag in the Git examples; crds.install upgrade note")
+
+    import re
+    root = os.path.join(os.path.dirname(__file__), "..")
+    readme = open(os.path.join(root, "README.md"), encoding="utf-8").read()
+    m = re.search(r"^## Install from Git\n(.*?)(?=^## )", readme, re.S | re.M)
+    sec = m.group(1) if m else ""
+    tags = set(re.findall(r"v\d+\.\d+\.\d+", sec))
+    _check("[tag] every example pins the same tag, v0.3.0 (0.2.0 has no includeNamespaces)", tags, {"v0.3.0"})
+    _check("[tag] the section says the keys need >= 0.3.0", ">= 0.3.0" in sec, True)
+
+    cl = open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8").read()
+    unreleased = cl.split("## 0.2.0")[0]
+    _check("[upgrade] Unreleased opens with an Upgrade note",
+           "Upgrade note" in unreleased[:1500], True)
+    _check("[upgrade] names the opt-out (crds.install: false)", "crds.install: false" in unreleased, True)
+    _check("[upgrade] gives the adoption commands (annotate + label, Helm ownership)",
+           all(t in unreleased for t in (
+               "kubectl annotate crd resourceoverrides.kube-resource-updater.io",
+               "meta.helm.sh/release-name=", "meta.helm.sh/release-namespace=",
+               "kubectl label crd resourceoverrides.kube-resource-updater.io",
+               "app.kubernetes.io/managed-by=Helm")), True)
+    chart_readme = open(os.path.join(root, "charts", "kube-resource-updater", "README.md"),
+                        encoding="utf-8").read()
+    _check("[upgrade] the chart README repeats it next to crds.install",
+           "meta.helm.sh/release-name" in chart_readme, True)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -14053,6 +15062,20 @@ def main() -> int:
     section_goal_presets()
     section_effective_overrides_log()
     section_ceilings_on_kept_values()
+    section_namespace_selection()
+    section_crd_install_independent_of_webhook()
+    section_dry_run_least_privilege_rbac()
+    section_install_from_git()
+    section_chart_bool_strings()
+    section_webhook_rolls_on_config_change()
+    section_namespace_policy_edges()
+    section_release_namespace_never_managed()
+    section_webhook_validates_namespace_config()
+    section_rollout_respects_namespace_policy()
+    section_webhook_dry_run_rollout()
+    section_webhook_wiring_uses_policy()
+    section_empty_selection_warning()
+    section_release_docs_consistency()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

@@ -107,8 +107,11 @@ class RolloutTrigger:
         max_concurrent: int = 1,
         min_interval_seconds: int = 0,
         rollout_timeout_seconds: int = 600,
+        dry_run: bool = False,
     ):
         self._apps = apps_api
+        # config.dryRun: log the restarts that would happen, perform none.
+        self._dry_run = dry_run
         self._ns_cache = ns_cache
         self._helm_default = helm_default_enabled
         self._debounce = max(1, debounce_seconds)
@@ -177,6 +180,7 @@ class RolloutTrigger:
           - event isn't ADDED/MODIFIED (DELETED cancels pending entries);
           - resource values didn't actually change vs the previous
             cached version (same container set + same requests/limits);
+          - the namespace is not selected by the namespace policy;
           - selector matches no workload in the namespace;
           - the resolved hierarchy says auto-rollout is off for the
             target workload.
@@ -216,6 +220,15 @@ class RolloutTrigger:
             )
             return
 
+        # Same namespace policy the admission path uses: a CR left in a namespace
+        # the policy does not (or no longer) select must not restart workloads.
+        if not self._ns_cache.is_enabled(ro.namespace):
+            _log.debug(
+                "[rollout] %s/%s: namespace not selected by the namespace policy, skip",
+                ro.namespace, ro.name,
+            )
+            return
+
         try:
             workloads = self._workloads_matching(ro)
         except ApiException as exc:
@@ -238,6 +251,12 @@ class RolloutTrigger:
                 _log.debug(
                     "[rollout] %s/%s/%s: auto-rollout disabled by hierarchy, skip",
                     ro.namespace, kind, name,
+                )
+                continue
+            if self._dry_run:
+                _log.info(
+                    "[rollout] DRY RUN: would restart %s %s/%s (ResourceOverride %s changed)",
+                    kind, ro.namespace, name, ro.name,
                 )
                 continue
             self._schedule(ro.namespace, kind, name, ro.name)

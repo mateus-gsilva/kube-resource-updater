@@ -6,7 +6,33 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ## Unreleased
 
-**Added — apply thresholds (`config.minCpuChangeM`, `minCpuChangePercent`,
+### Upgrade notes
+
+**`crds.install` now defaults to `true`.**
+Until now the `ResourceOverride` CRD rendered only with `webhook.enabled: true`. It now
+renders whenever `crds.install` is true (the default), including CronJob-only installs.
+If you applied the CRD by hand (or from another release) and the release has the webhook
+off, the upgrade fails with "exists and cannot be imported into the current release".
+Pick one before upgrading:
+
+- keep owning it yourself: set `crds.install: false`; or
+- let the release adopt it (replace `kube-resource-updater` with your release name and
+  namespace):
+
+```bash
+kubectl annotate crd resourceoverrides.kube-resource-updater.io \
+  meta.helm.sh/release-name=kube-resource-updater \
+  meta.helm.sh/release-namespace=kube-resource-updater --overwrite
+kubectl label crd resourceoverrides.kube-resource-updater.io \
+  app.kubernetes.io/managed-by=Helm --overwrite
+```
+
+Installs with the webhook on already had the CRD from the chart and need nothing. The CRD
+keeps `helm.sh/resource-policy: keep`, so `helm uninstall` still never deletes it.
+
+### Added
+
+**Apply thresholds (`config.minCpuChangeM`, `minCpuChangePercent`,
 `minMemoryChangeMi`, `minMemoryChangePercent`).** A deadband against noisy
 MRs: a workload's `ResourceOverride` changes only when, for at least one
 container, a CPU request/limit moves by at least the unit **and** the percent
@@ -20,7 +46,7 @@ pass the sticky OOM floor, the `max*` ceilings and the `min*` floors. All `0`
 by default (disabled); per-namespace / per-workload annotations, where a
 negative or non-numeric value is ignored with a warning.
 
-**Added — goal presets (`config.cpuGoal`, `config.memGoal`).** `savings`,
+**Goal presets (`config.cpuGoal`, `config.memGoal`).** `savings`,
 `balanced` or `reliability` set a resource's request percentile and request
 margin (CPU p80/+5%, p90/+10%, p95/+20%; memory p85/+5%, p90/+10%,
 p99/+20%; `balanced` matches the defaults while `marginFraction` stays
@@ -30,11 +56,71 @@ same layer; a more specific layer wins whichever it sets, including a
 `none`) clears an inherited goal. Unknown goals fail startup (and the chart schema) and are
 ignored with a warning in annotations.
 
-**Changed — the chart renders `config.cpuPercentile` / `memPercentile` as
+**Namespace selection by config.** `config.includeNamespaces` (exact
+names or `*` / `?` globs) opts namespaces in without a Namespace annotation, and
+`config.excludeNamespaces` takes namespaces out; the exclude list always wins.
+`config.defaultEnabled: true` flips to cluster-wide opt-out: every namespace is
+managed except excluded ones and those annotated `kube-resource-updater.enabled:
+"false"`. A namespace is managed when it is annotated `"true"` OR listed in
+`includeNamespaces` (or `defaultEnabled`), AND is not excluded, AND is not
+annotated `"false"`. `kube-system` and the release namespace are never managed,
+whatever the annotation or the lists say (the sync logs one INFO line when it finds the
+annotation on the release namespace). Per-namespace annotation overrides still apply to included
+namespaces. The sync and the admission webhook share one policy
+(`src/namespaces.py`) — the webhook gates in-process, since a
+`MutatingWebhookConfiguration` `namespaceSelector` cannot select on annotations
+or lists. Also readable from `INCLUDE_NAMESPACES`, `EXCLUDE_NAMESPACES` and
+`DEFAULT_ENABLED` for local runs; the chart injects `releaseNamespace` into the
+ConfigMap.
+
+**`crds.install` (default `true`).** The `ResourceOverride` CRD now renders
+independently of `webhook.enabled`. The sync lists `resourceoverrides` in every mode
+(live-state baseline, OOM state, direct write-back, dry run), so a CronJob-only or
+dry-run install used to fail those reads with a 404 per namespace. The CRD keeps
+`helm.sh/resource-policy: keep`. Set `crds.install: false` when something else owns it.
+
+**Install from Git.** README section "Install from Git": Argo CD
+(multi-source `Application` with a `$values` file ref), Flux (`GitRepository` +
+`HelmRelease`) and plain `helm install` from a checkout, all pinned to a release
+tag. The vendored `common` subchart is committed, so a fresh clone renders with no
+`helm dependency build`; a QA check pins that (tracked, not ignored, matches
+`Chart.lock`, renders from tracked files only).
+
+### Changed
+
+**The chart renders `config.cpuPercentile` / `memPercentile` as
 `""`.** Empty means "the goal's value, else `0.90`" — the effective default is
 unchanged; values files that set a percentile keep it.
 
-**Fixed:**
+**A missing CRD is one clear error.** When listing `resourceoverrides`
+returns 404 the sync stops with a single `[crd]` error naming `crds.install` and exits
+non-zero, instead of a `live_state_failed` warning for every namespace.
+
+**Least-privilege RBAC in dry run.** With `config.dryRun: true` and
+`writebackMode: direct` the chart no longer grants the sync create/patch/delete on
+`resourceoverrides` nor create/patch on `events`; read verbs stay. A dry run never
+reaches those verbs in the code (the chart-level flag also overrides a namespace /
+workload `dryRun: "false"` annotation), now pinned by a mock-client test. Set
+`dryRun: false` and upgrade to go live.
+
+**The release namespace is never managed.** 0.2.0 trusted an
+`enabled: "true"` annotation on it in the sync, while the webhook never admitted pods
+there (its `namespaceSelector` excludes it), so the sync wrote CRs nothing applied. The
+sync and the webhook now agree: the release namespace is skipped even when annotated
+(one INFO line). In `direct` mode the CRs of an already-annotated release namespace
+are pruned on the next sync.
+
+**Dry run and the webhook.** With `config.dryRun: true` the webhook no longer
+performs autoRollout restarts; it logs `[rollout] DRY RUN: would restart ...`. Existing
+CRs are still applied at admission (documented).
+
+**Empty selection warns.** When no namespace is selected but tool-owned
+`ResourceOverride`s remain, the sync logs one WARNING (still pruning nothing, which is
+intentional). Removing a namespace from the selection deleting its CRs on the next sync,
+and the empty-selection asymmetry, are now documented in "Namespace selection" and
+`values.yaml`.
+
+### Fixed
 
 - `max*` ceilings were not re-applied to values kept from the live CR. growOnly
   keeping an old value, a cooldown, or a sample-quality hold could write a
@@ -56,6 +142,27 @@ unchanged; values files that set a percentile keep it.
   left ungated when only CPU or only memory thresholds are set.
 - The per-workload `[override]` log line now shows the apply thresholds and
   the effective request margins (including goal-derived ones).
+- **String booleans in the chart.** The chart branched on config booleans with a
+  bare `if`, so `--set-string config.dryRun=false` (a string) counted as true: the dry-run
+  RBAC cut dropped the write verbs while the sync ran live. Every chart branch on
+  `dryRun`, `oomDetectionEnabled` and the `createMr` note now goes through one helper that
+  parses `1` / `true` / `yes` like the Python side. Also fixed: `config.oomFloorEnabled:
+  false` was rendered as `OOM_FLOOR_ENABLED=true` (a `default true` swallowed the false).
+- **The webhook now rolls on a config change.** It reads the ConfigMap once, at
+  start, and nothing restarted it when the ConfigMap changed. The webhook pod template
+  now carries a `checksum/config` annotation (sha256 of the rendered ConfigMap).
+- **An empty `enabled` annotation is "not set".** `kube-resource-updater.enabled: ""`
+  was read as an explicit opt-out, so it switched a namespace off under `defaultEnabled` or
+  `includeNamespaces`. Only an explicit false (`false` / `no` / `0`) opts out now.
+- **The webhook validates the namespace lists.** `includeNamespaces` /
+  `excludeNamespaces` were only checked by the sync, so a webhook-only install accepted a
+  bad entry. The webhook now exits at start on an invalid entry (only these lists are
+  checked, since a webhook-only install has no git or Prometheus settings), and `[` / `]`
+  are rejected explicitly: character classes are not supported.
+- **AutoRollout respects the namespace policy.** A `ResourceOverride` change in a
+  namespace the policy does not select (an excluded namespace, or one removed from the
+  lists, whose CR was still around) could still restart workloads. The rollout trigger now
+  checks the same policy as admission.
 
 ---
 

@@ -135,7 +135,14 @@ config:
   ## GitHub Enterprise Server alongside a custom gitApiUrl.
   gitProvider: ""
 
-  ## @param config.dryRun Skip git/MR operations (log only)
+  ## @param config.dryRun Skip git/MR operations and cluster writes (log only)
+  ## With `writebackMode: direct` the chart also drops the sync ServiceAccount's
+  ## create/patch/delete on `resourceoverrides` and create/patch on `events`: a
+  ## dry run only needs read access. This is the chart-level switch only — a
+  ## namespace / workload `dryRun: "false"` annotation cannot turn a dry-run
+  ## install live; set this to false and upgrade.
+  ## The webhook honours it too: it logs the autoRollout restarts it would do and
+  ## performs none. Existing ResourceOverrides are still applied at admission.
   dryRun: false
   ## Routing of write-back operations to git. `true` opens a GitLab MR;
   ## `false` pushes directly to the target branch. As of  this
@@ -393,6 +400,33 @@ config:
   ## @param config.skipContainers Comma-separated container names to skip cluster-wide
   skipContainers: ""
 
+  ## Namespace selection. A namespace is managed when it is annotated
+  ## `kube-resource-updater.enabled: "true"` OR listed in includeNamespaces OR
+  ## `defaultEnabled` is true — AND it is not listed in excludeNamespaces AND
+  ## it is not annotated `enabled: "false"`. `excludeNamespaces` always wins.
+  ## `kube-system` and the release namespace are never managed, whatever the
+  ## annotation or the lists say. The sync and the
+  ## webhook apply the same rule. Entries are exact namespace names or globs
+  ## (`*` = any characters, `?` = one character; no character classes).
+  ## Per-namespace annotation overrides keep working for included namespaces.
+  ##
+  ## Removing a namespace from the selection (dropped from includeNamespaces, added to
+  ## excludeNamespaces, or annotated `enabled: "false"`) deletes its ResourceOverrides on
+  ## the next sync (direct mode: deleted; gitops mode: file removed, the GitOps engine
+  ## deletes the CRs). Pods keep their resources until restarted, then revert to the
+  ## workload manifest. An EMPTY selection prunes nothing, on purpose, and the sync warns
+  ## when managed CRs remain.
+  ##
+  ## @param config.includeNamespaces Namespaces managed without a Namespace annotation (exact names or `*`/`?` globs)
+  includeNamespaces: []
+  ## @param config.excludeNamespaces Namespaces never managed, even when annotated or included (exact names or globs)
+  excludeNamespaces: []
+  ## @param config.defaultEnabled Manage every namespace except excluded / opted-out ones (cluster-wide, opt-out mode)
+  ## Pair it with excludeNamespaces for control-plane / platform namespaces. Under
+  ## `writebackMode: direct` this makes the sync ServiceAccount's cluster-wide
+  ## write grant apply to the whole cluster in practice.
+  defaultEnabled: false
+
   ## CR write-back target — REQUIRED in gitops mode (ignored when
   ## `writebackMode: direct`). The chart fails to install/upgrade when
   ## crWriteback.repoUrl or crWriteback.path is empty (Helm `required` template
@@ -636,6 +670,19 @@ resources:
     cpu: 500m
     memory: 256Mi
 
+## @section CustomResourceDefinition
+##
+## The `ResourceOverride` CRD is needed by BOTH components: the webhook reads the
+## CRs at admission, and the sync CronJob lists them in every mode (live-state
+## baseline for growOnly / shrinkOnly / cooldown / OOM floors, direct write-back,
+## dry run). It is therefore rendered independently of `webhook.enabled`.
+## Keeps `helm.sh/resource-policy: keep`, so `helm uninstall` never deletes it (and
+## with it every CR). The sync fails with one clear error when the CRD is absent.
+##
+## @param crds.install Render the ResourceOverride CRD (set false when another release or `kubectl apply` owns it)
+crds:
+  install: true
+
 ## @section Mutation Webhook
 ##
 ## When enabled, the chart deploys an additional Deployment that runs the in-cluster
@@ -726,10 +773,13 @@ webhook:
   ## namespaceSelector — only excludes hard-coded system namespaces.
   ##
   ## Opt-in lives in the **annotation** `kube-resource-updater.enabled: "true"`
-  ## on the Namespace. Annotations can't be used in a `LabelSelector`
-  ## (k8s API limitation), so the webhook itself reads the annotation through
-  ## a cached Namespace informer and short-circuits before computing any
-  ## patch. The matchExpressions below cover only the unconditional excludes
+  ## on the Namespace, or in `config.includeNamespaces` / `config.defaultEnabled`
+  ## (minus `config.excludeNamespaces`). Annotations and lists can't be used in a
+  ## `LabelSelector` (k8s API limitation), so the webhook itself applies the same
+  ## selection policy as the sync through a cached Namespace informer and
+  ## short-circuits before computing any patch. Narrow this selector only to
+  ## take namespaces out of the webhook's reach entirely: a namespace outside it
+  ## is never patched, even when selected by the policy. The matchExpressions below cover only the unconditional excludes
   ## (release namespace, kube-system) — every other namespace's request is
   ## handled in code with negligible cost (one map lookup per admission).
   ##
