@@ -291,6 +291,13 @@ def _parse_hpa_target(s: str) -> int:
     return n
 
 
+def _parse_hpa_percent(s: str) -> float:
+    v = float(s)
+    if not 0 <= v <= 100:
+        raise ValueError(f"expected a percentage between 0 and 100, got {s!r}")
+    return v
+
+
 def _parse_hpa_deadband(s: str) -> int:
     n = int(s)
     if n < 0:
@@ -390,6 +397,7 @@ _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
     "hpaScalePointHeadroom": ("resource", "hpa_scale_point_headroom", _parse_hpa_headroom),
     "hpaTargetDeadband":     ("resource", "hpa_target_deadband",     _parse_hpa_deadband),
     "hpaAnchorRetentionHours": ("resource", "hpa_anchor_retention_hours", _parse_hpa_headroom),
+    "hpaRequestDeadbandPercent": ("resource", "hpa_request_deadband_percent", _parse_hpa_percent),
 }
 
 # Public set of key names callers can introspect (e.g. for a `--list-keys`

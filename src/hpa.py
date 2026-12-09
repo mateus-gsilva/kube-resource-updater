@@ -92,6 +92,11 @@ def config_errors(rc, adapter_ids=()) -> list[str]:
             f"config.hpaAnchorRetentionHours = {rc.hpa_anchor_retention_hours} is negative — "
             f"use 0 for no grace window"
         )
+    if not 0 <= rc.hpa_request_deadband_percent <= 100:
+        errors.append(
+            f"config.hpaRequestDeadbandPercent = {rc.hpa_request_deadband_percent} is out of range "
+            f"[0, 100] — use 0 to always follow the step's request move"
+        )
     if rc.hpa_target_deadband < 0:
         errors.append(
             f"config.hpaTargetDeadband = {rc.hpa_target_deadband} is negative — use 0 to "

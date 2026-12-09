@@ -264,7 +264,7 @@ def _bounds_conflict(cfg) -> bool:
     return any(lo and hi and lo > hi for lo, hi in pairs)
 
 
-def one(seed, nsyncs=3, settle_syncs=30):
+def one(seed, nsyncs=3, settle_syncs=6):
     """Run one world; returns a list of (kind, detail) failures (empty = clean)."""
     r = random.Random(seed)
     cfg = rand_cfg(r)
@@ -284,18 +284,13 @@ def one(seed, nsyncs=3, settle_syncs=30):
     t0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
     rc = cfg.resource
     stable_inputs = not (rc.max_change_percent or rc.cooldown_hours or events)
-    # With an autoscaler the sizing is anchored on the running pods' requests, which a fuzz
-    # world never restarts: it settles over a few syncs, so those worlds run longer and must
-    # have settled by the last one.
+    # With an autoscaler the sizing is anchored on the running pods' requests, so those worlds
+    # run longer and must have settled (two consecutive syncs agree) by the last one.
     nsyncs = settle_syncs if (asc and stable_inputs) else nsyncs
     state, hist, fails = None, [], []
     k = -1
     while k + 1 < nsyncs:
         k += 1
-        # an autoscaled world keeps syncing until two consecutive syncs agree (see below)
-        if (asc and stable_inputs and k >= 5 and len(hist) >= 2 and hist[-1] and hist[-2]
-                and hist[-1][0] == hist[-2][0]):
-            break
         now = t0 + timedelta(minutes=10 * k)
         try:
             entries, records = run_sync(cfg, conts, prom, state, events, lookup, pod_requests, now)
@@ -344,9 +339,9 @@ def one(seed, nsyncs=3, settle_syncs=30):
                 fails.append(("not idempotent: sync 3 differs from sync 2 on identical inputs",
                               hist[1][0], hist[2][0]))
             elif asc is not None:
-                # Sizing around an autoscaler is anchored on the running pods' requests, which a
-                # fuzz world never restarts: it approaches its fixed point geometrically. It must
-                # get there (within the settle budget) and never revisit a value on the way.
+                # Sizing around an autoscaler is anchored on the running pods' requests, which follow
+                # what was written: it must settle within a few syncs (the HPA request deadband damps
+                # the step's own feedback) and never revisit a value on the way.
                 seq = [h[0] for h in hist]
                 if seq[-1] != seq[-2]:
                     fails.append(("not idempotent: the sizing around an autoscaler does not settle",
@@ -507,8 +502,9 @@ def regressions(check) -> None:
                        # the HPA settle's limit-policy seed must see the OOM limit, or a sticky floor
                        # is undone for the request and the CR alternates between syncs
                        (20490, "a floor-scaled memory request is not lowered by the HPA settle"),
-                       # slow geometric convergence around the pods' requests: settles, never oscillates
-                       (22337, "sizing settles without oscillating"), (23669, "sizing settles without oscillating"),
+                       # the HPA step's own feedback used to crawl the request by 1m per sync for days
+                       (22337, "sizing settles within 5 syncs"), (23669, "sizing settles within 5 syncs"),
+                       (74750, "sizing settles within 5 syncs"),
                        # annotations / autoscaler section may change only while the sizing does
                        (28102, "the autoscaler target moves only with the sizing")):
         check(f"[repro seed {seed}] {what}", [f[0] for f in one(seed) if f[0] != "world"], [])

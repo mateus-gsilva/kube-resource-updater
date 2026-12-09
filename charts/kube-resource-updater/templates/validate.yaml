@@ -416,6 +416,10 @@ it for hand-edited ConfigMap drift.
 {{- if lt ((.Values.config.hpaAnchorRetentionHours | default 168) | float64) 0.0 }}
 {{- fail (printf "config.hpaAnchorRetentionHours = %v is negative — use 0 for no grace window." .Values.config.hpaAnchorRetentionHours) }}
 {{- end }}
+{{- $hrd := (.Values.config.hpaRequestDeadbandPercent | default 2) | float64 }}
+{{- if or (lt $hrd 0.0) (gt $hrd 100.0) }}
+{{- fail (printf "config.hpaRequestDeadbandPercent = %v is out of range [0, 100] — use 0 to always follow the step's request move." .Values.config.hpaRequestDeadbandPercent) }}
+{{- end }}
 {{- if lt ((.Values.config.hpaTargetDeadband | default 2) | int) 0 }}
 {{- fail (printf "config.hpaTargetDeadband = %v is negative — use 0 to always follow the recomputed target." .Values.config.hpaTargetDeadband) }}
 {{- end }}

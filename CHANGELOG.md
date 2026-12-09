@@ -411,6 +411,11 @@ exporter (pinned in `requirements.lock`).
     now kept, as in direct mode;
   - with `emitCpuLimits: false` the CPU limit, dropped anyway, could lower a request that `growOnly`
     kept above it.
+  - the HPA step's own feedback crawled a request by a few millicores per sync, rewriting the CR (and
+    restarting the workload with autoRollout) for days: a container capped by a kept limit lost its
+    share of the pod-level request every sync, and sub-percent moves were followed; the shortfall now goes
+    to the uncapped containers and `config.hpaRequestDeadbandPercent` (default 2%, at least 5m CPU /
+    8Mi memory) keeps the live request for moves that small. Enable the apply thresholds with `hpaMode`;
   - a sticky OOM floor's memory request could be lowered again by the HPA step's limit-policy seed
     (it did not see the OOM limit), so the CR alternated between syncs.
 

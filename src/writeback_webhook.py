@@ -828,6 +828,8 @@ def _hpa_apply_moves(payload: list[dict], moves: dict, settle,
     on (holds and `hpaSkipScaledResources` included); the limit is not
     touched by a move, so the OOM-bumped limit stays."""
     new_payload: list[dict] = []
+    pre: dict[str, dict] = {}         # the entry with the moved requests, before the hard invariants
+    intended: dict[str, dict] = {}    # {container: {resource: request the step wants}}
     for entry in payload:
         moved = moves.get(entry["name"])
         if moved:
@@ -844,12 +846,57 @@ def _hpa_apply_moves(payload: list[dict], moves: dict, settle,
                     entry["requests"].pop(resource, None)
                 elif resource == "cpu":
                     entry["requests"]["cpu"] = f"{value}m"
+                    intended.setdefault(entry["name"], {})["cpu"] = value
                 else:
                     entry["requests"]["memory"] = _fmt_memory(str(value))
+                    intended.setdefault(entry["name"], {})["memory"] = value
+            pre[entry["name"]] = entry
             entry = settle(entry)
             if entry is None:
                 continue
         new_payload.append(entry)
+
+    # The step plans the POD-level request and spreads it over the containers. When the hard
+    # invariants (a kept limit, a ceiling) cap one container below its share, the shortfall is
+    # handed to the containers that are not capped, so the pod keeps the request the plan
+    # needs; otherwise the pod's request shrinks a little every sync (the next plan starts from
+    # the smaller one) and the sizing never settles.
+    pos = {e["name"]: i for i, e in enumerate(new_payload)}
+    for _round in range(3):
+        moved_any = False
+        for resource, parse in (("cpu", _parse_cpu_m), ("memory", _parse_memory_bytes)):
+            short, receivers = 0, []
+            for name, want in intended.items():
+                if resource not in want or name not in pos:
+                    continue
+                have = parse((new_payload[pos[name]].get("requests") or {}).get(resource) or "0") or 0
+                if have < want[resource]:
+                    short += want[resource] - have
+                    want[resource] = have
+                else:
+                    receivers.append(name)
+            if short <= 0 or not receivers:
+                continue
+            total = sum(intended[n][resource] for n in receivers) or len(receivers)
+            for name in receivers:
+                share = intended[name][resource] or 1
+                add = short * share // total if total != len(receivers) else short // len(receivers)
+                if add <= 0:
+                    continue
+                value = intended[name][resource] + add
+                if bound is not None:
+                    value = bound(name, resource, value)
+                ent = {**pre[name], "requests": dict(pre[name].get("requests") or {})}
+                ent["requests"][resource] = f"{value}m" if resource == "cpu" else _fmt_memory(str(value))
+                pre[name] = ent
+                settled = settle(ent)
+                if settled is None:
+                    continue
+                intended[name][resource] = value
+                new_payload[pos[name]] = settled
+                moved_any = True
+        if not moved_any:
+            break
     return new_payload
 
 
@@ -1045,9 +1092,17 @@ def _apply_hpa(
             hi = int(base_n * (1 + cap_pct / 100.0))
             lo = -(-int(base_n * (100 - cap_pct)) // 100)
             out = min(max(out, lo), hi)
+        # Damping: the step sizes around the pods' running requests, which follow what it wrote, so
+        # without a deadband its own feedback crawls the request a few millicores per sync. A move
+        # within the deadband of the live request is not made; the target is derived from the kept one.
+        if live_n and rc.hpa_request_deadband_percent >= 0:
+            floor_abs = 5 if resource == "cpu" else 8 * _MIB
+            if abs(out - live_n) <= max(live_n * rc.hpa_request_deadband_percent / 100.0, floor_abs) \
+                    and rc.hpa_request_deadband_percent > 0:
+                out = live_n
         if out != value:
             jl.info("  [hpa] %s: the %s request the step wanted (%s) is bounded to %s by growOnly / "
-                    "shrinkOnly / maxChangePercent; the target is derived from the bounded request",
+                    "shrinkOnly / maxChangePercent / the request deadband; the target is derived from the kept request",
                     who, resource, value, out)
         return out
 

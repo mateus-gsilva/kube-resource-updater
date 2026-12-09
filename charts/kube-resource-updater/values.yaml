@@ -351,6 +351,8 @@ config:
   hpaScalePointHeadroom: "0.2"
   ## @param config.hpaTargetDeadband A recomputed target within this many points of the one in effect is not written (0 = always follow)
   hpaTargetDeadband: "2"
+  ## @param config.hpaRequestDeadbandPercent A request move the HPA step makes within this percent of the live request (and 5m CPU / 8Mi memory) is not made, so the request does not crawl every sync (0 = always follow). Enable the apply thresholds (config.minCpuChangeM ...) alongside hpaMode
+  hpaRequestDeadbandPercent: "2"
   ## The scale-point anchor outlives its autoscaler (absent, no cpu/memory
   ## metric, hpaMode ignore) for this many hours, so the same autoscaler
   ## coming back keeps its scale point instead of being re-anchored.

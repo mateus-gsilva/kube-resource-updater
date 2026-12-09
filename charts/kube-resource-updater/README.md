@@ -191,6 +191,7 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `config.hpaTargetMax` | Highest target (percent) the tool will write to an autoscaler | `90` |
 | `config.hpaSkipScaledResources` | Never rightsize the resources an autoscaler scales on | `false` |
 | `config.hpaScalePointHeadroom` | Fraction above observed usage the scale point must keep when the needed target is out of bounds | `0.2` |
+| `config.hpaRequestDeadbandPercent` | A request move the HPA step makes within this percent of the live request (and 5m CPU / 8Mi memory, whichever is larger) is not made, so the request does not crawl every sync (0 = always follow) | `2` |
 | `config.hpaTargetDeadband` | A recomputed target within this many points of the one in effect is not written (0 = always follow) | `2` |
 | `rbac.autoscalerRead` | Grant the sync read access to autoscalers under a global hpaMode ignore (per-workload opt-in by annotation) | `false` |
 | `config.hpaAnchorRetentionHours` | Hours the scale-point anchor is kept without its autoscaler (0 = no grace) | `168` |

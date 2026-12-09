@@ -401,6 +401,11 @@ class ResourceConfig:
     # A recomputed target within this many points of the one in effect is not
     # written (the scale point is anchored, so skipping never accumulates).
     hpa_target_deadband: int = 2
+    # A request move the HPA step makes that is within this percent of the live request
+    # (and within 5m CPU / 8Mi memory, whichever is larger) is not made: the step sizes
+    # around the pods' running requests, which follow what it wrote, so without it the
+    # request would crawl by a few millicores every sync. 0 = always follow.
+    hpa_request_deadband_percent: float = 2.0
     # How long the scale-point anchor outlives the autoscaler it came from
     # (absent, no cpu/memory metric, or hpaMode ignore). 0 = no grace.
     hpa_anchor_retention_hours: float = 168.0
@@ -505,6 +510,7 @@ class ResourceConfig:
             hpa_skip_scaled_resources=_bool(d.get("hpaSkipScaledResources", False)),
             hpa_scale_point_headroom=float(d.get("hpaScalePointHeadroom", 0.2)),
             hpa_target_deadband=_int_bound(d.get("hpaTargetDeadband", 2), default=2, field="hpaTargetDeadband"),
+            hpa_request_deadband_percent=float(d.get("hpaRequestDeadbandPercent", 2.0)),
             hpa_anchor_retention_hours=float(d.get("hpaAnchorRetentionHours", 168)),
         )
 
@@ -580,6 +586,7 @@ class ResourceConfig:
             hpa_skip_scaled_resources=os.environ.get("HPA_SKIP_SCALED_RESOURCES", "false").lower() in ("1", "true", "yes"),
             hpa_scale_point_headroom=float(os.environ.get("HPA_SCALE_POINT_HEADROOM", "0.2")),
             hpa_target_deadband=int(os.environ.get("HPA_TARGET_DEADBAND", "2")),
+            hpa_request_deadband_percent=float(os.environ.get("HPA_REQUEST_DEADBAND_PERCENT", "2")),
             hpa_anchor_retention_hours=float(os.environ.get("HPA_ANCHOR_RETENTION_HOURS", "168")),
         )
 
