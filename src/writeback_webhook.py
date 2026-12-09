@@ -398,6 +398,74 @@ def write_back_webhook_all(
 # Build phase (no I/O)                                                         #
 # --------------------------------------------------------------------------- #
 
+def cr_name_collisions(recs) -> set[tuple[str, str]]:
+    """`(namespace, target_name)` pairs shared by workloads of different kinds.
+
+    Kubernetes lets a Deployment and a StatefulSet share a name; both write the
+    same ResourceOverride kind, so each gets a kind-prefixed CR name. Shared by
+    the sync and `explain` so they can never disagree on which CR is whose.
+    """
+    seen: dict[tuple[str, str], list[str]] = {}
+    for rec in recs:
+        seen.setdefault((rec.namespace, rec.target_name), []).append(rec.target_kind)
+    out: set[tuple[str, str]] = set()
+    for key, kinds in seen.items():
+        if len(kinds) > 1:
+            out.add(key)
+            ns, name = key
+            _log.warning(
+                "[cr-name-collision] %s: two workloads share name %r (%s) — "
+                "CR names will be disambiguated with kind prefix "
+                "(e.g. 'deployment-%s', 'statefulset-%s'). Operators with "
+                "selectors hardcoded against the bare CR name will need to "
+                "update. To avoid the prefix, rename one workload.",
+                ns, name, " + ".join(sorted(kinds)), name, name,
+            )
+    return out
+
+
+def cr_name_for(rec, collisions: set[tuple[str, str]]) -> str:
+    """The ResourceOverride name the sync writes for `rec` (bare, or `<kind>-<name>` on a collision)."""
+    if (rec.namespace, rec.target_name) in collisions:
+        return f"{rec.target_kind.lower()}-{rec.target_name}"
+    return rec.target_name
+
+
+CR_NAME_MAX = 63   # RFC 1123 label limit; longer names are skipped (`cr_name_too_long`)
+
+
+@dataclass(frozen=True)
+class WorkloadPolicy:
+    """The per-workload flags `cmd_sync` hands to `_build_entries`."""
+    oom_eligible: bool
+    oom_floor_enabled: bool
+    oom_floor_reset: bool
+    health_gate_enabled: bool
+
+
+def resolve_workload_policy(cfg, ns_annotations, wl_annotations) -> WorkloadPolicy:
+    """Resolve the OOM / health-gate flags through helm < namespace < workload.
+
+    The single definition used by `cmd_sync` and `explain`. With cluster-wide
+    OOM detection off the sync builds no OOM lookups at all, and `_build_entries`
+    then falls back to its own defaults (eligible, floors sticky, no reset);
+    those defaults are reproduced here so `explain` sees the same thing.
+    """
+    from src.overrides import (
+        is_health_gate_enabled, is_oom_detection_enabled, is_oom_floor_enabled,
+        is_oom_floor_reset_requested,
+    )
+    health = is_health_gate_enabled(cfg.resource.health_gate_enabled, ns_annotations, wl_annotations)
+    if not cfg.resource.oom_detection_enabled:
+        return WorkloadPolicy(True, True, False, health)
+    return WorkloadPolicy(
+        oom_eligible=is_oom_detection_enabled(True, ns_annotations, wl_annotations),
+        oom_floor_enabled=is_oom_floor_enabled(cfg.resource.oom_floor_enabled, ns_annotations, wl_annotations),
+        oom_floor_reset=is_oom_floor_reset_requested(ns_annotations, wl_annotations),
+        health_gate_enabled=health,
+    )
+
+
 def _build_entries(
     workloads_with_configs: list[tuple[WorkloadRecommendation, Config]],
     *,
@@ -443,32 +511,12 @@ def _build_entries(
     # so the non-collision case (99%+ of installs) keeps the bare
     # workload-name as `cr_name` and only the affected pair gets
     # disambiguated with a kind prefix.
-    collision_keys: set[tuple[str, str]] = set()
-    _seen_by_workload: dict[tuple[str, str], list[str]] = {}
-    for rec, _ in workloads_with_configs:
-        key = (rec.namespace, rec.target_name)
-        _seen_by_workload.setdefault(key, []).append(rec.target_kind)
-    for key, kinds in _seen_by_workload.items():
-        if len(kinds) > 1:
-            collision_keys.add(key)
-            ns, name = key
-            _log.warning(
-                "[cr-name-collision] %s: two workloads share name %r (%s) — "
-                "CR names will be disambiguated with kind prefix "
-                "(e.g. 'deployment-%s', 'statefulset-%s'). Operators with "
-                "selectors hardcoded against the bare CR name will need to "
-                "update. To avoid the prefix, rename one workload.",
-                ns, name, " + ".join(sorted(kinds)), name, name,
-            )
+    collision_keys = cr_name_collisions([rec for rec, _ in workloads_with_configs])
 
     for rec, cfg in workloads_with_configs:
         _runstats.begin_workload(rec)
         wl_key = (rec.namespace, rec.target_name)
-        cr_name = (
-            f"{rec.target_kind.lower()}-{rec.target_name}"
-            if wl_key in collision_keys
-            else rec.target_name
-        )
+        cr_name = cr_name_for(rec, collision_keys)
         # k8s name limit is 63 chars per RFC 1123.
         # Without a guard, `kubectl apply -f <cr.yaml>` rejects the CR
         # with "invalid metadata.name: must be no more than 63
@@ -477,7 +525,7 @@ def _build_entries(
         # 53+ char names. Skip with a clear warning so the operator
         # sees the issue (instead of ArgoCD reporting a per-sync CR
         # apply failure with the same message every reconcile loop).
-        if len(cr_name) > 63:
+        if len(cr_name) > CR_NAME_MAX:
             _log.warning(
                 "[cr-name-too-long] %s/%s: derived CR name %r is %d chars, "
                 "exceeds k8s 63-char limit. Workload skipped — rename the %s "
@@ -1576,6 +1624,7 @@ def detect_oom_events(
     core_v1_api,
     namespaces: list[str],
     workload_keys: set[tuple[str, str]],
+    failed_namespaces: "set[str] | None" = None,
 ) -> dict[tuple[str, str, str], OomEvent]:
     """List pods in opted-in namespaces, scan `lastState.terminated`,
     and return the most-recent OOM per `(ns, workload, container)`.
@@ -1597,6 +1646,8 @@ def detect_oom_events(
             result = core_v1_api.list_namespaced_pod(ns)
         except ApiException as exc:
             _log.warning("[oom] failed to list pods in %s: %s — skipping ns", ns, exc)
+            if failed_namespaces is not None:
+                failed_namespaces.add(ns)
             continue
         for pod in result.items or []:
             workload_name = _resolve_workload_name_from_pod(pod)

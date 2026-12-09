@@ -1349,7 +1349,7 @@ def section_explain() -> None:
              patch("src.explain.detect_oom_events", return_value={}), \
              patch("src.writeback_webhook._query_prom_values", return_value=_prom()), \
              patch("src.writeback_webhook.assess_container", return_value=NOT_HELD), \
-             contextlib.redirect_stdout(out):
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             rc = explain.run_explain(target, cfg or _cfg(min_cpu_request_m=50, grow_only=True),
                                      apps_api=apps, batch_api=batch, core_api=core, custom_api=custom,
                                      as_json=json_out)
@@ -1998,6 +1998,153 @@ def section_fix_chart_grouping_and_zero() -> None:
     _check("[chart-grp] maxSeries: 0 renders 0, not the default", _envs(cj).get("KRU_METRICS_PER_CONTAINER_MAX"), "0")
 
 
+def section_fix_explain() -> None:
+    _section("fix — explain: the sync's CR names and policy flags, no guessed baselines, logs on stderr")
+    import contextlib
+    import main as _main
+    from kubernetes.client.rest import ApiException
+    from src import explain
+    from src.config import Config
+    from src.discovery import NamespaceTarget
+    from src.health import NOT_HELD
+    from src.workload import ContainerRecommendation, WorkloadRecommendation
+
+    def wl(name="api", kind="Deployment", ns="acme"):
+        return WorkloadRecommendation(name=name, namespace=ns, target_kind=kind, target_name=name,
+                                      containers=[ContainerRecommendation(container_name="web")])
+
+    def state(cpu):
+        return {"containers": {"web": {"requests": {"cpu": cpu, "memory": "512Mi"},
+                                       "limits": {"cpu": cpu, "memory": "1Gi"}}}, "annotations": {}}
+
+    def go(target, discovered, live=None, cfg=None, *, wl_failed=False, live_failed=False, oom_failed=False,
+           ns_error=None, as_json=False):
+        core = MagicMock()
+        if ns_error:
+            core.read_namespace.side_effect = ns_error
+        else:
+            core.read_namespace.return_value = MagicMock(
+                metadata=MagicMock(annotations={"kube-resource-updater.enabled": "true"}))
+
+        def fake_list(apps, namespaces, batch_api=None, failed_namespaces=None):
+            if wl_failed and failed_namespaces is not None:
+                failed_namespaces.update(namespaces)
+            return discovered
+
+        def fake_state(api, namespaces, failed_namespaces=None):
+            if live_failed and failed_namespaces is not None:
+                failed_namespaces.update(namespaces)
+            return live or {}
+
+        def fake_oom(api, namespaces, keys, failed_namespaces=None):
+            if oom_failed and failed_namespaces is not None:
+                failed_namespaces.update(namespaces)
+            return {}
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch("src.explain.list_workloads", side_effect=fake_list), \
+             patch("src.explain.fetch_oom_state", side_effect=fake_state), \
+             patch("src.explain.detect_oom_events", side_effect=fake_oom), \
+             patch("src.writeback_webhook._query_prom_values", return_value=_prom()), \
+             patch("src.writeback_webhook.assess_container", return_value=NOT_HELD):
+            rc = explain.run_explain(target, cfg or _cfg(), apps_api=MagicMock(), batch_api=MagicMock(),
+                                     core_api=core, custom_api=MagicMock(), as_json=as_json, out=out, err=err)
+        return rc, out.getvalue(), err.getvalue()
+
+    # ── #4: the sync's CR-name resolution ──────────────────────────────────
+    both = [wl(kind="Deployment"), wl(kind="StatefulSet")]
+    live = {("acme", "api"): state("111m"), ("acme", "deployment-api"): state("400m"),
+            ("acme", "statefulset-api"): state("900m")}
+    rc, out, err = go("acme/deployment/api", both, live, as_json=True)
+    cpu = [json.loads(ln) for ln in out.splitlines() if ln.startswith("{")]
+    _check("[explain-cr] a name shared by two kinds reads the kind-prefixed CR, like the sync",
+           (rc, cpu[0]["current_request"] if cpu else None), (0, 400))
+    rc, out, err = go("acme/statefulset/api", both, live, as_json=True)
+    cpu = [json.loads(ln) for ln in out.splitlines() if ln.startswith("{")]
+    _check("[explain-cr] ...for the StatefulSet too", cpu[0]["current_request"] if cpu else None, 900)
+    rc, out, err = go("acme/api", [wl()], {("acme", "api"): state("123m")}, as_json=True)
+    cpu = [json.loads(ln) for ln in out.splitlines() if ln.startswith("{")]
+    _check("[explain-cr] a unique name uses the bare CR", cpu[0]["current_request"] if cpu else None, 123)
+    long_name = "x" * 64
+    rc, out, err = go(f"acme/{long_name}", [wl(name=long_name)])
+    _check("[explain-cr] cr_name_too_long: reported as skipped, like the sync (no values invented)",
+           (rc, "cr_name_too_long" in out + err, "Container" in out), (0, True, False))
+
+    # ── #5: failed reads are errors, never a guessed baseline ──────────────
+    for label, kw in (("workload list", {"wl_failed": True}), ("live CR list", {"live_failed": True}),
+                      ("OOM pod scan", {"oom_failed": True})):
+        rc, out, err = go("acme/api", [wl()], **kw)
+        _check(f"[explain-err] failed {label}: non-zero exit with a clear message",
+               (rc != 0, "could not" in err.lower(), "first write" in out), (True, True, False))
+    rc, out, err = go("acme/api", [wl()], ns_error=ApiException(status=403, reason="Forbidden"))
+    _check("[explain-err] namespace read refused: clean error, no traceback",
+           (rc, "403" in err or "Forbidden" in err), (1, True))
+
+    # ── #6: logs never share stdout with --json ───────────────────────────
+    buf_out, buf_err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+        _log_module.setup(fmt="json", stream=sys.stderr)
+        logging.getLogger("t").warning("a log line during explain")
+    _log_module.setup()
+    _check("[explain-log] setup(stream=stderr) sends logs to stderr only",
+           ("a log line" in buf_err.getvalue(), "a log line" in buf_out.getvalue()), (True, False))
+    with patch.object(_main.Config, "load", return_value=_cfg()), patch.object(_main, "load_config"), \
+         patch("src.explain.run_explain", return_value=0), patch.object(_main, "client"), \
+         patch.object(_log_module, "setup") as setup:
+        _main.cmd_explain(MagicMock(target="acme/api", json=True))
+    _check("[explain-log] cmd_explain configures logging on stderr", setup.call_args.kwargs.get("stream"), sys.stderr)
+
+    # ── #7: policy flags come from the sync's own code path ────────────────
+    base_ann = "kube-resource-updater."
+    scenarios = {
+        "defaults": ({}, {}, {}),
+        "oomDetectionEnabled=false in config": ({"oom_detection_enabled": False}, {}, {}),
+        "ns oomFloorEnabled=false": ({}, {base_ann + "oomFloorEnabled": "false"}, {}),
+        "workload oomDetectionEnabled=false": ({}, {}, {base_ann + "oomDetectionEnabled": "false"}),
+        "workload oomFloorReset=true": ({}, {}, {base_ann + "oomFloorReset": "true"}),
+        "workload healthGateEnabled=false": ({}, {}, {base_ann + "healthGateEnabled": "false"}),
+        "config oomFloorEnabled=false": ({"oom_floor_enabled": False}, {}, {}),
+        "config healthGateEnabled=false + oom off": ({"health_gate_enabled": False, "oom_detection_enabled": False}, {}, {}),
+    }
+    for label, (rc_kw, ns_ann, wl_ann) in scenarios.items():
+        cfg = _cfg(**rc_kw)
+        rec = wl()
+        rec.annotations = dict(wl_ann)
+        # what the sync hands to write_back_webhook_all, then what _build_entries reads from it
+        seen = {}
+        ns = NamespaceTarget(name="acme", annotations={base_ann + "enabled": "true", **ns_ann})
+        with patch.object(_main.Config, "load", return_value=cfg), patch.object(_main, "load_config"), \
+             patch.object(_main, "list_enabled_namespaces", return_value=[ns]), \
+             patch.object(_main, "list_workloads", return_value=[rec]), patch.object(_main, "client"), \
+             patch("src.writeback_webhook.fetch_oom_state", return_value={}), \
+             patch("src.writeback_webhook.detect_oom_events", return_value={}), \
+             patch.object(_main, "build_provider"), patch.object(Config, "validate", return_value=None), \
+             patch.object(_main, "write_back_webhook_all",
+                          side_effect=lambda **kw: seen.update(kw) or None):
+            _main._cmd_sync(argparse_ns())
+        key = ("acme", "api")
+        sync_flags = (seen["oom_eligibility_lookup"].get(key, True), seen["oom_floor_enabled_lookup"].get(key, True),
+                      seen["oom_floor_reset_lookup"].get(key, False), seen["health_gate_lookup"].get(key, True))
+        captured = {}
+        explain_ns = MagicMock(metadata=MagicMock(annotations={base_ann + "enabled": "true", **ns_ann}))
+        core = MagicMock()
+        core.read_namespace.return_value = explain_ns
+        with patch("src.explain.list_workloads", return_value=[rec]), patch("src.explain.fetch_oom_state", return_value={}), \
+             patch("src.explain.detect_oom_events", return_value={}), \
+             patch("src.explain._build_containers_payload",
+                   side_effect=lambda *a, **kw: captured.update(kw) or ([], {}, {})):
+            explain.run_explain("acme/api", cfg, apps_api=MagicMock(), batch_api=MagicMock(), core_api=core,
+                                custom_api=MagicMock(), out=io.StringIO(), err=io.StringIO())
+        explain_flags = (captured.get("oom_eligible"), captured.get("oom_floor_enabled"),
+                         captured.get("oom_floor_reset"), captured.get("health_gate_enabled"))
+        _check(f"[explain-policy] same oom/health flags as the sync: {label}", explain_flags, sync_flags)
+
+
+def argparse_ns():
+    import argparse
+    return argparse.Namespace(mr=None, explain=None)
+
+
 def run() -> int:
     """Run every observability section; returns the failure count."""
     section_telemetry_settings()
@@ -2021,6 +2168,7 @@ def run() -> int:
     section_fix_pushgateway_semantics()
     section_fix_flush_budget_and_span_tree()
     section_fix_chart_grouping_and_zero()
+    section_fix_explain()
     return _failures
 
 

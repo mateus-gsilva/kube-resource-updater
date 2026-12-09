@@ -535,8 +535,11 @@ def _resolve_color(color_setting: str, fmt_str: str) -> bool:
     return fmt_str != "json"
 
 
-def setup(level: "str | None" = None, fmt: "str | None" = None, color: "str | None" = None) -> None:
-    """Configure root logger. Params take precedence over LOG_LEVEL/LOG_FORMAT/LOG_COLOR env vars."""
+def setup(level: "str | None" = None, fmt: "str | None" = None, color: "str | None" = None,
+          stream=None) -> None:
+    """Configure root logger. Params take precedence over LOG_LEVEL/LOG_FORMAT/LOG_COLOR env vars.
+
+    `stream` defaults to stdout; commands whose stdout is data (`explain --json`) pass stderr."""
     level_str = (level or os.environ.get("LOG_LEVEL", "INFO")).upper()
     fmt_str   = (fmt   or os.environ.get("LOG_FORMAT", "text")).lower()
     color_str = (color or os.environ.get("LOG_COLOR", "auto")).lower()
@@ -545,7 +548,7 @@ def setup(level: "str | None" = None, fmt: "str | None" = None, color: "str | No
 
     global _json_format
     _json_format = fmt_str == "json"
-    handler = logging.StreamHandler(sys.stdout)
+    handler = logging.StreamHandler(stream or sys.stdout)
     handler.addFilter(_ContextFilter())
     if fmt_str == "json":
         handler.setFormatter(_JsonFormatter())

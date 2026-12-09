@@ -18,22 +18,24 @@ import json
 import sys
 from typing import Any, TextIO
 
+from kubernetes.client.rest import ApiException
+
 from src import decisions as _decisions
 from src.overrides import (
-    is_health_gate_enabled,
     is_namespace_enabled,
-    is_oom_detection_enabled,
-    is_oom_floor_enabled,
-    is_oom_floor_reset_requested,
     is_workload_skipped,
     resolve_for_workload,
     resolve_skip_containers,
 )
 from src.workload import list_workloads
 from src.writeback_webhook import (
+    CR_NAME_MAX,
     _build_containers_payload,
+    cr_name_collisions,
+    cr_name_for,
     detect_oom_events,
     fetch_oom_state,
+    resolve_workload_policy,
 )
 
 KINDS = ("deployment", "statefulset", "daemonset", "cronjob")
@@ -54,17 +56,27 @@ def parse_target(target: str) -> tuple[str, str | None, str] | None:
 # --------------------------------------------------------------------------- #
 
 def run_explain(target: str, cfg, *, apps_api, batch_api, core_api, custom_api,
-                as_json: bool = False, out: TextIO | None = None) -> int:
-    """Compute and print the decision for `target`. Returns a process exit code."""
+                as_json: bool = False, out: TextIO | None = None, err: TextIO | None = None) -> int:
+    """Compute and print the decision for `target`. Returns a process exit code.
+
+    Results go to `out`; errors and warnings to `err` (stderr), so `--json` on
+    stdout stays machine-readable. A cluster read that fails is an error, never
+    a guess: a baseline that could not be read is not "no CR yet".
+    """
     out = out or sys.stdout
+    err = err or sys.stderr
     parsed = parse_target(target)
     if parsed is None:
         print(f"explain: bad target {target!r}; use <namespace>/<workload> "
-              f"or <namespace>/<kind>/<workload> (kind: {', '.join(KINDS)})", file=out)
+              f"or <namespace>/<kind>/<workload> (kind: {', '.join(KINDS)})", file=err)
         return 2
     namespace, kind, name = parsed
 
-    ns_obj = core_api.read_namespace(namespace)
+    try:
+        ns_obj = core_api.read_namespace(namespace)
+    except ApiException as exc:
+        print(f"explain: could not read namespace {namespace}: {exc.status} {exc.reason}", file=err)
+        return 1
     ns_annotations = dict(getattr(getattr(ns_obj, "metadata", None), "annotations", None) or {})
     notes: list[str] = []
     if not is_namespace_enabled(ns_annotations):
@@ -72,18 +84,32 @@ def run_explain(target: str, cfg, *, apps_api, batch_api, core_api, custom_api,
                      "(kube-resource-updater.enabled != \"true\"): a sync would skip it; "
                      "this is what it WOULD compute")
 
-    found = [w for w in list_workloads(apps_api, [namespace], batch_api=batch_api)
+    failed: set[str] = set()
+    everything = list_workloads(apps_api, [namespace], batch_api=batch_api, failed_namespaces=failed)
+    if failed:
+        print(f"explain: could not list the workloads of {namespace} (see the log above); "
+              "refusing to answer from a partial list", file=err)
+        return 1
+    found = [w for w in everything
              if w.target_name == name and (kind is None or w.target_kind.lower() == kind)]
     if not found:
         print(f"explain: workload {namespace}/{name} not found "
-              "(Deployment, StatefulSet, DaemonSet or CronJob)", file=out)
+              "(Deployment, StatefulSet, DaemonSet or CronJob)", file=err)
         return 1
     if len(found) > 1:
         kinds = ", ".join(sorted(w.target_kind for w in found))
         print(f"explain: {namespace}/{name} exists as more than one kind ({kinds}); "
-              f"say which with {namespace}/<kind>/{name}", file=out)
+              f"say which with {namespace}/<kind>/{name}", file=err)
         return 1
     rec = found[0]
+
+    # The CR the sync would read and write for this workload: same naming as `_build_entries`.
+    cr_name = cr_name_for(rec, cr_name_collisions(everything))
+    if len(cr_name) > CR_NAME_MAX:
+        print(f"explain: {namespace}/{name}: the CR name {cr_name!r} is {len(cr_name)} characters, over the "
+              f"{CR_NAME_MAX} limit: a sync SKIPS this workload (cr_name_too_long); nothing is computed. "
+              "Rename the workload to fit.", file=out)
+        return 0
 
     if is_workload_skipped(rec.annotations):
         notes.append("the workload carries kube-resource-updater.skip=true: a sync skips it")
@@ -92,26 +118,35 @@ def run_explain(target: str, cfg, *, apps_api, batch_api, core_api, custom_api,
                                namespace_name=namespace, workload_name=rec.target_name)
     rec.skip_containers = resolve_skip_containers(cfg.skip_containers, ns_annotations, rec.annotations)
 
-    state = fetch_oom_state(custom_api, [namespace])
-    cr_names = (rec.target_name, f"{rec.target_kind.lower()}-{rec.target_name}")
-    oom_state = next((state[(namespace, n)] for n in cr_names if (namespace, n) in state), None)
+    live_failed: set[str] = set()
+    state = fetch_oom_state(custom_api, [namespace], failed_namespaces=live_failed)
+    if live_failed:
+        print(f"explain: could not read the ResourceOverrides of {namespace} (RBAC or API error, see the log "
+              "above); refusing to guess the current values or call this a first write", file=err)
+        return 1
+    oom_state = state.get((namespace, cr_name))
 
-    eligible = is_oom_detection_enabled(True, ns_annotations, rec.annotations)
+    policy = resolve_workload_policy(cfg, ns_annotations, rec.annotations)
     events: dict = {}
-    if eff.resource.oom_detection_enabled:
-        found_events = detect_oom_events(core_api, [namespace], {(namespace, rec.target_name)})
+    if cfg.resource.oom_detection_enabled:
+        oom_failed: set[str] = set()
+        found_events = detect_oom_events(core_api, [namespace], {(namespace, rec.target_name)},
+                                         failed_namespaces=oom_failed)
+        if oom_failed:
+            print(f"explain: could not scan the pods of {namespace} for OOM kills (see the log above); "
+                  "the OOM inputs would be wrong, so no answer is given", file=err)
+            return 1
         events = {c: ev for (ns, wl, c), ev in found_events.items()
                   if (ns, wl) == (namespace, rec.target_name)}
 
+    for note in notes:
+        print(f"NOTE: {note}", file=err if as_json else out)
     with _decisions.capture() as records:
         _build_containers_payload(
             rec, eff,
-            oom_state=oom_state, oom_events=events, oom_eligible=eligible,
-            oom_floor_enabled=is_oom_floor_enabled(cfg.resource.oom_floor_enabled,
-                                                   ns_annotations, rec.annotations),
-            oom_floor_reset=is_oom_floor_reset_requested(ns_annotations, rec.annotations),
-            health_gate_enabled=is_health_gate_enabled(cfg.resource.health_gate_enabled,
-                                                       ns_annotations, rec.annotations),
+            oom_state=oom_state, oom_events=events, oom_eligible=policy.oom_eligible,
+            oom_floor_enabled=policy.oom_floor_enabled, oom_floor_reset=policy.oom_floor_reset,
+            health_gate_enabled=policy.health_gate_enabled,
         )
     records = list(records)
 
@@ -119,7 +154,7 @@ def run_explain(target: str, cfg, *, apps_api, batch_api, core_api, custom_api,
         for record in records:
             print(json.dumps(record, separators=(",", ":"), default=str), file=out)
         return 0
-    print(render(rec, eff, records, notes, live=oom_state is not None), file=out)
+    print(render(rec, eff, records, [], live=oom_state is not None), file=out)
     return 0
 
 

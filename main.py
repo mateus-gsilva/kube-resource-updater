@@ -195,7 +195,8 @@ def cmd_explain(args: argparse.Namespace) -> int:
     from src.explain import run_explain
 
     cfg = Config.load()
-    _log_module.setup(level=cfg.log_level, fmt=cfg.log_format, color=cfg.log_color)
+    # stdout is the answer (and `--json` is machine-readable): logs go to stderr.
+    _log_module.setup(level=cfg.log_level, fmt=cfg.log_format, color=cfg.log_color, stream=sys.stderr)
     if not cfg.prometheus_url:
         _log.error("explain needs config.prometheusUrl (CONFIG_FILE, or the chart's ConfigMap).")
         return 1
@@ -400,15 +401,13 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         # 4a. Sample-quality gates. Resolved per workload through the same
         # hierarchy as the OOM knobs. When the gate holds a workload, the
         # write-back layer re-emits the values already committed to its CR.
-        from src.overrides import is_health_gate_enabled
-        health_gate_lookup = {
-            (rec.namespace, rec.target_name): is_health_gate_enabled(
-                cfg.resource.health_gate_enabled,
-                ns_by_name[rec.namespace].annotations,
-                rec.annotations,
-            )
+        from src.writeback_webhook import resolve_workload_policy
+        policies = {
+            (rec.namespace, rec.target_name): resolve_workload_policy(
+                cfg, ns_by_name[rec.namespace].annotations, rec.annotations)
             for rec, _ in pairs
         }
+        health_gate_lookup = {k: p.health_gate_enabled for k, p in policies.items()}
 
         # The live CR state is the baseline for every policy that compares a
         # new recommendation against what pods are admitted with today:
@@ -426,27 +425,14 @@ def _cmd_sync(args: argparse.Namespace) -> int:
 
         if cfg.resource.oom_detection_enabled:
             from src.writeback_webhook import detect_oom_events
-            from src.overrides import (
-                is_oom_detection_enabled,
-                is_oom_floor_enabled,
-                is_oom_floor_reset_requested,
-            )
-
             # Build the per-workload eligibility map upfront. Only workloads
             # whose effective resolver says YES participate in bumping;
             # those marked NO still respect existing floors (already
             # applied in `_build_containers_payload` regardless).
-            helm_floor_default = cfg.resource.oom_floor_enabled
-            for rec, _ in pairs:
-                ns_anns = ns_by_name[rec.namespace].annotations
-                eligible = is_oom_detection_enabled(True, ns_anns, rec.annotations)
-                oom_eligibility_lookup[(rec.namespace, rec.target_name)] = eligible
-                oom_floor_enabled_lookup[(rec.namespace, rec.target_name)] = (
-                    is_oom_floor_enabled(helm_floor_default, ns_anns, rec.annotations)
-                )
-                oom_floor_reset_lookup[(rec.namespace, rec.target_name)] = (
-                    is_oom_floor_reset_requested(ns_anns, rec.annotations)
-                )
+            for key, policy in policies.items():
+                oom_eligibility_lookup[key] = policy.oom_eligible
+                oom_floor_enabled_lookup[key] = policy.oom_floor_enabled
+                oom_floor_reset_lookup[key] = policy.oom_floor_reset
 
             # Detection: scan pods. Limit to workloads we actually process
             # (filters out non-Deployment/StatefulSet/DaemonSet pods).
