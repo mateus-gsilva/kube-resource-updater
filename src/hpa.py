@@ -87,6 +87,11 @@ def config_errors(rc, adapter_ids=()) -> list[str]:
             f"config.hpaScalePointHeadroom = {rc.hpa_scale_point_headroom} is negative — "
             f"use 0 for no headroom"
         )
+    if rc.hpa_anchor_retention_hours < 0:
+        errors.append(
+            f"config.hpaAnchorRetentionHours = {rc.hpa_anchor_retention_hours} is negative — "
+            f"use 0 for no grace window"
+        )
     if rc.hpa_target_deadband < 0:
         errors.append(
             f"config.hpaTargetDeadband = {rc.hpa_target_deadband} is negative — use 0 to "
@@ -134,8 +139,9 @@ def parse_source_targets(annotations: "dict | None") -> dict[str, dict]:
 
 
 def parse_anchor(annotations: "dict | None") -> dict:
-    """The CR's anchor annotation: `{"ref": "Kind/name", "m": {key: {"sp", "src"}}}`,
-    or `{}` when absent / malformed."""
+    """The CR's anchor annotation: `{"ref": "Kind/name", "seen": epoch, "m": {key:
+    {"sp", "src", "set", "names", "fixed"}}}`, or `{}` when absent / malformed.
+    `dropped` counts entries that were malformed."""
     import json
     try:
         raw = json.loads((annotations or {}).get(HPA_ANCHOR_ANNOTATION) or "{}")
@@ -143,9 +149,20 @@ def parse_anchor(annotations: "dict | None") -> dict:
         return {}
     if not isinstance(raw, dict) or not isinstance(raw.get("m"), dict):
         return {}
-    m = {k: v for k, v in raw["m"].items()
-         if isinstance(v, dict) and isinstance(v.get("sp"), int) and isinstance(v.get("src"), int)}
-    return {"ref": str(raw.get("ref") or ""), "m": m}
+
+    def _int(v):
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+    m = {}
+    for k, v in raw["m"].items():
+        if not (isinstance(v, dict) and _int(v.get("sp")) is not None and _int(v.get("src")) is not None):
+            continue
+        names = v.get("names")
+        m[k] = {"sp": v["sp"], "src": v["src"], "set": _int(v.get("set")),
+                "names": [str(n) for n in names] if isinstance(names, list) else None,
+                "fixed": _int(v.get("fixed"))}
+    return {"ref": str(raw.get("ref") or ""), "m": m, "seen": _int(raw.get("seen")),
+            "dropped": len(raw["m"]) - len(m)}
 
 
 @dataclass(frozen=True)
@@ -379,6 +396,9 @@ class ContainerState:
     # What to hold a request at when it must not move: the live CR value, else
     # the pod template's. Absent = the baseline.
     held: dict = field(default_factory=dict)
+    # False for a container the tool does not size (skipContainers, or one
+    # injected at admission): its request is part of the pod sum but not ours.
+    sized: bool = True
 
     def hold_value(self, resource: str):
         v = self.held.get(resource, self.baseline.get(resource))
@@ -440,13 +460,16 @@ class HpaPlan:
     # `metric_key` -> {"sp", "src"} for the anchor annotation.
     anchors: dict = field(default_factory=dict)
 
-    def anchor_annotation(self) -> "str | None":
-        """Value of the CR's `kube-resource-updater.io/hpa-anchor` annotation."""
+    def anchor_annotation(self, now: "int | None" = None) -> "str | None":
+        """Value of the CR's `kube-resource-updater.io/hpa-anchor` annotation.
+        `now` (epoch seconds) stamps when the autoscaler was last seen."""
         import json
         if not self.anchors:
             return None
-        return json.dumps({"ref": f"{self.autoscaler.kind}/{self.autoscaler.name}", "m": self.anchors},
-                          separators=(",", ":"), sort_keys=True)
+        body = {"ref": f"{self.autoscaler.kind}/{self.autoscaler.name}", "m": self.anchors}
+        if now is not None:
+            body["seen"] = int(now)
+        return json.dumps(body, separators=(",", ":"), sort_keys=True)
 
     def section(self) -> dict | None:
         """The CR's `spec.hpa` block, or None when there is nothing to carry."""
@@ -461,6 +484,31 @@ class HpaPlan:
         if not entries:
             return None
         return {"ref": self.autoscaler.ref, "metrics": entries}
+
+
+_SANE_LOW, _SANE_HIGH = 0.2, 5
+_SANE_CAP = 10 ** 15
+
+
+def _anchor_entry(prior: dict) -> dict:
+    """A parsed anchor entry back in its stored shape (None fields dropped)."""
+    return {k: v for k, v in prior.items() if v is not None}
+
+
+def _anchor_verdict(anch, src: int, p0: int, scope, unsized: int) -> "str | None":
+    """Why a stored anchor entry must not be reused (`src` | `sanity` |
+    `composition`), or None when it can be."""
+    if not anch:
+        return None
+    if anch["src"] != src:
+        return "src"
+    sp = anch["sp"]
+    if not (0 < sp < _SANE_CAP and _SANE_LOW * p0 * src <= sp <= _SANE_HIGH * p0 * src):
+        return "sanity"
+    if anch.get("names") is not None and (
+            list(anch["names"]) != list(scope) or anch.get("fixed") != unsized):
+        return "composition"
+    return None
 
 
 def _rhu(num: int, den: int) -> int:
@@ -566,20 +614,22 @@ def _scope_sums(containers: list[ContainerState], cur: dict, metric: HpaMetric):
     if not scope:
         return None, f"container {metric.container!r} not found"
     managed: list[str] = []
-    fixed = p0 = 0
+    fixed = p0 = unsized = 0
     usage: int | None = 0
     for c in scope:
         b = c.baseline.get(r)
         if not b or b <= 0:
             return None, f"container {c.name!r} has no {r} request to preserve"
         p0 += b
+        if not c.sized:
+            unsized += b
         if cur[c.name].get(r) is not None:
             managed.append(c.name)
         else:
             fixed += b
         u = c.usage.get(r)
         usage = None if (usage is None or u is None) else usage + u
-    return (managed, fixed, p0, usage, tuple(c.name for c in scope)), ""
+    return (managed, fixed, p0, usage, tuple(c.name for c in scope), unsized), ""
 
 
 def plan_autoscaler(
@@ -614,6 +664,10 @@ def plan_autoscaler(
     plan = HpaPlan(autoscaler=a)
     ref_id = f"{a.kind}/{a.name}"
     prior = (anchors or {}).get("m") or {} if (anchors or {}).get("ref") == ref_id else {}
+    if (anchors or {}).get("m") and not prior:
+        plan.notes.append(
+            f"INFO the stored anchor belongs to {anchors.get('ref') or '?'}, not {ref_id} — "
+            f"anchoring afresh on the autoscaler now in use")
     cur = {c.name: dict(c.new) for c in containers}
     cr_targets: dict[tuple[str, str | None], int] = {}
     if cr_hpa and (cr_hpa.get("ref") or {}).get("kind") == a.kind \
@@ -629,9 +683,15 @@ def plan_autoscaler(
         rec = a.source_targets.get(k)
         # The live value is the webhook's own patch when it equals what the
         # webhook recorded writing; then the recorded pre-patch value is the
-        # real source. Any other live value is somebody's own edit.
+        # real source.
         if rec is not None and m.target == rec["set"]:
             return rec["src"]
+        # Likewise the value the tool last asked for (applied by hand when
+        # the webhook is off) is the tool's own, not an edit. Any other live
+        # value is somebody's own edit.
+        anch = prior.get(k)
+        if anch and m.target in (anch["src"], anch.get("set")):
+            return anch["src"]
         return m.target
 
     for m in a.metrics:
@@ -655,8 +715,8 @@ def plan_autoscaler(
                     r, m.container, a.kind, a.name, t0, t0, m.target, held, held, "skipped",
                     "held", "hpaSkipScaledResources: request not rightsized",
                     emit=key in cr_targets, from_cr=key in cr_targets))
-                if key in cr_targets and metric_key(r, m.container) in prior:
-                    plan.anchors[metric_key(r, m.container)] = prior[metric_key(r, m.container)]
+            if metric_key(r, m.container) in prior:
+                plan.anchors[metric_key(r, m.container)] = _anchor_entry(prior[metric_key(r, m.container)])
             continue
 
         scoped, why = _scope_sums(containers, cur, m)
@@ -670,11 +730,11 @@ def plan_autoscaler(
                         m.resource, m.container, a.kind, a.name, cr_targets[key],
                         cr_targets[key], m.target, 0, 0, "unusable", detail=why,
                         from_cr=True))
-                    if metric_key(m.resource, m.container) in prior:
-                        plan.anchors[metric_key(m.resource, m.container)] = \
-                            prior[metric_key(m.resource, m.container)]
+            if metric_key(m.resource, m.container) in prior:
+                plan.anchors[metric_key(m.resource, m.container)] = \
+                    _anchor_entry(prior[metric_key(m.resource, m.container)])
             continue
-        managed, fixed, p0, usage, scope = scoped
+        managed, fixed, p0, usage, scope, unsized = scoped
 
         if m.kind != UTILIZATION or m.target is None:
             continue
@@ -682,14 +742,24 @@ def plan_autoscaler(
         mkey = metric_key(r, m.container)
         src = _source(m)
         anch = prior.get(mkey)
-        if anch and anch["src"] == src:
+        verdict = _anchor_verdict(anch, src, p0, scope, unsized)
+        if anch and verdict is None:
             sp, t0, reanchored = anch["sp"], cr_targets.get(key, src), False
         else:
             sp, t0, reanchored = p0 * src, src, True
-            if anch:
+            if anch and verdict == "src":
                 plan.notes.append(
                     f"INFO {r} target was changed from {anch['src']}% to {src}% on the autoscaler "
                     f"itself — re-anchoring the scale point on {src}% x the current request")
+            elif anch and verdict == "sanity":
+                plan.notes.append(
+                    f"{r}: the stored scale-point anchor ({anch['sp']}) is not within {_SANE_LOW}x-"
+                    f"{_SANE_HIGH}x of the current request x target ({p0} x {src}%) — not trusted, "
+                    f"re-anchoring on the autoscaler's target")
+            elif anch and verdict == "composition":
+                plan.notes.append(
+                    f"INFO {r}: the pod's container composition changed (was {anch['names']} with "
+                    f"{anch['fixed']} unsized, now {list(scope)} with {unsized}) — re-anchoring")
         p1 = fixed + sum(cur[c][r] for c in managed)
         if p1 <= 0:
             plan.notes.append(f"{r} {UTILIZATION} target not adjusted: the recommended request is zero")
@@ -704,9 +774,16 @@ def plan_autoscaler(
             by_name = {c.name: c for c in containers}
             for c in managed:
                 hv = by_name[c].hold_value(r)
-                if hv:
-                    cur[c][r] = hv
-                    plan.requests.setdefault(c, {})[r] = hv
+                cur[c][r] = hv
+                plan.requests.setdefault(c, {})[r] = hv   # None = no current request: not written
+            dropped = [c for c in managed if cur[c][r] is None]
+            managed = [c for c in managed if cur[c][r] is not None]
+            if dropped:
+                plan.notes.append(
+                    f"{r}: no current request to hold {', '.join(dropped)} at — its request is "
+                    f"not written")
+            if not managed:
+                continue
             p1 = fixed + sum(cur[c][r] for c in managed)
             action = "held-usage-unknown"
             plan.notes.append(
@@ -725,7 +802,8 @@ def plan_autoscaler(
             r, m.container, a.kind, a.name, t0, target, m.target, p0, p1, branch, action,
             scope=scope, usage=usage, saturated=a.saturated, from_cr=key in cr_targets,
             anchor_sp=sp, src=src, reanchored=reanchored))
-        plan.anchors[mkey] = {"sp": sp, "src": src}
+        plan.anchors[mkey] = {"sp": sp, "src": src, "set": target, "names": list(scope),
+                              "fixed": unsized}
         _describe(plan.metrics[-1], rc)
     return plan
 
@@ -756,6 +834,9 @@ def finalize_plan(plan: HpaPlan, containers: list[ContainerState], final: dict, 
             tmin=rc.hpa_target_min, tmax=rc.hpa_target_max, saturated=mp.saturated,
             deadband=rc.hpa_target_deadband)
         _describe(mp, rc)
+        entry = plan.anchors.get(metric_key(mp.resource, mp.container))
+        if entry is not None:
+            entry["set"] = mp.new_target
 
 
 def _fmt_qty(resource: str, value: float) -> str:

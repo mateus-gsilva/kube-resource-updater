@@ -187,6 +187,9 @@ class ResourceConfig:
     # A recomputed target within this many points of the one in effect is not
     # written (the scale point is anchored, so skipping never accumulates).
     hpa_target_deadband: int = 2
+    # How long the scale-point anchor outlives the autoscaler it came from
+    # (absent, no cpu/memory metric, or hpaMode ignore). 0 = no grace.
+    hpa_anchor_retention_hours: float = 168.0
 
     @property
     def effective_cpu_request_margin(self) -> float:
@@ -266,6 +269,7 @@ class ResourceConfig:
             hpa_skip_scaled_resources=_bool(d.get("hpaSkipScaledResources", False)),
             hpa_scale_point_headroom=float(d.get("hpaScalePointHeadroom", 0.2)),
             hpa_target_deadband=_int_bound(d.get("hpaTargetDeadband", 2), default=2, field="hpaTargetDeadband"),
+            hpa_anchor_retention_hours=float(d.get("hpaAnchorRetentionHours", 168)),
         )
 
     @classmethod
@@ -311,6 +315,7 @@ class ResourceConfig:
             hpa_skip_scaled_resources=os.environ.get("HPA_SKIP_SCALED_RESOURCES", "false").lower() in ("1", "true", "yes"),
             hpa_scale_point_headroom=float(os.environ.get("HPA_SCALE_POINT_HEADROOM", "0.2")),
             hpa_target_deadband=int(os.environ.get("HPA_TARGET_DEADBAND", "2")),
+            hpa_anchor_retention_hours=float(os.environ.get("HPA_ANCHOR_RETENTION_HOURS", "168")),
         )
 
 

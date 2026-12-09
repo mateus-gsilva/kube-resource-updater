@@ -239,6 +239,7 @@ _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
     "hpaSkipScaledResources": ("resource", "hpa_skip_scaled_resources", _parse_bool),
     "hpaScalePointHeadroom": ("resource", "hpa_scale_point_headroom", _parse_hpa_headroom),
     "hpaTargetDeadband":     ("resource", "hpa_target_deadband",     _parse_hpa_deadband),
+    "hpaAnchorRetentionHours": ("resource", "hpa_anchor_retention_hours", _parse_hpa_headroom),
 }
 
 # Public set of key names callers can introspect (e.g. for a `--list-keys`

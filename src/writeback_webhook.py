@@ -319,8 +319,9 @@ def write_back_webhook_all(
         hpa_lookup=hpa_lookup,
         hpa_failed_namespaces=hpa_failed_namespaces,
         pod_requests_lookup=pod_requests_lookup,
+        hpa_unreadable_namespaces=set(prune_scope.unreadable_namespaces) if prune_scope else set(),
     )
-    _log_hpa_manual_summary(entries)
+    _log_hpa_manual_summary(entries, direct=writeback_mode == "direct")
     if held_report:
         _log.warning(
             "[health] %d container(s) across %d workload(s) held back this sync — "
@@ -422,6 +423,7 @@ def _build_entries(
     hpa_lookup: dict | None = None,
     hpa_failed_namespaces: set[str] | None = None,
     pod_requests_lookup: dict | None = None,
+    hpa_unreadable_namespaces: set[str] | None = None,
 ) -> tuple[list[WebhookEntry], list[HeldContainer]]:
     """Compute every CR's container payload from per-workload Config.
 
@@ -449,6 +451,7 @@ def _build_entries(
     gate_lookup = health_gate_lookup or {}
     autoscalers = hpa_lookup or {}
     hpa_failed = hpa_failed_namespaces or set()
+    hpa_unreadable = hpa_unreadable_namespaces or set()
 
     # Pre-scan for (namespace, target_name) collisions across kinds.
     # Kubernetes lets a Deployment and a StatefulSet share a name in the
@@ -543,6 +546,9 @@ def _build_entries(
             oom_state=oom_state,
             oom_memory_up=bool(wl_events) or any(
                 k.startswith(OOM_FLOOR_PREFIX) for k in oom_annotations),
+            oom_containers={c["name"] for c in containers_payload
+                            if c["name"] in wl_events or floor_annotation_key(c["name"]) in oom_annotations},
+            unreadable_namespaces=hpa_unreadable,
             autoscalers=autoscalers, failed_namespaces=hpa_failed,
             pod_requests=(pod_requests_lookup or {}).get((rec.namespace, rec.target_name))
             if pod_requests_lookup is not None else None,
@@ -591,6 +597,7 @@ def _hpa_container_states(rec, payload: list[dict], prev_res: dict, pod_requests
 
     states = []
     seen = set()
+    skipped = set(getattr(rec, "skip_containers", None) or ())
     for c in rec.containers:
         seen.add(c.container_name)
         live = (prev_res.get(c.container_name) or {}).get("requests") or {}
@@ -598,6 +605,9 @@ def _hpa_container_states(rec, payload: list[dict], prev_res: dict, pod_requests
         now = (by_name.get(c.container_name) or {}).get("requests") or {}
         held = _canon(live.get("cpu") or tmpl.get("cpu"), live.get("memory") or tmpl.get("memory"))
         running = (pod_requests or {}).get(c.container_name)
+        if running is not None:
+            # No CR / template value to hold at: hold at what the pod has.
+            held = {r: held[r] if held[r] is not None else running.get(r) for r in ("cpu", "memory")}
         baseline = ({r: (running.get(r) or held[r]) for r in ("cpu", "memory")}
                     if running is not None else dict(held))
         states.append(_hpa.ContainerState(
@@ -605,10 +615,11 @@ def _hpa_container_states(rec, payload: list[dict], prev_res: dict, pod_requests
             new={"cpu": _parse_cpu_m(now["cpu"]) if "cpu" in now else None,
                  "memory": _parse_memory_bytes(now["memory"]) if "memory" in now else None},
             usage={"cpu": c.observed_cpu_m, "memory": c.observed_memory_bytes},
+            sized=c.container_name not in skipped,
         ))
     for name, req in (pod_requests or {}).items():
         if name not in seen:
-            states.append(_hpa.ContainerState(name=name, baseline=dict(req), held=dict(req)))
+            states.append(_hpa.ContainerState(name=name, baseline=dict(req), held=dict(req), sized=False))
     return states
 
 
@@ -636,15 +647,25 @@ def _hpa_settle_container(entry: dict, bounds: ResourceBounds) -> dict:
     return out
 
 
-def _hpa_apply_moves(payload: list[dict], moves: dict, bounds: ResourceBounds) -> list[dict]:
+def _hpa_apply_moves(payload: list[dict], moves: dict, bounds: ResourceBounds,
+                     oom_containers=()) -> list[dict]:
     """Apply `{container: {resource: value | None}}` request moves to the
-    payload (None drops the request) and re-settle the hard invariants."""
+    payload (None drops the request) and re-settle the hard invariants.
+
+    OOM safety always wins: for a container with a fresh OOM or a sticky
+    floor the memory request is never moved below what the pipeline settled
+    on (holds and `hpaSkipScaledResources` included); the limit is not
+    touched by a move, so the OOM-bumped limit stays."""
     new_payload: list[dict] = []
     for entry in payload:
         moved = moves.get(entry["name"])
         if moved:
             entry = {**entry, "requests": dict(entry.get("requests") or {})}
             for resource, value in moved.items():
+                if resource == "memory" and entry["name"] in oom_containers:
+                    cur = entry["requests"].get("memory")
+                    if cur and (value is None or _parse_memory_bytes(cur) > value):
+                        continue
                 if value is None:
                     entry["requests"].pop(resource, None)
                 elif resource == "cpu":
@@ -678,9 +699,11 @@ def _hpa_query_usage(cfg, rec, container: str, resource: str) -> int | None:
     return round(v) if v is not None else None
 
 
-def _log_hpa_manual_summary(entries: list) -> None:
+def _log_hpa_manual_summary(entries: list, direct: bool = False) -> None:
     """ONE warning per run listing the autoscaler targets that must change but
-    that the webhook does not apply (`webhook.hpa.enabled` off)."""
+    that the webhook does not apply (`webhook.hpa.enabled` off). In gitops
+    mode the MR description lists them too; in direct mode there is no MR —
+    the CR's `spec.hpa` and its `ResourcesUpdated` Events carry the change."""
     rows = [f"{e.namespace}/{e.cr_name} {mp.autoscaler_kind}/{mp.autoscaler_name} {mp.resource} "
             f"{mp.live_target}% -> {mp.new_target}%"
             for e in entries if not e.hpa_webhook
@@ -690,8 +713,11 @@ def _log_hpa_manual_summary(entries: list) -> None:
     shown = "; ".join(rows[:20]) + (f"; +{len(rows) - 20} more" if len(rows) > 20 else "")
     _log.warning(
         "[hpa] %d autoscaler target(s) must change to keep the scale point but webhook.hpa.enabled "
-        "is false, so they are NOT applied — set them by hand (the MR description lists them): %s",
-        len(rows), shown, extra={"status": "hpa-not-applied", "count": len(rows)})
+        "is false, so they are NOT applied — set them by hand (%s): %s",
+        len(rows),
+        ("see the ResourceOverride's spec.hpa and its ResourcesUpdated Events" if direct
+         else "the MR description lists them"),
+        shown, extra={"status": "hpa-not-applied", "count": len(rows)})
 
 
 # Autoscalers already reported as static (minReplicas == maxReplicas) this run.
@@ -702,6 +728,7 @@ def _apply_hpa(
     rec, cfg: Config, payload: list[dict], *,
     oom_state: dict | None, oom_memory_up: bool, autoscalers: dict, failed_namespaces: set[str],
     pod_requests: dict | None = None, pods_known: bool = False,
+    oom_containers=(), unreadable_namespaces=(),
 ) -> tuple[list[dict], dict | None, list, dict]:
     """HPA-aware step: `(payload, spec.hpa block | None, per-metric plans, CR annotations)`.
 
@@ -719,6 +746,11 @@ def _apply_hpa(
     and anchor are carried forward unchanged. One WARNING per workload names
     the reason. Dropping the section would revert the autoscaler at its next
     admission; rightsizing without it would silently move the scale point.
+
+    The scale-point anchor outlives the autoscaler for `hpaAnchorRetentionHours`
+    (absent, no cpu/memory metric, `hpaMode: ignore`, a static HPA): the same
+    autoscaler reappearing inside the window reuses it instead of resetting
+    the scale point. OOM-driven memory increases are applied in every hold.
     """
     rc = cfg.resource
     who = f"{rec.namespace}/{rec.target_name}"
@@ -726,8 +758,20 @@ def _apply_hpa(
     live_anns = (oom_state or {}).get("annotations") or {}
     carried = ({_hpa.HPA_ANCHOR_ANNOTATION: live_anns[_hpa.HPA_ANCHOR_ANNOTATION]}
                if _hpa.HPA_ANCHOR_ANNOTATION in live_anns else {})
+    now_epoch = int(_utcnow().timestamp())
+
+    def _carry_anchor() -> dict:
+        """The anchor annotation, kept for the retention window."""
+        parsed = _hpa.parse_anchor(live_anns)
+        if not parsed or rc.hpa_anchor_retention_hours <= 0:
+            return {}
+        seen = parsed.get("seen")
+        if seen is None or now_epoch - seen > rc.hpa_anchor_retention_hours * 3600:
+            return {}
+        return carried
+
     if rc.hpa_mode == _hpa.IGNORE:
-        return payload, None, [], {}
+        return payload, None, [], _carry_anchor()
     prev_res = (oom_state or {}).get("containers") or {}
     bounds = ResourceBounds.from_config(
         cpu_cap_mult=rc.cpu_limit_multiplier, mem_cap_mult=rc.memory_limit_multiplier,
@@ -740,15 +784,18 @@ def _apply_hpa(
         scaled.discard(None)
         if not scaled and all_if_none:
             scaled = {"cpu", "memory"}
-        states = _hpa_container_states(rec, payload, prev_res)
+        states = _hpa_container_states(rec, payload, prev_res, pod_requests)
         moves = _hpa.hold_requests(states, scaled)
         _log.warning(
             "  [hpa] %s: %s — holding the %s request(s) at their current values and keeping "
             "spec.hpa unchanged until the autoscaler state is known",
             who, reason, "/".join(sorted(scaled)) or "(no)",
             extra={"namespace": rec.namespace, "workload": rec.target_name, "status": "hpa-unknown"})
-        return _hpa_apply_moves(payload, moves, bounds), live_hpa, [], carried
+        return _hpa_apply_moves(payload, moves, bounds, oom_containers), live_hpa, [], carried
 
+    if rec.namespace in unreadable_namespaces:
+        return _unknown("the live ResourceOverrides could not be read, so the anchor and the "
+                        "baseline are unknown", all_if_none=True)
     if rec.namespace in failed_namespaces:
         return _unknown("autoscaler discovery failed or was not permitted in this namespace "
                         "(see the earlier [hpa] warning)", all_if_none=True)
@@ -777,14 +824,14 @@ def _apply_hpa(
             live_found.append(a)
     found = live_found
     if not found:
-        return payload, None, [], {}
+        return payload, None, [], _carry_anchor()
     if len(found) > 1:
         return _unknown("more than one autoscaler targets this workload ("
                         + ", ".join(f"{a.kind}/{a.name}" for a in found)
                         + "); keep one autoscaler per workload")
     a = found[0]
     if not a.metrics:
-        return payload, None, [], {}
+        return payload, None, [], _carry_anchor()
     if pods_known and pod_requests is None:
         return _unknown("no running pod of the workload could be read, so the pod-level request sum "
                         "(including containers injected at admission) is unknown")
@@ -797,9 +844,14 @@ def _apply_hpa(
             for st in states:
                 if st.new.get(resource) is None and st.usage.get(resource) is None and st.baseline.get(resource):
                     st.usage[resource] = _hpa_query_usage(cfg, rec, st.name, resource)
+    stored = _hpa.parse_anchor(live_anns)
+    if live_anns.get(_hpa.HPA_ANCHOR_ANNOTATION) and (not stored or stored.get("dropped")):
+        _log.warning("  [hpa] %s: the stored scale-point anchor is unreadable (%s) — re-anchoring on "
+                     "the autoscaler's own target", who,
+                     "malformed" if not stored else f"{stored['dropped']} malformed entr(ies) dropped")
     plan = _hpa.plan_autoscaler(a, states, rc, cr_hpa=live_hpa,
-                                anchors=_hpa.parse_anchor(live_anns), oom_memory_up=oom_memory_up)
-    new_payload = _hpa_apply_moves(payload, plan.requests, bounds)
+                                anchors=stored, oom_memory_up=oom_memory_up)
+    new_payload = _hpa_apply_moves(payload, plan.requests, bounds, oom_containers)
 
     final = {
         e["name"]: {
@@ -819,7 +871,7 @@ def _apply_hpa(
         _log.info("  [hpa] %s %s/%s %s: target %d%% -> %d%% (%s)", who, mp.autoscaler_kind,
                   mp.autoscaler_name, mp.resource, mp.old_target, mp.new_target, mp.detail,
                   extra={"namespace": rec.namespace, "workload": rec.target_name})
-    anchor = plan.anchor_annotation()
+    anchor = plan.anchor_annotation(now_epoch)
     return (new_payload, plan.section(), plan.metrics,
             {_hpa.HPA_ANCHOR_ANNOTATION: anchor} if anchor else {})
 
