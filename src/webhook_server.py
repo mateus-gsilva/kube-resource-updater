@@ -321,6 +321,7 @@ def run(
     auto_rollout_min_interval_seconds: int = 0,
     auto_rollout_timeout_seconds: int = 600,
     namespace_policy: NamespacePolicy | None = None,
+    dry_run: bool = False,
 ) -> None:
     """Start the webhook server. Blocks until SIGTERM/SIGINT.
 
@@ -367,6 +368,7 @@ def run(
             max_concurrent=auto_rollout_max_concurrent,
             min_interval_seconds=auto_rollout_min_interval_seconds,
             rollout_timeout_seconds=auto_rollout_timeout_seconds,
+            dry_run=dry_run,
         )
         rollout_trigger.start()
         cr_event_callback = rollout_trigger.handle_event

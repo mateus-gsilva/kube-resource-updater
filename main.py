@@ -645,6 +645,7 @@ def cmd_webhook(args: argparse.Namespace) -> int:
         auto_rollout_timeout_seconds=auto_rollout_timeout,
         # Same policy the sync uses. The webhook knows its own namespace even
         # when the ConfigMap predates `releaseNamespace`.
+        dry_run=cfg.dry_run,
         namespace_policy=dataclasses.replace(
             NamespacePolicy.from_config(cfg),
             release_namespace=cfg.release_namespace or namespace,

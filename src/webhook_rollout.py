@@ -107,8 +107,11 @@ class RolloutTrigger:
         max_concurrent: int = 1,
         min_interval_seconds: int = 0,
         rollout_timeout_seconds: int = 600,
+        dry_run: bool = False,
     ):
         self._apps = apps_api
+        # config.dryRun: log the restarts that would happen, perform none.
+        self._dry_run = dry_run
         self._ns_cache = ns_cache
         self._helm_default = helm_default_enabled
         self._debounce = max(1, debounce_seconds)
@@ -248,6 +251,12 @@ class RolloutTrigger:
                 _log.debug(
                     "[rollout] %s/%s/%s: auto-rollout disabled by hierarchy, skip",
                     ro.namespace, kind, name,
+                )
+                continue
+            if self._dry_run:
+                _log.info(
+                    "[rollout] DRY RUN: would restart %s %s/%s (ResourceOverride %s changed)",
+                    kind, ro.namespace, name, ro.name,
                 )
                 continue
             self._schedule(ro.namespace, kind, name, ro.name)

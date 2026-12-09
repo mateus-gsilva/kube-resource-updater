@@ -141,6 +141,8 @@ config:
   ## dry run only needs read access. This is the chart-level switch only — a
   ## namespace / workload `dryRun: "false"` annotation cannot turn a dry-run
   ## install live; set this to false and upgrade.
+  ## The webhook honours it too: it logs the autoRollout restarts it would do and
+  ## performs none. Existing ResourceOverrides are still applied at admission.
   dryRun: false
   ## Routing of write-back operations to git. `true` opens a GitLab MR;
   ## `false` pushes directly to the target branch. As of  this

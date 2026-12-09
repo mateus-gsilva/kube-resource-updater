@@ -124,6 +124,7 @@ Run:
 #   section_release_namespace_never_managed        release namespace — never managed, even when annotated
 #   section_webhook_validates_namespace_config     webhook — namespace selection validated at start
 #   section_rollout_respects_namespace_policy      autoRollout — gated on the shared namespace policy
+#   section_webhook_dry_run_rollout                dryRun — the webhook never restarts workloads
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13608,6 +13609,61 @@ def section_rollout_respects_namespace_policy() -> None:
            len(t2._pending), 0)
 
 
+def section_webhook_dry_run_rollout() -> None:
+    """`config.dryRun: true` -> the webhook logs the restarts it would do and
+    performs none. Admission still applies existing CRs."""
+    _section("dryRun — the webhook never restarts workloads")
+
+    import argparse as _argparse
+    import main as _main
+    from src.webhook_cache import ContainerOverride, ResourceOverride
+    from src.webhook_rollout import RolloutTrigger
+
+    def _ro(cpu):
+        return ResourceOverride(
+            namespace="apps", name="api", selector_match_labels={"app": "api"},
+            containers=(ContainerOverride(name="main", requests={"cpu": cpu}, limits={}),))
+
+    def _run(dry_run):
+        apps = MagicMock()
+        d = MagicMock()
+        d.metadata.name = "api"
+        d.metadata.annotations = {"kube-resource-updater.autoRollout": "true"}
+        d.spec.template.metadata.labels = {"app": "api"}
+        apps.list_namespaced_deployment.return_value = MagicMock(items=[d])
+        apps.list_namespaced_stateful_set.return_value = MagicMock(items=[])
+        apps.list_namespaced_daemon_set.return_value = MagicMock(items=[])
+        t = RolloutTrigger(apps_api=apps, ns_cache=MagicMock(), helm_default_enabled=False,
+                           debounce_seconds=1, dry_run=dry_run)
+        with patch("src.webhook_rollout._log") as rlog:
+            t.handle_event("MODIFIED", _ro("200m"), _ro("100m"))
+            t._fire_due(force=True)
+        patches = [c for c in apps.method_calls if c[0].startswith("patch_")]
+        infos = [c.args[0] % c.args[1:] for c in rlog.info.call_args_list]
+        return t, patches, infos
+
+    t, patches, infos = _run(False)
+    _check("[dry-rollout] live: the restart is scheduled and patched", (len(patches) >= 1), True)
+    t, patches, infos = _run(True)
+    _check("[dry-rollout] dryRun: nothing scheduled, no workload patched", (len(t._pending), patches), (0, []))
+    _check("[dry-rollout] dryRun: the would-be restart is logged",
+           any("DRY RUN" in m and "apps" in m and "api" in m for m in infos), True)
+
+    got = {}
+    args = _argparse.Namespace(port=8443, cert_dir="/x", metrics_port=8080)
+    cfg = _base_config()
+    cfg.dry_run = True
+    with patch("main.Config") as mcfg, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("src.webhook_cert.CertReconciler"), patch("src.k8s.custom_objects_api"), \
+         patch("src.webhook_server.run", side_effect=lambda **kw: got.update(kw)):
+        mcfg.load.return_value = cfg
+        _main.cmd_webhook(args)
+    _check("[dry-rollout] cmd_webhook passes dry_run=config.dryRun to the server", got.get("dry_run"), True)
+    doc = open(os.path.join(os.path.dirname(__file__), "..", "docs", "reference.md"), encoding="utf-8").read()
+    _check("[dry-rollout] reference documents that admission still applies existing CRs",
+           "still applied at admission" in doc, True)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -13990,6 +14046,7 @@ def main() -> int:
     section_release_namespace_never_managed()
     section_webhook_validates_namespace_config()
     section_rollout_respects_namespace_policy()
+    section_webhook_dry_run_rollout()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

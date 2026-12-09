@@ -73,6 +73,10 @@ namespace the policy does not select (an excluded namespace, or one removed from
 lists, whose CR was still around) could still restart workloads. The rollout trigger now
 checks the same policy as admission.
 
+**Changed — dry run and the webhook.** With `config.dryRun: true` the webhook no longer
+performs autoRollout restarts; it logs `[rollout] DRY RUN: would restart ...`. Existing
+CRs are still applied at admission (documented).
+
 **Docs — install from Git.** README section "Install from Git": Argo CD
 (multi-source `Application` with a `$values` file ref), Flux (`GitRepository` +
 `HelmRelease`) and plain `helm install` from a checkout, all pinned to a release

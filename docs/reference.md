@@ -126,6 +126,8 @@ Per-namespace annotation overrides (percentile, margins, `autoRollout`, ...) sti
 
 **Webhook consistency.** The sync and the webhook evaluate the same policy (`src/namespaces.py`), both fed from the chart ConfigMap. The `MutatingWebhookConfiguration` `namespaceSelector` cannot select on annotations or on lists, so it does not narrow by them: the apiserver sends pod admissions from every namespace outside `webhook.namespaceSelector` (by default `kube-system` and the release namespace are excluded) and the webhook allows the unselected ones in-process, from a cached Namespace informer. The webhook reads the ConfigMap once, at start. The chart puts a `checksum/config` annotation (sha256 of the rendered ConfigMap) on the webhook pod template, so a change to these lists rolls the Deployment (`helm upgrade` or your GitOps sync) and the new policy applies once the new pod is ready; the sync picks it up on its next run. Narrowing `webhook.namespaceSelector` only removes namespaces from the webhook's reach (it never patches them even when selected); it cannot add any.
 
+**Dry run and the webhook.** With `config.dryRun: true` the webhook performs no auto-rollout restarts: it logs `[rollout] DRY RUN: would restart ...` for each one instead. Admission is not affected: existing `ResourceOverride` CRs are still applied at admission, so a dry-run install next to CRs that already exist keeps patching new pods with them. Dry run stops the sync's writes and the webhook's restarts, not the CRs already in the cluster.
+
 Direct mode and `defaultEnabled`: the sync ServiceAccount's cluster-wide grant then applies to the whole cluster in practice — see [Kubernetes RBAC](#kubernetes-rbac).
 
 ### Step 2 — The CronJob fires
