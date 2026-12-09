@@ -119,6 +119,11 @@
           }
         },
         "prometheusUrl": { "type": "string" },
+        "prometheusHeaders": {
+          "type": "object",
+          "additionalProperties": { "type": ["string", "number"] }
+        },
+        "prometheusSanityQuery": { "type": "string" },
         "gitlabUsername": { "type": "string" },
         "mr": {
           "type": "object",
@@ -150,6 +155,16 @@
       }
     },
 
+    "prometheus": {
+      "type": "object",
+      "properties": {
+        "existingSecret": { "type": "string" },
+        "bearerTokenKey": { "type": "string" },
+        "basicAuthUsernameKey": { "type": "string" },
+        "basicAuthPasswordKey": { "type": "string" },
+        "headersKey": { "type": "string" }
+      }
+    },
     "gitlab": {
       "type": "object",
       "properties": {

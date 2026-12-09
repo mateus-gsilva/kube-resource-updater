@@ -10,6 +10,7 @@ deprecated env-var path stays around as a fallback for local development
 """
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -78,6 +79,59 @@ def _int_bound(val, default: int = 0, *, field: str = "") -> int:
         )
         return default
     return int(val)
+
+
+# ── Prometheus access (headers / auth) ───────────────────────────────────── #
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
+_PROM_AUTH_ENV = (
+    "PROMETHEUS_HEADERS",
+    "PROMETHEUS_BEARER_TOKEN",
+    "PROMETHEUS_BASIC_AUTH_USERNAME",
+    "PROMETHEUS_BASIC_AUTH_PASSWORD",
+)
+
+
+def _merge_prometheus_headers(cm_headers, env_json: str) -> "tuple[dict[str, str], list[str]]":
+    """Merge ConfigMap headers with the Secret-sourced JSON object from env.
+
+    Env wins per header name, compared case-insensitively (HTTP header names
+    are). Returns `(headers, errors)`; a malformed value is reported, never
+    raised, so `Config.validate` can print every problem at once.
+    """
+    errors: list[str] = []
+    merged: dict[str, str] = {}
+    if cm_headers:
+        if isinstance(cm_headers, dict):
+            merged.update({str(k): str(v) for k, v in cm_headers.items()})
+        else:
+            errors.append("config.prometheusHeaders must be a map of header name to value")
+    if env_json and env_json.strip():
+        try:
+            import json
+            extra = json.loads(env_json)
+            if not isinstance(extra, dict):
+                raise ValueError("not a JSON object")
+            for k, v in extra.items():
+                for existing in [m for m in merged if m.lower() == str(k).lower()]:
+                    del merged[existing]
+                merged[str(k)] = str(v)
+        except ValueError as exc:
+            errors.append(f"PROMETHEUS_HEADERS is not a JSON object of header name to value ({exc})")
+    return merged, errors
+
+
+def _prometheus_access_kwargs(cm_headers, sanity_query) -> dict:
+    """`Config` kwargs for the Prometheus access block (ConfigMap + env)."""
+    headers, errors = _merge_prometheus_headers(cm_headers, os.environ.get("PROMETHEUS_HEADERS", ""))
+    return dict(
+        prometheus_headers=headers,
+        prometheus_bearer_token=os.environ.get("PROMETHEUS_BEARER_TOKEN", "").strip(),
+        prometheus_basic_username=os.environ.get("PROMETHEUS_BASIC_AUTH_USERNAME", ""),
+        prometheus_basic_password=os.environ.get("PROMETHEUS_BASIC_AUTH_PASSWORD", ""),
+        # None (key absent) keeps the default; an explicit "" disables the guard.
+        prometheus_sanity_query=("count(up)" if sanity_query is None else str(sanity_query).strip()),
+        prometheus_auth_errors=errors,
+    )
 
 
 @dataclass
@@ -361,6 +415,20 @@ class Config:
     # (e.g. still applied by Argo CD). Off by default — such CRs are skipped
     # with an error; turn on for one deliberate migration sync.
     direct_adopt_foreign_crs: bool = False
+    # ── Prometheus access ────────────────────────────────────────────────
+    # Static request headers for every Prometheus call (e.g. a multi-tenant
+    # `X-Scope-OrgID`), merged from `config.prometheusHeaders` (ConfigMap,
+    # plain values) and the PROMETHEUS_HEADERS env (JSON object, from a
+    # Secret). Credentials only ever arrive via env: PROMETHEUS_BEARER_TOKEN
+    # or PROMETHEUS_BASIC_AUTH_USERNAME / _PASSWORD. The sanity query must
+    # return at least one series at sync start — a multi-tenant backend
+    # answers 200 with an empty result for a wrong tenant. "" disables it.
+    prometheus_headers: dict = field(default_factory=dict)
+    prometheus_bearer_token: str = ""
+    prometheus_basic_username: str = ""
+    prometheus_basic_password: str = ""
+    prometheus_sanity_query: str = "count(up)"
+    prometheus_auth_errors: list = field(default_factory=list)
 
     @property
     def is_direct(self) -> bool:
@@ -387,7 +455,6 @@ class Config:
         Each failure category logs its specific message + the chart-value
         path to fix, then exits with code 2.
         """
-        import re
         import sys
 
         errors: list[str] = []
@@ -428,6 +495,29 @@ class Config:
             errors.append(
                 "config.prometheusUrl is empty — required "
                 "(auto-discovery was removed). Set it to a reachable Prometheus URL."
+            )
+
+        # ── (1b) Prometheus headers / auth ────────────────────────────────
+        errors.extend(self.prometheus_auth_errors)
+        for name, value in self.prometheus_headers.items():
+            if not _HEADER_NAME_RE.match(name):
+                errors.append(f"config.prometheusHeaders: {name!r} is not a valid HTTP header name")
+            if "\r" in value or "\n" in value:
+                errors.append(f"config.prometheusHeaders[{name}] contains a line break")
+        has_bearer = bool(self.prometheus_bearer_token)
+        has_basic = bool(self.prometheus_basic_username or self.prometheus_basic_password)
+        if has_bearer and has_basic:
+            errors.append(
+                "Prometheus bearer token and basic auth are both set — pick one "
+                "(prometheus.bearerTokenKey OR prometheus.basicAuth*Key)"
+            )
+        if self.prometheus_basic_password and not self.prometheus_basic_username:
+            errors.append("Prometheus basic auth password is set without a username")
+        if (has_bearer or has_basic) and any(
+                k.lower() == "authorization" for k in self.prometheus_headers):
+            errors.append(
+                "config.prometheusHeaders sets Authorization while a bearer token / basic auth "
+                "is also configured — ambiguous; drop one of them"
             )
 
         # ── (2) Inconsistent bounds ───────────────────────────────────────
@@ -807,6 +897,7 @@ class Config:
             git_app_private_key=os.environ.get("GITHUB_APP_PRIVATE_KEY", ""),
             writeback_mode=str(cfg.get("writebackMode", "gitops") or "gitops").strip().lower(),
             direct_adopt_foreign_crs=_bool((cfg.get("direct") or {}).get("adoptForeignCRs", False)),
+            **_prometheus_access_kwargs(cfg.get("prometheusHeaders"), cfg.get("prometheusSanityQuery")),
         )
 
     @classmethod
@@ -877,6 +968,7 @@ class Config:
             git_app_private_key=os.environ.get("GITHUB_APP_PRIVATE_KEY", ""),
             writeback_mode=(os.environ.get("WRITEBACK_MODE", "gitops") or "gitops").strip().lower(),
             direct_adopt_foreign_crs=os.environ.get("DIRECT_ADOPT_FOREIGN_CRS", "false").lower() in ("1", "true", "yes"),
+            **_prometheus_access_kwargs(None, os.environ.get("PROMETHEUS_SANITY_QUERY")),
         )
 
     @classmethod

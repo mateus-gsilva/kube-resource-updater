@@ -14,6 +14,50 @@ from . import log as _log_module
 
 _log = _log_module.get(__name__)
 
+# --------------------------------------------------------------------------- #
+# Request headers + auth                                                      #
+# --------------------------------------------------------------------------- #
+# Static headers (e.g. a multi-tenant `X-Scope-OrgID`) and optional bearer /
+# basic auth applied to EVERY Prometheus call: queries, scrape-interval
+# detection, connectivity and the data-access sanity query. Process-wide
+# because the tool talks to exactly one Prometheus; set once at startup via
+# `configure_request_auth` (see main.py). Values are never logged.
+_request_headers: dict[str, str] = {}
+_request_auth: "tuple[str, str] | None" = None
+
+
+def configure_request_auth(
+    headers: "dict[str, str] | None" = None,
+    bearer_token: str = "",
+    basic_username: str = "",
+    basic_password: str = "",
+) -> None:
+    """Set the headers/auth every Prometheus request carries. No args clears them.
+
+    A bearer token becomes `Authorization: Bearer <token>`; basic auth is
+    handed to `requests` as an auth tuple. Bearer and basic are mutually
+    exclusive (`Config.validate` rejects both set; bearer wins here).
+    """
+    global _request_headers, _request_auth
+    hdrs = {str(k): str(v) for k, v in (headers or {}).items()}
+    _request_auth = None
+    if bearer_token:
+        hdrs["Authorization"] = f"Bearer {bearer_token}"
+    elif basic_username:
+        _request_auth = (basic_username, basic_password)
+    _request_headers = hdrs
+
+
+def _http_kwargs() -> dict:
+    """Extra `requests.get` kwargs; empty when nothing is configured."""
+    kw: dict = {}
+    if _request_headers:
+        kw["headers"] = dict(_request_headers)
+    if _request_auth is not None:
+        kw["auth"] = _request_auth
+    return kw
+
+
 
 # PromQL label-value string escape (RFC: https://prometheus.io/docs/prometheus/latest/querying/basics/#string-literals).
 # Used for the `=` matcher path: `label="literal"`. Backslash and double-quote
@@ -198,6 +242,7 @@ def _detect_scrape_interval_uncached(prometheus_url: str) -> str:
             f"{prometheus_url}/api/v1/targets",
             params={"state": "active"},
             timeout=15,
+            **_http_kwargs(),
         )
         if resp.ok:
             active = resp.json().get("data", {}).get("activeTargets", [])
@@ -229,7 +274,7 @@ def _detect_scrape_interval_uncached(prometheus_url: str) -> str:
 
     # --- Fallback: global.scrape_interval from /api/v1/status/config YAML ---
     try:
-        resp = requests.get(f"{prometheus_url}/api/v1/status/config", timeout=10)
+        resp = requests.get(f"{prometheus_url}/api/v1/status/config", timeout=10, **_http_kwargs())
         if resp.ok:
             yaml_str = resp.json().get("data", {}).get("yaml", "")
             m = re.search(
@@ -304,7 +349,7 @@ def query_cpu_max_m(
         f"[{window}:{step}])"
     )
     try:
-        resp = requests.get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
+        resp = requests.get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30, **_http_kwargs())
         resp.raise_for_status()
         results = resp.json().get("data", {}).get("result", [])
         if not results:
@@ -350,7 +395,7 @@ def query_memory_max_bytes(
         f'{{namespace="{ns_e}",container="{c_e}"{pod_filter}}}[{window}])'
     )
     try:
-        resp = requests.get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
+        resp = requests.get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30, **_http_kwargs())
         resp.raise_for_status()
         results = resp.json().get("data", {}).get("result", [])
         if not results:
@@ -409,7 +454,7 @@ def query_cpu_request_m(
         f")[{window}:1m])"
     )
     try:
-        resp = requests.get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
+        resp = requests.get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30, **_http_kwargs())
         resp.raise_for_status()
         results = resp.json().get("data", {}).get("result", [])
         if not results:
@@ -458,7 +503,7 @@ def query_mem_request_bytes(
         f")[{window}:5m])"
     )
     try:
-        resp = requests.get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
+        resp = requests.get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30, **_http_kwargs())
         resp.raise_for_status()
         results = resp.json().get("data", {}).get("result", [])
         if not results:
@@ -522,7 +567,7 @@ def query_restart_count(
     last_exc: Exception | None = None
     for _attempt in range(2):
         try:
-            resp = requests.get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
+            resp = requests.get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30, **_http_kwargs())
             resp.raise_for_status()
             results = resp.json().get("data", {}).get("result", [])
         except Exception as exc:
@@ -638,7 +683,7 @@ def _run_sample_count_query(
     already skips it — the coverage gate does not need to duplicate that.
     """
     try:
-        resp = requests.get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30)
+        resp = requests.get(f"{prometheus_url}/api/v1/query", params={"query": query}, timeout=30, **_http_kwargs())
         resp.raise_for_status()
         results = resp.json().get("data", {}).get("result", [])
         if not results:
@@ -704,19 +749,66 @@ def prefetch_prometheus_parallel(
             f.result()
 
 
-def check_connectivity(url: str) -> str:
+DEFAULT_SANITY_QUERY = "count(up)"
+
+
+def check_data_access(url: str, query: str = DEFAULT_SANITY_QUERY) -> tuple[bool, str]:
+    """Prove the configured URL + credentials can actually READ data.
+
+    Multi-tenant backends (Mimir, Cortex, Thanos receive, ...) answer HTTP 200
+    with an EMPTY result when the tenant header is missing or wrong, so a
+    reachable URL proves nothing: every per-container query would then
+    "succeed" with no series and the sync would run on nothing. A sanity query
+    that must return at least one series (`count(up)` by default — every
+    Prometheus-compatible backend scraping anything has `up`) turns that into
+    a loud failure.
+
+    Returns `(ok, detail)`. An empty `query` disables the check (backends with
+    no `up` series): `(True, "disabled")` without any request.
+    """
+    if not query:
+        return True, "disabled"
+    try:
+        resp = requests.get(f"{url}/api/v1/query", params={"query": query},
+                            timeout=30, **_http_kwargs())
+    except Exception as exc:
+        return False, f"{query!r} could not be queried: {exc}"
+    if resp.status_code in (401, 403):
+        return False, (f"{query!r} was rejected with HTTP {resp.status_code} — check the "
+                       f"Prometheus credentials (bearer token / basic auth / headers)")
+    if not resp.ok:
+        return False, f"{query!r} failed with HTTP {resp.status_code}"
+    try:
+        result = resp.json().get("data", {}).get("result", [])
+    except Exception as exc:
+        return False, f"{query!r} returned an unparseable body: {exc}"
+    if not result:
+        return False, (f"{query!r} returned no series — the backend answered but holds no "
+                       f"data for this caller. On a multi-tenant backend this is the wrong or "
+                       f"missing tenant header (e.g. config.prometheusHeaders X-Scope-OrgID); "
+                       f"otherwise the URL points at an empty Prometheus. Set "
+                       f"config.prometheusSanityQuery to '' only if this backend has no `up` series")
+    return True, f"{len(result)} series"
+
+
+def check_connectivity(url: str, sanity_query: str = DEFAULT_SANITY_QUERY) -> str:
     """Probe the Prometheus URL and return a status string.
 
     Returns "OK (version: <ver>)" on success, "HTTP <code>" on bad response,
-    "UNREACHABLE: <err>" on exception. Empty input returns "no URL configured".
+    "UNREACHABLE: <err>" on exception, "NO DATA: <why>" when the server
+    answers but the data-access sanity query (`check_data_access`) comes back
+    empty or rejected. Empty input returns "no URL configured".
     """
     if not url:
         return "no URL configured"
     try:
-        resp = requests.get(f"{url}/api/v1/status/buildinfo", timeout=10)
-        if resp.ok:
-            version = resp.json().get("data", {}).get("version", "?")
-            return f"OK (version: {version})"
-        return f"HTTP {resp.status_code}"
+        resp = requests.get(f"{url}/api/v1/status/buildinfo", timeout=10, **_http_kwargs())
+        if not resp.ok:
+            return f"HTTP {resp.status_code}"
+        version = resp.json().get("data", {}).get("version", "?")
     except Exception as exc:
         return f"UNREACHABLE: {exc}"
+    ok, detail = check_data_access(url, sanity_query)
+    if not ok:
+        return f"NO DATA: {detail}"
+    return f"OK (version: {version})"

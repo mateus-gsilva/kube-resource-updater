@@ -165,6 +165,40 @@ spec:
                       name: {{ include "kube-resource-updater.appKeySecretName" . }}
                       key: {{ .Values.git.appPrivateKeySecretKey | default "privateKey" }}
                 {{- end }}
+                {{- /*
+                Prometheus credentials: secretKeyRef only — never a literal value.
+                Plain headers (tenant id) travel in the ConfigMap instead.
+                */}}
+                {{- with .Values.prometheus }}
+                {{- if .bearerTokenKey }}
+                - name: PROMETHEUS_BEARER_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $.Values.prometheus.existingSecret }}
+                      key: {{ .bearerTokenKey }}
+                {{- end }}
+                {{- if .basicAuthUsernameKey }}
+                - name: PROMETHEUS_BASIC_AUTH_USERNAME
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $.Values.prometheus.existingSecret }}
+                      key: {{ .basicAuthUsernameKey }}
+                {{- end }}
+                {{- if .basicAuthPasswordKey }}
+                - name: PROMETHEUS_BASIC_AUTH_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $.Values.prometheus.existingSecret }}
+                      key: {{ .basicAuthPasswordKey }}
+                {{- end }}
+                {{- if .headersKey }}
+                - name: PROMETHEUS_HEADERS
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $.Values.prometheus.existingSecret }}
+                      key: {{ .headersKey }}
+                {{- end }}
+                {{- end }}
                 - name: HOME
                   value: /tmp/home
                 # OOM-aware. When true, slow-path

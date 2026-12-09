@@ -391,6 +391,22 @@ config:
   ##
   ## @param config.prometheusUrl Prometheus URL (REQUIRED when cronjob.enabled)
   prometheusUrl: ""
+  ## Static request headers sent on EVERY Prometheus call (queries, scrape-interval
+  ## detection, the connectivity and sanity checks). The typical use is a tenant
+  ## id for a multi-tenant backend (Mimir, Cortex, Thanos). PLAIN values only —
+  ## credentials belong in a Secret via `prometheus.*` below.
+  ##
+  ##     prometheusHeaders:
+  ##       X-Scope-OrgID: acme
+  ##
+  ## @param config.prometheusHeaders Plain (non-secret) HTTP headers sent with every Prometheus request, e.g. X-Scope-OrgID
+  prometheusHeaders: {}
+  ## Data-access sanity query. Multi-tenant backends answer HTTP 200 with an
+  ## EMPTY result for a missing or wrong tenant, so the sync runs this query
+  ## first and aborts (writing nothing) when it returns no series. Set to ""
+  ## only for a backend that has no `up` series.
+  ## @param config.prometheusSanityQuery PromQL that must return at least one series before a sync runs ("" disables the check)
+  prometheusSanityQuery: "count(up)"
   ## @param config.gitlabUsername DEPRECATED — use git.username instead. Kept as a config-file
   ## alias so existing ConfigMaps that carry `gitlabUsername:` continue to work without operator
   ## action. The Python side reads git.username first, falls back to gitlabUsername.
@@ -463,6 +479,26 @@ git:
   appPrivateKeySecret: ""
   ## @param git.appPrivateKeySecretKey Key within git.appPrivateKeySecret that holds the PEM private key.
   appPrivateKeySecretKey: privateKey
+
+## @section Prometheus credentials
+##
+## Credentials for a Prometheus that needs authentication. Always taken from an
+## EXISTING Secret (never inline): the chart renders `secretKeyRef` env vars
+## only, so no credential value is ever written into a ConfigMap or into
+## release values. Set at most one of bearer token / basic auth. Plain headers
+## (tenant ids) go in `config.prometheusHeaders`; `headersKey` is for headers
+## whose VALUE is secret.
+prometheus:
+  ## @param prometheus.existingSecret Existing Secret holding the Prometheus credentials (required when any *Key below is set)
+  existingSecret: ""
+  ## @param prometheus.bearerTokenKey Key in the Secret holding a bearer token (sent as `Authorization: Bearer <token>`)
+  bearerTokenKey: ""
+  ## @param prometheus.basicAuthUsernameKey Key in the Secret holding a basic-auth username
+  basicAuthUsernameKey: ""
+  ## @param prometheus.basicAuthPasswordKey Key in the Secret holding the basic-auth password (required with basicAuthUsernameKey)
+  basicAuthPasswordKey: ""
+  ## @param prometheus.headersKey Key in the Secret holding a JSON object of extra headers with secret values, e.g. {"X-Api-Key": "..."}; merged over config.prometheusHeaders
+  headersKey: ""
 
 ## @section GitLab credentials (DEPRECATED — use git: above for new installations)
 ##

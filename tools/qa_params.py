@@ -114,6 +114,7 @@ Run:
 #   section_restart_query_retry                   restart-count query — retry once, distinguish query-error from no-series
 #   section_direct_delete_paths                   direct mode — every delete re-checks managed-by on the object
 #   section_gitops_unreadable_live_state          gitops — unreadable live CRs leave that namespace's file untouched
+#   section_prometheus_auth_headers                Prometheus — request headers, auth, empty-tenant guard
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -6020,7 +6021,7 @@ def section_config_validate() -> None:
         )
         args = _argparse.Namespace(mr=True)  # --mr flag supplied
         # Mock Config.load() so cmd_sync uses our controlled config.
-        with patch("main.Config") as mock_cfg_cls,              patch("main._log_module.setup"),              patch("main.load_config"):
+        with patch("main.Config") as mock_cfg_cls,              patch("main._log_module.setup"),              patch("main.load_config"), patch("main._prometheus_preflight", return_value=0):
             mock_cfg_cls.load.return_value = cfg_no_token
             try:
                 _main.cmd_sync(args)
@@ -6044,7 +6045,7 @@ def section_config_validate() -> None:
             cr_writeback=_CRW(repo_url="https://x", path="overrides"),
         )
         args = _argparse.Namespace(mr=True)
-        with patch("main.Config") as mock_cfg_cls,              patch("main._log_module.setup"),              patch("main.load_config"),              patch("main.log_git_credentials_state"),              patch("main._log_global_config"),              patch("main._resolve_prometheus_url"),              patch("main.list_enabled_namespaces", return_value=[]):
+        with patch("main.Config") as mock_cfg_cls,              patch("main._log_module.setup"),              patch("main.load_config"), patch("main._prometheus_preflight", return_value=0),              patch("main.log_git_credentials_state"),              patch("main._log_global_config"),              patch("main._resolve_prometheus_url"),              patch("main.list_enabled_namespaces", return_value=[]):
             mock_cfg_cls.load.return_value = cfg_with_token
             try:
                 _main.cmd_sync(args)
@@ -11012,7 +11013,7 @@ def section_grow_shrink_baseline_always_fetched() -> None:
 
     with patch("main.Config") as mock_cfg_cls, \
          patch("main._log_module.setup"), \
-         patch("main.load_config"), \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), \
          patch("main.log_git_credentials_state"), \
          patch("main.list_enabled_namespaces",
                return_value=[_NsT(name="ns", annotations={})]), \
@@ -11727,7 +11728,7 @@ def section_writeback_direct_mode() -> None:
                 containers=[_CRec(container_name="app")])
     captured: dict = {}
     with patch("main.Config") as mock_cfg_cls, \
-         patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("main._log_module.setup"), patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), \
          patch("main.log_git_credentials_state") as git_log, \
          patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns", annotations={})]), \
          patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
@@ -12069,7 +12070,7 @@ def section_git_push_rejection() -> None:
     rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
                 containers=[_CRec(container_name="app")])
     with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), \
-         patch("main.load_config"), patch("main.log_git_credentials_state"), \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), patch("main.log_git_credentials_state"), \
          patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns", annotations={})]), \
          patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
          patch("main.build_provider"), \
@@ -12350,7 +12351,7 @@ def section_direct_prune_partial_failure() -> None:
             failed_namespaces.add("ns-broken")
         return recs
     with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), \
-         patch("main.load_config"), \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), \
          patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns", annotations={}),
                                                              _NsT(name="ns-broken", annotations={})]), \
          patch("main.list_workloads", side_effect=_fake_list), patch("main.client"), \
@@ -12425,7 +12426,7 @@ def section_direct_live_state_failure() -> None:
             failed_namespaces.add("ns-bad")
         return {}
     with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), \
-         patch("main.load_config"), \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), \
          patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns-bad", annotations={})]), \
          patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
          patch("src.writeback_webhook.fetch_oom_state", side_effect=_fake_fetch), \
@@ -12836,6 +12837,248 @@ def section_gitops_unreadable_live_state() -> None:
            "overrides/ns-gone.resource-override.yaml" in removed, True)
 
 
+def section_prometheus_auth_headers() -> None:
+    """Prometheus request headers + bearer/basic auth, and the empty-tenant guard.
+
+    Multi-tenant backends answer 200 with an EMPTY result for a missing or
+    wrong tenant header, so the data-access sanity query must fail loudly
+    instead of letting the sync run on nothing.
+    """
+    _section("Prometheus — request headers, auth, empty-tenant guard")
+
+    import json as _json
+    import tempfile
+    import src.prometheus as _prom
+    from src.config import Config as _Config
+
+    def _resp(result=None, status=200, payload=None):
+        m = MagicMock()
+        m.status_code = status
+        m.ok = 200 <= status < 300
+        m.json.return_value = payload if payload is not None else {"data": {"result": result or []}}
+        m.raise_for_status.side_effect = (
+            None if m.ok else __import__("requests").HTTPError(f"HTTP {status}"))
+        return m
+
+    def _clear_caches():
+        for c in (_prom._cache, _prom._mem_cache, _prom._req_cpu_cache, _prom._req_mem_cache,
+                  _prom._restart_cache, _prom._sample_count_cache, _prom._scrape_interval_cache):
+            c.clear()
+        _prom._restart_status.clear()
+
+    # ── headers reach every Prometheus call ──────────────────────────────
+    _prom.configure_request_auth(headers={"X-Scope-OrgID": "acme"})
+    _clear_caches()
+    seen: list[dict] = []
+
+    def _fake_get(url, params=None, timeout=None, **kw):
+        seen.append({"url": url, **kw})
+        if "/targets" in url:
+            return _resp(payload={"data": {"activeTargets": []}})
+        if "/status/buildinfo" in url:
+            return _resp(payload={"data": {"version": "2.50"}})
+        return _resp([{"value": [0, "5"]}])
+
+    with patch("src.prometheus.requests.get", side_effect=_fake_get):
+        u = "http://prom-hdr:9090"
+        _prom.detect_scrape_interval(u)
+        _prom.query_cpu_max_m(u, "ns", "c", "w", "7d", "15s")
+        _prom.query_memory_max_bytes(u, "ns", "c", "w", "7d")
+        _prom.query_cpu_request_m(u, "ns", "c", "w", 0.9, "3d")
+        _prom.query_mem_request_bytes(u, "ns", "c", "w", 0.9, "8d")
+        _prom.query_restart_count(u, "ns", "c", "w", "8d")
+        _prom.query_cpu_sample_count(u, "ns", "c", "w", "3d")
+        _prom.query_mem_sample_count(u, "ns", "c", "w", "8d")
+        _prom.check_connectivity(u)
+        _prom.check_data_access(u)
+    _check("[headers] every call carried headers (targets, status/config, 6 queries, buildinfo, sanity)",
+           len(seen) >= 12 and all(s.get("headers", {}).get("X-Scope-OrgID") == "acme" for s in seen), True)
+    _check("[headers] scrape-interval detection sent the tenant header",
+           all(s.get("headers", {}).get("X-Scope-OrgID") == "acme"
+               for s in seen if "/targets" in s["url"] or "/status/config" in s["url"]), True)
+
+    # ── bearer / basic ───────────────────────────────────────────────────
+    _prom.configure_request_auth(headers={"X-Scope-OrgID": "acme"}, bearer_token="tok-123")
+    _clear_caches()
+    seen.clear()
+    with patch("src.prometheus.requests.get", side_effect=_fake_get):
+        _prom.query_memory_max_bytes("http://prom-bearer:9090", "ns", "c", "w", "7d")
+    h = seen[0].get("headers", {})
+    _check("[bearer] Authorization: Bearer <token> sent", h.get("Authorization"), "Bearer tok-123")
+    _check("[bearer] tenant header kept next to the token", h.get("X-Scope-OrgID"), "acme")
+
+    _prom.configure_request_auth(basic_username="svc", basic_password="pw")
+    _clear_caches()
+    seen.clear()
+    with patch("src.prometheus.requests.get", side_effect=_fake_get):
+        _prom.query_memory_max_bytes("http://prom-basic:9090", "ns", "c", "w", "7d")
+    _check("[basic] requests auth tuple sent", seen[0].get("auth"), ("svc", "pw"))
+    _check("[basic] no Authorization header hand-built", "Authorization" in seen[0].get("headers", {}), False)
+
+    # ── nothing configured → no extra kwargs (unchanged wire behaviour) ──
+    _prom.configure_request_auth()
+    _clear_caches()
+    seen.clear()
+    with patch("src.prometheus.requests.get", side_effect=_fake_get):
+        _prom.query_memory_max_bytes("http://prom-plain:9090", "ns", "c", "w", "7d")
+    _check("[plain] no headers/auth kwargs when none configured",
+           ("headers" in seen[0], "auth" in seen[0]), (False, False))
+
+    # ── empty-tenant guard ───────────────────────────────────────────────
+    with patch("src.prometheus.requests.get", return_value=_resp([])):
+        ok, detail = _prom.check_data_access("http://prom-empty:9090")
+    _check("[tenant-guard] empty count(up) → not ok", ok, False)
+    _check("[tenant-guard] message names the tenant/auth cause",
+           "tenant" in detail.lower() and "no series" in detail.lower(), True)
+    with patch("src.prometheus.requests.get", return_value=_resp([{"value": [0, "12"]}])):
+        ok, detail = _prom.check_data_access("http://prom-ok:9090")
+    _check("[tenant-guard] non-empty count(up) → ok", ok, True)
+    with patch("src.prometheus.requests.get", return_value=_resp(status=401)):
+        ok, detail = _prom.check_data_access("http://prom-401:9090")
+    _check("[tenant-guard] HTTP 401 → not ok, names credentials", (ok, "401" in detail), (False, True))
+    with patch("src.prometheus.requests.get", side_effect=ConnectionError("refused")):
+        ok, detail = _prom.check_data_access("http://prom-down:9090")
+    _check("[tenant-guard] unreachable → not ok", (ok, "refused" in detail), (False, True))
+    with patch("src.prometheus.requests.get") as g:
+        ok, _d = _prom.check_data_access("http://prom-off:9090", query="")
+    _check("[tenant-guard] empty sanity query disables the check (no request)",
+           (ok, g.call_count), (True, 0))
+
+    def _conn(buildinfo_ok=True, result=None):
+        def _g(url, params=None, timeout=None, **kw):
+            if "/status/buildinfo" in url:
+                return _resp(payload={"data": {"version": "2.50"}})
+            return _resp(result if result is not None else [])
+        return _g
+    with patch("src.prometheus.requests.get", side_effect=_conn()):
+        st = _prom.check_connectivity("http://prom-conn:9090")
+    _check("[tenant-guard] check-prometheus: buildinfo OK but empty data → not OK",
+           st.startswith("OK"), False)
+    with patch("src.prometheus.requests.get", side_effect=_conn(result=[{"value": [0, "3"]}])):
+        st = _prom.check_connectivity("http://prom-conn:9090")
+    _check("[tenant-guard] check-prometheus: data present → OK", st.startswith("OK"), True)
+
+    import main as _main
+    cfg = _base_config()
+    cfg.prometheus_url = "http://prom-pf:9090"
+    with patch("src.prometheus.requests.get", return_value=_resp([])):
+        _check("[tenant-guard] sync preflight returns 1 on empty data", _main._prometheus_preflight(cfg), 1)
+    with patch("src.prometheus.requests.get", return_value=_resp([{"value": [0, "9"]}])):
+        _check("[tenant-guard] sync preflight returns 0 with data", _main._prometheus_preflight(cfg), 0)
+    import inspect as _inspect
+    _check("[tenant-guard] cmd_sync runs the preflight",
+           "_prometheus_preflight(" in _inspect.getsource(_main.cmd_sync), True)
+
+    # ── config: map + env (Secret-sourced) ───────────────────────────────
+    def _load(cm: str, env: dict) -> "_Config":
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write("config:\n  prometheusUrl: http://p:9090\n" + cm)
+            path = f.name
+        try:
+            with patch.dict(os.environ, env, clear=False):
+                return _Config.from_file(path)
+        finally:
+            os.unlink(path)
+
+    for k in ("PROMETHEUS_HEADERS", "PROMETHEUS_BEARER_TOKEN",
+              "PROMETHEUS_BASIC_AUTH_USERNAME", "PROMETHEUS_BASIC_AUTH_PASSWORD"):
+        os.environ.pop(k, None)
+    cfg = _load("  prometheusHeaders:\n    X-Scope-OrgID: acme\n", {})
+    _check("[config] prometheusHeaders map parsed", cfg.prometheus_headers, {"X-Scope-OrgID": "acme"})
+    _check("[config] sanity query defaults to count(up)", cfg.prometheus_sanity_query, "count(up)")
+    cfg = _load("  prometheusHeaders:\n    X-Scope-OrgID: acme\n",
+                {"PROMETHEUS_HEADERS": _json.dumps({"x-scope-orgid": "globex", "X-Api-Key": "k"}),
+                 "PROMETHEUS_BEARER_TOKEN": "tok"})
+    _check("[config] env (Secret) headers override the ConfigMap ones case-insensitively",
+           {k.lower(): v for k, v in cfg.prometheus_headers.items()},
+           {"x-scope-orgid": "globex", "x-api-key": "k"})
+    _check("[config] bearer token read from env", cfg.prometheus_bearer_token, "tok")
+    cfg = _load("  prometheusSanityQuery: ''\n", {})
+    _check("[config] empty prometheusSanityQuery honoured (guard off)", cfg.prometheus_sanity_query, "")
+    cfg = _load("", {"PROMETHEUS_HEADERS": "{not json"})
+    _check("[config] malformed PROMETHEUS_HEADERS → recorded, no crash", bool(cfg.prometheus_auth_errors), True)
+
+    def _exit(cfg):
+        try:
+            cfg.validate()
+            return None
+        except SystemExit as exc:
+            return exc.code
+
+    base = _base_config()
+    base.prometheus_url = "http://p:9090"
+    base.create_mr = False
+    base.git_token = "t"
+    base.cr_writeback = CrWritebackConfig(repo_url="https://x", path="overrides")
+    _check("[validate] plain header ok", (setattr(base, "prometheus_headers", {"X-Scope-OrgID": "acme"}), _exit(base))[1], None)
+    base.prometheus_headers = {"Bad Name": "x"}
+    _check("[validate] invalid header name rejected", _exit(base), 2)
+    base.prometheus_headers = {"X-A": "a\r\nInjected: 1"}
+    _check("[validate] CR/LF in header value rejected", _exit(base), 2)
+    base.prometheus_headers = {"Authorization": "Bearer x"}
+    base.prometheus_bearer_token = "tok"
+    _check("[validate] Authorization header + bearer token is ambiguous", _exit(base), 2)
+    base.prometheus_headers = {}
+    base.prometheus_basic_username = "u"
+    base.prometheus_basic_password = "p"
+    _check("[validate] bearer + basic together rejected", _exit(base), 2)
+    base.prometheus_bearer_token = ""
+    base.prometheus_basic_username = ""
+    _check("[validate] basic password without username rejected", _exit(base), 2)
+    base.prometheus_basic_password = ""
+    base.prometheus_auth_errors = ["boom"]
+    _check("[validate] recorded parse error surfaces as exit(2)", _exit(base), 2)
+
+    # ── chart: Secret-backed credentials, plain tenant header ────────────
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable")
+        _prom.configure_request_auth()
+        return
+
+    def _cj(*sets):
+        cmd = [helm, "template", "kru", chart_dir,
+               "--set", "config.prometheusUrl=http://p:9090",
+               "--set", "config.writebackMode=direct",
+               "--show-only", "templates/cronjob.yaml"]
+        for kv in sets:
+            cmd += ["--set", kv]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    rc, out = _cj()
+    _check("[chart] default render ok, no PROMETHEUS_* env", (rc, "PROMETHEUS_" in out), (0, False))
+    rc, out = _cj("prometheus.existingSecret=prom-creds", "prometheus.bearerTokenKey=token",
+                  "prometheus.headersKey=headers")
+    _check("[chart] bearer token rendered as secretKeyRef",
+           "name: PROMETHEUS_BEARER_TOKEN" in out and "name: prom-creds" in out and "key: token" in out, True)
+    _check("[chart] headers JSON rendered as secretKeyRef",
+           "name: PROMETHEUS_HEADERS" in out and "key: headers" in out, True)
+    rc, out = _cj("prometheus.existingSecret=prom-creds", "prometheus.basicAuthUsernameKey=user",
+                  "prometheus.basicAuthPasswordKey=pass")
+    _check("[chart] basic auth username + password rendered as secretKeyRefs",
+           "name: PROMETHEUS_BASIC_AUTH_USERNAME" in out and "name: PROMETHEUS_BASIC_AUTH_PASSWORD" in out, True)
+    rc, _o = _cj("prometheus.bearerTokenKey=token")
+    _check("[chart] credential key without existingSecret fails the render", rc != 0, True)
+    rc, _o = _cj("prometheus.existingSecret=s", "prometheus.bearerTokenKey=t",
+                 "prometheus.basicAuthUsernameKey=u", "prometheus.basicAuthPasswordKey=p")
+    _check("[chart] bearer + basic together fails the render", rc != 0, True)
+    rc, _o = _cj("prometheus.existingSecret=s", "prometheus.basicAuthUsernameKey=u")
+    _check("[chart] basic username without password key fails the render", rc != 0, True)
+    r = subprocess.run([helm, "template", "kru", chart_dir,
+                        "--set", "config.prometheusUrl=http://p:9090", "--set", "config.writebackMode=direct",
+                        "--set", "config.prometheusHeaders.X-Scope-OrgID=acme",
+                        "--show-only", "templates/configmap.yaml"], capture_output=True, text=True)
+    _check("[chart] plain tenant header lands in the ConfigMap",
+           "prometheusHeaders:" in r.stdout and "X-Scope-OrgID: acme" in r.stdout, True)
+    _check("[chart] no credential value ever lands in the ConfigMap",
+           "PROMETHEUS_BEARER_TOKEN" in r.stdout, False)
+    _prom.configure_request_auth()
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -13208,6 +13451,7 @@ def main() -> int:
     section_restart_query_retry()
     section_direct_delete_paths()
     section_gitops_unreadable_live_state()
+    section_prometheus_auth_headers()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

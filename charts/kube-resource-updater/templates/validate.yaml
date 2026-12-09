@@ -312,3 +312,23 @@ syntactically; runtime `Config.validate` rejects them; we mirror here.
     {{- end }}
   {{- end }}
 {{- end }}
+
+{{- /*
+Prometheus credentials come from an existing Secret only. A *Key without the
+Secret name would render a secretKeyRef pointing nowhere; bearer + basic is
+ambiguous; a basic-auth username needs its password.
+*/}}
+{{- with .Values.prometheus }}
+{{- if and (or .bearerTokenKey .basicAuthUsernameKey .basicAuthPasswordKey .headersKey) (not .existingSecret) }}
+{{- fail "prometheus.*Key is set but prometheus.existingSecret is empty — credentials are read from an existing Secret only; set prometheus.existingSecret." }}
+{{- end }}
+{{- if and .bearerTokenKey (or .basicAuthUsernameKey .basicAuthPasswordKey) }}
+{{- fail "prometheus.bearerTokenKey and prometheus.basicAuth*Key are both set — pick one auth scheme." }}
+{{- end }}
+{{- if and (.basicAuthUsernameKey) (not .basicAuthPasswordKey) }}
+{{- fail "prometheus.basicAuthUsernameKey is set without prometheus.basicAuthPasswordKey — basic auth needs both." }}
+{{- end }}
+{{- if and (.basicAuthPasswordKey) (not .basicAuthUsernameKey) }}
+{{- fail "prometheus.basicAuthPasswordKey is set without prometheus.basicAuthUsernameKey — basic auth needs both." }}
+{{- end }}
+{{- end }}

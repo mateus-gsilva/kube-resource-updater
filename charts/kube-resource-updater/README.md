@@ -185,6 +185,8 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`. Every
 | `config.crWriteback.branch` | Branch within crWriteback.repoUrl (defaults to "main") | `main` |
 | `config.crWriteback.path` | In-repo directory where files land (REQUIRED in gitops mode) | `""` |
 | `config.prometheusUrl` | Prometheus URL (REQUIRED when cronjob.enabled) | `""` |
+| `config.prometheusHeaders` | Plain (non-secret) HTTP headers sent with every Prometheus request, e.g. X-Scope-OrgID | `{}` |
+| `config.prometheusSanityQuery` | PromQL that must return at least one series before a sync runs ("" disables the check) | `count(up)` |
 | `config.gitlabUsername` | DEPRECATED — use git.username instead. Kept as a config-file alias so existing ConfigMaps that carry `gitlabUsername:` continue to work without operator action. The Python side reads git.username first, falls back to gitlabUsername. | `""` |
 | `config.mr.assignees` | Comma-separated GitLab usernames to assign on MR open | `""` |
 | `config.mr.reviewers` | Comma-separated GitLab usernames to add as reviewers | `""` |
@@ -202,6 +204,16 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`. Every
 | `git.existingSecretKey` | Key within git.existingSecret that holds the token. | `token` |
 | `git.apiUrl` | Optional API base URL override for GitHub Enterprise Server or self-hosted GitLab. When empty, the provider factory derives the URL from the repoUrl host. Examples: "https://ghe.mycompany.com/api/v3" (GitHub Enterprise), "https://gitlab.mycompany.com" (self-hosted GitLab). | `""` |
 | `git.username` | Git HTTP username for token-based auth. Only needed when the token is a user-generated PAT that requires a username prefix (GitLab user PATs). Pipeline/project tokens and GitHub tokens do NOT need a username — they authenticate on the token alone. | `oauth2` |
+
+### Prometheus credentials
+
+| Name | Description | Value |
+| ---- | ----------- | ----- |
+| `prometheus.existingSecret` | Existing Secret holding the Prometheus credentials (required when any *Key below is set) | `""` |
+| `prometheus.bearerTokenKey` | Key in the Secret holding a bearer token (sent as `Authorization: Bearer <token>`) | `""` |
+| `prometheus.basicAuthUsernameKey` | Key in the Secret holding a basic-auth username | `""` |
+| `prometheus.basicAuthPasswordKey` | Key in the Secret holding the basic-auth password (required with basicAuthUsernameKey) | `""` |
+| `prometheus.headersKey` | Key in the Secret holding a JSON object of extra headers with secret values, e.g. {"X-Api-Key": "..."}; merged over config.prometheusHeaders | `""` |
 
 ### GitLab credentials (DEPRECATED — use git: above for new installations)
 

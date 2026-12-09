@@ -36,7 +36,7 @@ from src.config import Config
 from src.discovery import list_enabled_namespaces
 from src.k8s import load_config
 from src.overrides import is_workload_skipped, resolve_for_workload, resolve_skip_containers
-from src.prometheus import check_connectivity
+from src.prometheus import check_connectivity, check_data_access, configure_request_auth
 from src.workload import WorkloadRecommendation, list_workloads
 from src.writeback import log_git_credentials_state
 from src.writeback_webhook import GitPushError, write_back_webhook_all
@@ -93,6 +93,39 @@ def _resolve_prometheus_url(cfg: Config) -> str:
         _log.info("[prometheus] using %s", cfg.prometheus_url,
                   extra={"prometheus_url": cfg.prometheus_url})
     return cfg.prometheus_url
+
+
+def _configure_prometheus_access(cfg: Config) -> None:
+    """Apply the configured Prometheus headers/auth to every Prometheus call.
+
+    Logs header NAMES and the auth scheme only — never a value.
+    """
+    configure_request_auth(
+        headers=cfg.prometheus_headers,
+        bearer_token=cfg.prometheus_bearer_token,
+        basic_username=cfg.prometheus_basic_username,
+        basic_password=cfg.prometheus_basic_password,
+    )
+    auth = ("bearer" if cfg.prometheus_bearer_token
+            else "basic" if cfg.prometheus_basic_username else "none")
+    if cfg.prometheus_headers or auth != "none":
+        _log.info("[prometheus] request headers: %s; auth: %s",
+                  ", ".join(sorted(cfg.prometheus_headers)) or "none", auth)
+
+
+def _prometheus_preflight(cfg: Config) -> int:
+    """Fail loudly when the Prometheus URL answers but holds no data for us.
+
+    A wrong or missing multi-tenant header yields HTTP 200 with an empty
+    result, which the per-container queries would silently treat as "no
+    history". 0 = go, 1 = abort the sync (nothing is written).
+    """
+    ok, detail = check_data_access(cfg.prometheus_url, cfg.prometheus_sanity_query)
+    if ok:
+        return 0
+    _log.error("[prometheus] data-access check failed for %s: %s — aborting the sync before "
+               "anything is written", cfg.prometheus_url, detail)
+    return 1
 
 
 def _log_global_config(cfg: Config) -> None:
@@ -181,7 +214,8 @@ def cmd_check_prometheus(_args: argparse.Namespace) -> int:
         _log.warning("No Prometheus URL configured (set config.prometheusUrl in chart values).")
         return 1
     _resolve_prometheus_url(cfg)
-    status = check_connectivity(cfg.prometheus_url)
+    _configure_prometheus_access(cfg)
+    status = check_connectivity(cfg.prometheus_url, cfg.prometheus_sanity_query)
     level = _log.info if status.startswith("OK") else _log.warning
     level("[check] %s: %s", cfg.prometheus_url, status)
     return 0 if status.startswith("OK") else 1
@@ -227,6 +261,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     # already be set in cfg (Config.validate enforces this at startup; the
     # chart's validate.yaml mirrors the check at helm-install time).
     _resolve_prometheus_url(cfg)
+    _configure_prometheus_access(cfg)
 
     # Three explicit phases — `phase_ctx` sets the JSON `phase` field on every
     # record emitted inside the block. The text-mode banner (a colored
@@ -351,6 +386,10 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
     with _log_module.phase_ctx("recommend"):
         _log_module.log_phase_banner(_log, "recommend")
+        # Prove the Prometheus URL + credentials can read data BEFORE any
+        # recommendation or write-back work (empty-tenant guard).
+        if _prometheus_preflight(cfg):
+            return 1
         # 4. OOM-aware. When enabled, fetch the live state
         # (annotations from existing CRs) AND scan pods for fresh OOM events.
         # Per-workload eligibility resolves through the same hierarchy as the
