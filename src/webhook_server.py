@@ -34,6 +34,7 @@ from src import telemetry as _telemetry
 from src.overrides import is_workload_skipped
 from src.namespaces import NamespacePolicy
 from src.webhook_cache import NamespaceCache, ResourceOverrideCache
+from src.webhook_hpa import build_hpa_patches
 from src.webhook_patch import build_patches, patches_to_jsonpatch, patched_containers_per_cr
 from src.webhook_rollout import RolloutTrigger
 from src.webhook_status import StatusUpdater
@@ -66,6 +67,9 @@ class _Metrics:
         # ValidatingWebhookConfiguration).
         self.validations_total = 0
         self.validations_rejected = 0
+        # Autoscaler admission (webhook.hpa.enabled).
+        self.hpa_admissions_total = 0
+        self.hpa_admissions_patched = 0
 
     def render(self) -> str:
         return (
@@ -96,6 +100,12 @@ class _Metrics:
             "# HELP resource_updater_webhook_validations_rejected_total ResourceOverride validations that returned Allowed=false (selector/container overlap).\n"
             "# TYPE resource_updater_webhook_validations_rejected_total counter\n"
             f"resource_updater_webhook_validations_rejected_total {self.validations_rejected}\n"
+            "# HELP resource_updater_webhook_hpa_admissions_total Autoscaler (HPA / adapter object) admission requests received.\n"
+            "# TYPE resource_updater_webhook_hpa_admissions_total counter\n"
+            f"resource_updater_webhook_hpa_admissions_total {self.hpa_admissions_total}\n"
+            "# HELP resource_updater_webhook_hpa_admissions_patched_total Autoscaler admissions where a target was rewritten.\n"
+            "# TYPE resource_updater_webhook_hpa_admissions_patched_total counter\n"
+            f"resource_updater_webhook_hpa_admissions_patched_total {self.hpa_admissions_patched}\n"
         )
 
 
@@ -335,6 +345,61 @@ def _make_mutate_handler(
     return mutate
 
 
+def _make_mutate_hpa_handler(
+    cr_cache: ResourceOverrideCache,
+    ns_cache: NamespaceCache,
+    metrics: _Metrics,
+    enabled: bool,
+):
+    """AdmissionReview handler for HorizontalPodAutoscaler (and scaler-adapter
+    object) CREATE and UPDATE: rewrites the target utilization from the CR whose
+    `spec.hpa.ref` names the object (matched by namespace + kind + name).
+
+    Opt-in (`webhook.hpa.enabled`): with it off the handler admits everything
+    untouched without consulting the CR cache. Same fail-open contract as the
+    pod handler — every outcome is `allowed: true`.
+    """
+    async def mutate(request: web.Request) -> web.Response:
+        metrics.hpa_admissions_total += 1
+        try:
+            review = await request.json()
+        except Exception:
+            metrics.admission_errors += 1
+            return web.json_response(_error_response("", "invalid AdmissionReview JSON"))
+        req = review.get("request") or {}
+        uid = req.get("uid", "")
+        if not enabled:
+            return web.json_response(_allow_response(uid))
+        obj = req.get("object") or {}
+        meta = obj.get("metadata") or {}
+        namespace = meta.get("namespace") or req.get("namespace") or ""
+        if not (cr_cache.ready() and ns_cache.ready()):
+            metrics.admissions_skipped_cache_unready += 1
+            return web.json_response(_allow_response(uid))
+        if not ns_cache.is_enabled(namespace):
+            return web.json_response(_allow_response(uid))
+        if is_workload_skipped(meta.get("annotations") or {}):
+            return web.json_response(_allow_response(uid))
+        # An HPA a scaler generated is owned by that scaler's object, which is
+        # what the CR names (via its adapter); the owner would undo a patch.
+        if meta.get("ownerReferences"):
+            return web.json_response(_allow_response(uid))
+        try:
+            override = cr_cache.lookup_hpa(namespace, obj.get("kind", ""), meta.get("name", ""))
+            ops = build_hpa_patches(obj, override, f"{namespace}/{meta.get('name', '')}") \
+                if override is not None else []
+        except Exception as exc:
+            _log.exception("hpa patch build failed for %s in %s", meta.get("name"), namespace)
+            metrics.admission_errors += 1
+            return web.json_response(_error_response(uid, f"hpa patch build failed: {exc}"))
+        if not ops:
+            return web.json_response(_allow_response(uid))
+        metrics.hpa_admissions_patched += 1
+        return web.json_response(_allow_response(uid, patches_to_jsonpatch(ops)))
+
+    return mutate
+
+
 def _make_validate_handler(cr_cache: ResourceOverrideCache, metrics: _Metrics):
     """AdmissionReview handler for ResourceOverride CREATE/UPDATE.
 
@@ -472,6 +537,7 @@ def run(
     dry_run: bool = False,
     cert_reloader=None,
     cert_expiry_fn=None,
+    hpa_enabled: bool = False,
 ) -> None:
     """Start the webhook server. Blocks until SIGTERM/SIGINT.
 
@@ -554,6 +620,15 @@ def run(
         "/mutate-pod",
         _make_mutate_handler(cr_cache, ns_cache, metrics, status_updater),
     )
+    # Autoscaler target mutation. The route always exists; with
+    # `hpa_enabled` off (webhook.hpa.enabled) it admits without touching
+    # anything, and the chart does not register it with the apiserver at all.
+    admission_app.router.add_post(
+        "/mutate-hpa",
+        _make_mutate_hpa_handler(cr_cache, ns_cache, metrics, hpa_enabled),
+    )
+    _log.info("[hpa] autoscaler target mutation %s (webhook.hpa.enabled=%s)",
+              "enabled" if hpa_enabled else "disabled", str(hpa_enabled).lower())
     # Validating endpoint shares the TLS server with the mutating one —
     # same cert, same Service, different path. The chart's
     # ValidatingWebhookConfiguration (gated on webhook.validating.enabled)

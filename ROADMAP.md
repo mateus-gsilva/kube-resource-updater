@@ -28,12 +28,6 @@ None open.
 | 🔴 | **CPU-throttle-aware bump (mirrors OOM-aware)** — driven by `container_cpu_cfs_throttled_seconds_total / container_cpu_cfs_periods_total`. Bump path `new_limit = current_limit × cpuBumpFactor` (default 1.25), per-container sticky floors and history annotations mirroring the OOM design. Open design questions: continuous-signal trap semantics (OOM is binary, throttling isn't), false positives on bursty batch workloads, latency expectations, interaction with the multiplier-based limit. |
 | 🟡 | **Limit policy for other resources** — `limitPolicy` manages `cpu` and `memory` limits only; other keys in a template's `limits` (e.g. `ephemeral-storage`) are dropped whenever a CR emits any limit, because the webhook replaces the whole `limits` sub-tree. A per-key merge in the webhook would let a kept limit stay un-pinned. |
 
-### Observability
-
-| | Item |
-|---|---|
-| 🟡 | **MR description: HPA hint** — when a request changes on a workload with an HPA, note how the target % shifts. |
-
 ### Write-back modes
 
 | | Item |
@@ -46,6 +40,14 @@ None open.
 | | Item |
 |---|---|
 | 🟡 | **caBundle from the mounted Secret** — in `webhook.tls.mode: existingSecret` the CA is a chart value, so an issuer CA rotation is a chart upgrade. Reading `ca.crt` from the mounted Secret and patching the webhook configurations would remove that step, at the cost of giving the webhook patch rights it deliberately lacks today. |
+
+### Autoscaling
+
+| | Item |
+|---|---|
+| 🟡 | **Re-admit an autoscaler when its CR changes** — the webhook applies `spec.hpa` when the HPA is created or updated, so a CR change alone does not reach it until the next write (a GitOps sync, `kubectl apply`, or a manual `annotate`). A touch from the webhook on CR change would close the gap, mirroring `autoRollout` for pods. |
+| 🟡 | **More scaler adapters** — the adapter interface (`src/hpa_adapters.py`) is in place with one implementation; others that generate an HPA from their own object can be added the same way. |
+| 🟡 | **Apply a target only after the rollout of the new requests completes** — between an autoscaler change and the pod restart the scale point is off by the old/new request ratio; documented, not closed. |
 
 ### Workload coverage
 

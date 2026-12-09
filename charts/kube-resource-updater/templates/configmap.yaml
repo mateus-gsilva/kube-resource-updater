@@ -51,6 +51,8 @@ data:
       includeNamespaces / defaultEnabled.
       */}}
       releaseNamespace: {{ .Release.Namespace | quote }}
+      {{/* HPA-aware: only changes the wording of the sync's logs / MR text. */}}
+      hpaWebhookEnabled: {{ and .Values.webhook.enabled .Values.webhook.hpa.enabled | ternary "true" "false" }}
       {{- $gitApiUrl := .Values.git.apiUrl | default "" }}
       {{- if $gitApiUrl }}
       gitApiUrl: {{ $gitApiUrl | quote }}

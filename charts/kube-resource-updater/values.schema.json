@@ -113,6 +113,14 @@
         "cpuLimitPolicy": { "type": "string", "enum": ["", "compute", "raiseLimitsIfNeeded", "keepLimits"] },
         "memoryLimitPolicy": { "type": "string", "enum": ["", "compute", "raiseLimitsIfNeeded", "keepLimits"] },
         "limitRaiseRatio": { "type": ["string", "number"] },
+        "hpaMode": { "type": "string", "enum": ["adjust", "preserve", "preserveUnlessUnderProvisioned", "ignore"] },
+        "hpaTargetMin": { "type": ["string", "number"] },
+        "hpaTargetMax": { "type": ["string", "number"] },
+        "hpaSkipScaledResources": { "type": ["boolean", "string"] },
+        "hpaScalePointHeadroom": { "type": ["string", "number"] },
+        "hpaTargetDeadband": { "type": ["string", "number"] },
+        "hpaAnchorRetentionHours": { "type": ["string", "number"] },
+        "hpaAdapters": { "type": ["array", "string"], "items": { "type": "string" } },
         "oomDetectionEnabled": { "type": ["boolean", "string"] },
         "oomBumpFactor": { "type": ["string", "number"] },
         "oomFloorEnabled": { "type": ["boolean", "string"] },
@@ -201,7 +209,8 @@
     "rbac": {
       "type": "object",
       "properties": {
-        "create": { "type": "boolean" }
+        "create": { "type": "boolean" },
+        "autoscalerRead": { "type": "boolean" }
       }
     },
 
@@ -311,6 +320,12 @@
         "namespaceSelector": { "type": "object" },
         "objectSelector": { "type": "object" },
         "validating": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" }
+          }
+        },
+        "hpa": {
           "type": "object",
           "properties": {
             "enabled": { "type": "boolean" }

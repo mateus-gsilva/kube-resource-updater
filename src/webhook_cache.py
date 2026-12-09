@@ -80,12 +80,29 @@ class ContainerOverride:
 
 
 @dataclass(frozen=True)
+class HpaMetricOverride:
+    """One target utilization the CR wants an autoscaler metric to carry."""
+    resource: str                  # "cpu" | "memory"
+    average_utilization: int       # percent
+    container: str | None = None   # set for container-scoped metrics
+
+
+@dataclass(frozen=True)
+class HpaOverride:
+    """The CR's `spec.hpa`: which autoscaler, and the targets to apply to it."""
+    kind: str                      # HorizontalPodAutoscaler or a scaler adapter's kind
+    name: str
+    metrics: tuple[HpaMetricOverride, ...]
+
+
+@dataclass(frozen=True)
 class ResourceOverride:
     """Snapshot of a single ResourceOverride CR. Immutable; cache replaces on update."""
     namespace: str
     name: str
     selector_match_labels: dict[str, str]
     containers: tuple[ContainerOverride, ...]
+    hpa: HpaOverride | None = None
 
     def matches(self, pod_labels: dict[str, str]) -> bool:
         """True iff the pod's labels satisfy every key/value in the selector.
@@ -192,6 +209,19 @@ class ResourceOverrideCache:
             if ns_idx is None:
                 return []
             return [ro for ro in ns_idx.overrides.values() if ro.matches(pod_labels)]
+
+    def lookup_hpa(self, namespace: str, kind: str, name: str) -> HpaOverride | None:
+        """The `spec.hpa` of the CR in `namespace` that refers to the
+        autoscaler `kind`/`name`, or None. Matching is by namespace + ref —
+        an autoscaler carries no pod labels to select on."""
+        with self._lock:
+            ns_idx = self._index.get(namespace)
+            if ns_idx is None:
+                return None
+            for ro in ns_idx.overrides.values():
+                if ro.hpa is not None and ro.hpa.kind == kind and ro.hpa.name == name:
+                    return ro.hpa
+        return None
 
     # ------------------------------------------------------------------ #
     # Watch loop                                                           #
@@ -441,7 +471,39 @@ def _parse(raw: dict) -> ResourceOverride | None:
         name=name,
         selector_match_labels=dict(selector),
         containers=containers,
+        hpa=_parse_hpa(namespace, name, spec.get("hpa")),
     )
+
+
+def _parse_hpa(namespace: str, name: str, raw) -> HpaOverride | None:
+    """Parse `spec.hpa` defensively: a malformed section is dropped (with a
+    warning), never allowed to take the CR's container patching down."""
+    if not raw:
+        return None
+    where = f"resource-override {namespace}/{name} spec.hpa"
+    if not isinstance(raw, dict):
+        _log.warning("%s is not an object — ignoring", where)
+        return None
+    from src.hpa_adapters import ref_kinds
+    ref = raw.get("ref") or {}
+    kind, ref_name = ref.get("kind"), ref.get("name")
+    if kind not in ref_kinds() or not ref_name:
+        _log.warning("%s.ref needs kind (one of %s) and name — ignoring spec.hpa",
+                     where, ", ".join(ref_kinds()))
+        return None
+    metrics: list[HpaMetricOverride] = []
+    for entry in raw.get("metrics") or []:
+        entry = entry if isinstance(entry, dict) else {}
+        value = entry.get("averageUtilization")
+        if (entry.get("resource") not in ("cpu", "memory") or isinstance(value, bool)
+                or not isinstance(value, int) or value < 1):
+            _log.warning("%s.metrics entry %r is not {resource: cpu|memory, "
+                         "averageUtilization: <positive int>} — dropped", where, entry)
+            continue
+        metrics.append(HpaMetricOverride(entry["resource"], value, entry.get("container") or None))
+    if not metrics:
+        return None
+    return HpaOverride(kind=kind, name=str(ref_name), metrics=tuple(metrics))
 
 
 def _parse_container(c: dict) -> ContainerOverride:

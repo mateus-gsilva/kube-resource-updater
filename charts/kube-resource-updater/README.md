@@ -186,6 +186,15 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `config.cpuLimitPolicy` | Per-resource override of limitPolicy for cpu ("" inherits) | `""` |
 | `config.memoryLimitPolicy` | Per-resource override of limitPolicy for memory ("" inherits) | `""` |
 | `config.limitRaiseRatio` | raiseLimitsIfNeeded: the raised limit is request x N (1.0 = the request itself; range 1.0-10.0) | `1.0` |
+| `config.hpaMode` | How to treat an autoscaler on a Utilization target: ignore, adjust, preserve or preserveUnlessUnderProvisioned. `ignore` changes nothing on upgrade and renders no autoscaler RBAC | `ignore` |
+| `config.hpaTargetMin` | Lowest target (percent) the tool will write to an autoscaler | `50` |
+| `config.hpaTargetMax` | Highest target (percent) the tool will write to an autoscaler | `90` |
+| `config.hpaSkipScaledResources` | Never rightsize the resources an autoscaler scales on | `false` |
+| `config.hpaScalePointHeadroom` | Fraction above observed usage the scale point must keep when the needed target is out of bounds | `0.2` |
+| `config.hpaTargetDeadband` | A recomputed target within this many points of the one in effect is not written (0 = always follow) | `2` |
+| `rbac.autoscalerRead` | Grant the sync read access to autoscalers under a global hpaMode ignore (per-workload opt-in by annotation) | `false` |
+| `config.hpaAnchorRetentionHours` | Hours the scale-point anchor is kept without its autoscaler (0 = no grace) | `168` |
+| `config.hpaAdapters` | Scaler adapter ids to look for besides plain HPAs (e.g. `[keda]`); each enabled id adds a read grant and, with `webhook.hpa.enabled`, a webhook rule | `[]` |
 | `config.oomDetectionEnabled` | Detect OOMKilled and bump memory at sync time | `true` |
 | `config.oomBumpFactor` | Multiplier on the limit at OOM time (1.5 = +50% headroom). Bumped value also stamped as the CR's `oom-floor` annotation. | `1.5` |
 | `config.oomFloorEnabled` | Make OOM bumps sticky via `oom-floor.<container>` annotation | `true` |
@@ -348,6 +357,7 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `webhook.tls.reloadIntervalSeconds` | existingSecret mode: how often the webhook checks the mounted cert for rotation | `30` |
 | `webhook.caBundle` | Legacy; only honoured in tls.mode "self" (default empty → the in-process reconciler owns the field, which also overwrites any value set here). For an externally managed cert use webhook.tls.mode=existingSecret + webhook.tls.caBundle. | `""` |
 | `webhook.validating.enabled` | Reject CR creates/updates whose selector + container set overlaps an existing CR in the same namespace. | `true` |
+| `webhook.hpa.enabled` | Mutate autoscaler targets at admission from ResourceOverride `spec.hpa` (separate webhook entry, `failurePolicy: Ignore`). GitOps engines see drift on `spec.metrics`: see docs/reference.md | `false` |
 | `webhook.autoRollout.enabled` | Cluster-wide default for the auto-rollout hierarchy. Per-workload / per-namespace annotations override this. | `false` |
 | `webhook.autoRollout.debounceSeconds` | How long to wait after the last CR change before patching the workload's PodTemplate. | `30` |
 | `webhook.autoRollout.maxConcurrent` | Max workload rollouts in progress at once (0 = unlimited) | `1` |

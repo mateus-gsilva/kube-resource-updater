@@ -176,6 +176,7 @@ def _log_global_config(cfg: Config) -> None:
     if cfg.grow_only:     flags.append("growOnly=true")
     if cfg.shrink_only:   flags.append("shrinkOnly=true")
     if cfg.dry_run:       flags.append("dryRun=true")
+    if rc.hpa_mode != "ignore": flags.append(f"hpaMode={rc.hpa_mode}")
     if cfg.is_direct:     flags.append("writebackMode=direct")
     elif not cfg.create_mr: flags.append("createMr=false")
     if rc.round_values:   flags.append("roundValues=true")
@@ -234,6 +235,11 @@ def _log_effective_overrides(rec: WorkloadRecommendation, eff: Config, base: Con
         ("cpuLimitPolicy",   rc.effective_cpu_limit_policy,    brc.effective_cpu_limit_policy,    str),
         ("memoryLimitPolicy", rc.effective_memory_limit_policy, brc.effective_memory_limit_policy, str),
         ("limitRaiseRatio",  rc.limit_raise_ratio,        brc.limit_raise_ratio,       lambda v: f"{v:g}x"),
+        ("hpaMode",          rc.hpa_mode,                 brc.hpa_mode,                str),
+        ("hpaTargetMin",     rc.hpa_target_min,           brc.hpa_target_min,          lambda v: f"{v}%"),
+        ("hpaTargetMax",     rc.hpa_target_max,           brc.hpa_target_max,          lambda v: f"{v}%"),
+        ("hpaSkipScaled",    rc.hpa_skip_scaled_resources, brc.hpa_skip_scaled_resources, str),
+        ("hpaHeadroom",      rc.hpa_scale_point_headroom, brc.hpa_scale_point_headroom, lambda v: f"{v:g}"),
     ]:
         if val != dval:
             parts.append(f"{name}={fmt(val)}")
@@ -556,6 +562,15 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         for _ns in sorted(live_state_failed):
             _runstats.namespace_issue(_ns, "live_state_unreadable")
 
+        # One pod listing, shared by OOM detection and the HPA-aware step
+        # (which reads a running pod's requests, injected containers included).
+        from src.writeback_webhook import list_pods
+        hpa_wanted = any(eff.resource.hpa_mode != "ignore" for _, eff in pairs)
+        core_v1 = client.CoreV1Api()
+        pods_by_ns: dict | None = None
+        if cfg.resource.oom_detection_enabled or hpa_wanted:
+            pods_by_ns, _pods_failed = list_pods(core_v1, opt_in_namespaces)
+
         if cfg.resource.oom_detection_enabled:
             from src.writeback_webhook import detect_oom_events
             # Build the per-workload eligibility map upfront. Only workloads
@@ -569,9 +584,9 @@ def _cmd_sync(args: argparse.Namespace) -> int:
 
             # Detection: scan pods. Limit to workloads we actually process
             # (filters out non-Deployment/StatefulSet/DaemonSet pods).
-            core_v1 = client.CoreV1Api()
             workload_keys = {(rec.namespace, rec.target_name) for rec, _ in pairs}
-            oom_events_lookup = detect_oom_events(core_v1, opt_in_namespaces, workload_keys)
+            oom_events_lookup = detect_oom_events(core_v1, opt_in_namespaces, workload_keys,
+                                                  pods_by_ns=pods_by_ns)
             if oom_events_lookup:
                 _log.info(
                     "[oom] detected %d fresh OOM event(s) across %d workload(s); "
@@ -616,6 +631,21 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             _log.warning("[direct] workload discovery incomplete in %s — no orphan deletion "
                          "there this sync", ", ".join(sorted(discovery_failed)))
 
+        # Autoscalers (HPAs, plus any optional scaler adapters) that scale the workloads: the
+        # requests this sync recommends move their scale point. Only
+        # namespaces holding a workload that is not on `hpaMode: ignore` are read.
+        from src.hpa import discover_for_workloads
+        hpa_failed: set[str] = set()
+        hpa_lookup = discover_for_workloads(co_api, pairs, hpa_failed)
+        if hpa_lookup:
+            _log.info("[hpa] %d workload(s) are scaled by an autoscaler",
+                      len(hpa_lookup))
+        pod_requests_lookup = None
+        if hpa_wanted and pods_by_ns is not None:
+            from src.writeback_webhook import build_pod_requests_lookup
+            pod_requests_lookup = build_pod_requests_lookup(
+                pods_by_ns, {(rec.namespace, rec.target_name) for rec, _ in pairs})
+
         provider = None if cfg.is_direct else build_provider(
             repo_url=cfg.cr_writeback.repo_url,
             token=cfg.git_token,
@@ -649,6 +679,9 @@ def _cmd_sync(args: argparse.Namespace) -> int:
                 core_v1_api=client.CoreV1Api() if cfg.is_direct else None,
                 prune_scope=prune_scope,
                 adopt_foreign_crs=cfg.direct_adopt_foreign_crs,
+                hpa_lookup=hpa_lookup,
+                hpa_failed_namespaces=hpa_failed,
+                pod_requests_lookup=pod_requests_lookup,
             )
         except GitPushError as exc:
             _log.error("[push] %s", exc)
@@ -806,6 +839,7 @@ def cmd_webhook(args: argparse.Namespace) -> int:
         auto_rollout_timeout = int(os.environ.get("WEBHOOK_AUTO_ROLLOUT_TIMEOUT_SECONDS", "600"))
     except ValueError:
         auto_rollout_timeout = 600
+    hpa_enabled = os.environ.get("WEBHOOK_HPA_ENABLED", "false").lower() in ("1", "true", "yes")
     run_webhook(
         port=args.port,
         cert_dir=args.cert_dir,
@@ -827,6 +861,7 @@ def cmd_webhook(args: argparse.Namespace) -> int:
         ),
         cert_reloader=reconciler if tls_mode == "existingSecret" else None,
         cert_expiry_fn=reconciler.expiry_seconds,
+        hpa_enabled=hpa_enabled,
     )
     _telemetry.shutdown()
     return 0

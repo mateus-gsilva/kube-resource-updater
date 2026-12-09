@@ -424,3 +424,50 @@ metric label, and the sync's metrics have a `namespace` label.
 {{- end }}
 {{- end }}
 {{- end }}
+
+{{/*
+Optional scaler adapters (src/hpa_adapters.py): id -> the API resource the
+adapter reads (sync RBAC) and the webhook intercepts. Nothing here is on by
+default; `config.hpaAdapters` lists the ids to enable. Add a scaler by adding
+an entry here and an adapter in the code.
+*/}}
+{{- define "kube-resource-updater.hpa.adapters" -}}
+keda:
+  group: keda.sh
+  version: v1alpha1
+  resource: scaledobjects
+{{- end }}
+
+{{/*
+`config.hpaAdapters` as a YAML list of lower-cased ids. Accepts a list or a
+comma-separated string, like the runtime (`config.py` parses both).
+*/}}
+{{- define "kube-resource-updater.hpa.adapterIds" -}}
+{{- $raw := (.Values.config).hpaAdapters | default list -}}
+{{- $ids := list -}}
+{{- if kindIs "string" $raw -}}
+{{- $raw = splitList "," $raw -}}
+{{- end -}}
+{{- range $raw -}}
+{{- $id := . | toString | trim | lower -}}
+{{- if $id -}}
+{{- $ids = append $ids $id -}}
+{{- end -}}
+{{- end -}}
+{{- $ids | toYaml -}}
+{{- end }}
+
+{{/*
+The enabled adapters as a YAML list of {id, group, version, resource}.
+*/}}
+{{- define "kube-resource-updater.hpa.enabledAdapters" -}}
+{{- $table := include "kube-resource-updater.hpa.adapters" . | fromYaml -}}
+{{- $out := list -}}
+{{- range (include "kube-resource-updater.hpa.adapterIds" . | fromYamlArray) -}}
+{{- $spec := get $table . -}}
+{{- if $spec -}}
+{{- $out = append $out (merge (dict "id" .) $spec) -}}
+{{- end -}}
+{{- end -}}
+{{- $out | toYaml -}}
+{{- end }}

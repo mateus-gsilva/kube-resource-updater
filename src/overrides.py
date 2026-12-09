@@ -275,6 +275,36 @@ def _parse_limit_policy(s: str) -> str:
     return val
 
 
+# ── HPA-aware keys (see src/hpa.py) ──────────────────────────────────────
+def _parse_hpa_mode(s: str) -> str:
+    from src.hpa import HPA_MODES, normalize_mode
+    mode = normalize_mode(s)
+    if mode is None:
+        raise ValueError(f"expected one of {', '.join(HPA_MODES)}, got {s!r}")
+    return mode
+
+
+def _parse_hpa_target(s: str) -> int:
+    n = int(s)
+    if not 1 <= n <= 100:
+        raise ValueError(f"expected a percentage between 1 and 100, got {s!r}")
+    return n
+
+
+def _parse_hpa_deadband(s: str) -> int:
+    n = int(s)
+    if n < 0:
+        raise ValueError(f"expected a non-negative number of points, got {s!r}")
+    return n
+
+
+def _parse_hpa_headroom(s: str) -> float:
+    v = float(s)
+    if v < 0:
+        raise ValueError(f"expected a non-negative fraction, got {s!r}")
+    return v
+
+
 # (target, field, parser) per camelCase key. "target" is the dataclass that
 # owns the attribute; "field" is its Python attribute name (snake_case).
 _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
@@ -351,6 +381,15 @@ _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
     "cpuLimitPolicy":        ("resource", "cpu_limit_policy",        _parse_limit_policy),
     "memoryLimitPolicy":     ("resource", "memory_limit_policy",     _parse_limit_policy),
     "limitRaiseRatio":       ("resource", "limit_raise_ratio",       _parse_raise_ratio),
+    # HPA-aware rightsizing — one grouped block, resolved like every other
+    # value-bearing key (helm < namespace < workload).
+    "hpaMode":               ("resource", "hpa_mode",                _parse_hpa_mode),
+    "hpaTargetMin":          ("resource", "hpa_target_min",          _parse_hpa_target),
+    "hpaTargetMax":          ("resource", "hpa_target_max",          _parse_hpa_target),
+    "hpaSkipScaledResources": ("resource", "hpa_skip_scaled_resources", _parse_bool),
+    "hpaScalePointHeadroom": ("resource", "hpa_scale_point_headroom", _parse_hpa_headroom),
+    "hpaTargetDeadband":     ("resource", "hpa_target_deadband",     _parse_hpa_deadband),
+    "hpaAnchorRetentionHours": ("resource", "hpa_anchor_retention_hours", _parse_hpa_headroom),
 }
 
 # Public set of key names callers can introspect (e.g. for a `--list-keys`

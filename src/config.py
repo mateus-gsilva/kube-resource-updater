@@ -59,6 +59,16 @@ def _opt_float(val) -> "float | None":
         return None
 
 
+def _hpa_mode(val) -> str:
+    """Normalise an `hpaMode` value to its canonical spelling.
+
+    An unrecognised value is returned unchanged so `Config.validate()` can
+    reject it with the allowed list instead of the loader guessing.
+    """
+    from src.hpa import normalize_mode
+    return normalize_mode(str(val if val is not None else "ignore")) or str(val)
+
+
 def _int_bound(val, default: int = 0, *, field: str = "") -> int:
     """Convert a ConfigMap value to an int, guarding against YAML bool coercion.
 
@@ -372,6 +382,29 @@ class ResourceConfig:
     def effective_memory_limit_policy(self) -> str:
         return self.memory_limit_policy or self.limit_policy
 
+    # ── HPA-aware rightsizing (see src/hpa.py) ───────────────────────────
+    # How to treat an autoscaler (HPA) that scales the workload on a
+    # `Utilization` target (a percentage of the pod's request): `adjust`
+    # moves the target so the scale point request x target stays
+    # put; `preserve` clamps the request instead; `preserveUnlessUnder-
+    # Provisioned` is `preserve` except it lets requests grow when the HPA is
+    # saturated at maxReplicas; `ignore` rightsizes as if no HPA existed.
+    hpa_mode: str = "ignore"
+    # Bounds (percent) for a target the tool is willing to write.
+    hpa_target_min: int = 50
+    hpa_target_max: int = 90
+    # Never touch the requests of the resources an HPA scales on.
+    hpa_skip_scaled_resources: bool = False
+    # When the needed target is out of bounds, the scale point may drop only
+    # while it stays at least this fraction above observed usage.
+    hpa_scale_point_headroom: float = 0.2
+    # A recomputed target within this many points of the one in effect is not
+    # written (the scale point is anchored, so skipping never accumulates).
+    hpa_target_deadband: int = 2
+    # How long the scale-point anchor outlives the autoscaler it came from
+    # (absent, no cpu/memory metric, or hpaMode ignore). 0 = no grace.
+    hpa_anchor_retention_hours: float = 168.0
+
     @property
     def effective_cpu_request_margin(self) -> float:
         return self.cpu_request_margin if self.cpu_request_margin is not None else self.margin_fraction
@@ -465,6 +498,14 @@ class ResourceConfig:
             cpu_limit_policy=_limit_policy(d.get("cpuLimitPolicy"), default=None),
             memory_limit_policy=_limit_policy(d.get("memoryLimitPolicy"), default=None),
             limit_raise_ratio=float(d.get("limitRaiseRatio", 1.0) or 1.0),
+            # HPA-aware (grouped; see src/hpa.py)
+            hpa_mode=_hpa_mode(d.get("hpaMode", "ignore")),
+            hpa_target_min=_int_bound(d.get("hpaTargetMin", 50), default=50, field="hpaTargetMin"),
+            hpa_target_max=_int_bound(d.get("hpaTargetMax", 90), default=90, field="hpaTargetMax"),
+            hpa_skip_scaled_resources=_bool(d.get("hpaSkipScaledResources", False)),
+            hpa_scale_point_headroom=float(d.get("hpaScalePointHeadroom", 0.2)),
+            hpa_target_deadband=_int_bound(d.get("hpaTargetDeadband", 2), default=2, field="hpaTargetDeadband"),
+            hpa_anchor_retention_hours=float(d.get("hpaAnchorRetentionHours", 168)),
         )
 
     @classmethod
@@ -532,6 +573,14 @@ class ResourceConfig:
             cpu_limit_policy=_limit_policy(os.environ.get("CPU_LIMIT_POLICY"), default=None),
             memory_limit_policy=_limit_policy(os.environ.get("MEMORY_LIMIT_POLICY"), default=None),
             limit_raise_ratio=float(os.environ.get("LIMIT_RAISE_RATIO", "1.0") or 1.0),
+            # HPA-aware (grouped; see src/hpa.py)
+            hpa_mode=_hpa_mode(os.environ.get("HPA_MODE", "ignore")),
+            hpa_target_min=int(os.environ.get("HPA_TARGET_MIN", "50")),
+            hpa_target_max=int(os.environ.get("HPA_TARGET_MAX", "90")),
+            hpa_skip_scaled_resources=os.environ.get("HPA_SKIP_SCALED_RESOURCES", "false").lower() in ("1", "true", "yes"),
+            hpa_scale_point_headroom=float(os.environ.get("HPA_SCALE_POINT_HEADROOM", "0.2")),
+            hpa_target_deadband=int(os.environ.get("HPA_TARGET_DEADBAND", "2")),
+            hpa_anchor_retention_hours=float(os.environ.get("HPA_ANCHOR_RETENTION_HOURS", "168")),
         )
 
 
@@ -650,6 +699,13 @@ class Config:
     prometheus_basic_password: str = ""
     prometheus_sanity_query: str = DEFAULT_SANITY_QUERY
     prometheus_auth_errors: list = field(default_factory=list)
+    # HPA-aware: the chart's `webhook.hpa.enabled`. Only changes the wording
+    # of logs / MR text (a target change is "applied at admission" vs "must
+    # be applied by hand"); the sync never patches an autoscaler itself.
+    hpa_webhook_enabled: bool = False
+    # HPA-aware: ids of optional scaler adapters (src/hpa_adapters.py) to
+    # look for besides plain HPAs. Empty = HPAs only.
+    hpa_adapters: list[str] = field(default_factory=list)
 
     @property
     def is_direct(self) -> bool:
@@ -938,6 +994,8 @@ class Config:
                     f"{label} = {goal!r} is not a valid goal. Allowed values: "
                     f"{', '.join(GOALS)} (or empty for no preset)."
                 )
+        from src.hpa import config_errors as _hpa_config_errors
+        errors.extend(_hpa_config_errors(rc, self.hpa_adapters))
 
         # Per-type margins (optional fields; None = inherit marginFraction).
         for attr, label in [
@@ -1269,6 +1327,8 @@ class Config:
             default_enabled=_bool(cfg.get("defaultEnabled", False)),
             release_namespace=str(cfg.get("releaseNamespace", "") or "").strip(),
             **_prometheus_access_kwargs(cfg.get("prometheusHeaders"), cfg.get("prometheusSanityQuery")),
+            hpa_webhook_enabled=_bool(cfg.get("hpaWebhookEnabled", False)),
+            hpa_adapters=[a.lower() for a in _parse_csv(cfg.get("hpaAdapters", ""))],
         )
 
     @classmethod
@@ -1344,6 +1404,8 @@ class Config:
             default_enabled=os.environ.get("DEFAULT_ENABLED", "false").lower() in ("1", "true", "yes"),
             release_namespace=os.environ.get("POD_NAMESPACE", "").strip(),
             **_prometheus_access_kwargs(None, os.environ.get("PROMETHEUS_SANITY_QUERY")),
+            hpa_webhook_enabled=os.environ.get("HPA_WEBHOOK_ENABLED", "false").lower() in ("1", "true", "yes"),
+            hpa_adapters=[a.lower() for a in _parse_csv(os.environ.get("HPA_ADAPTERS", ""))],
         )
 
     @classmethod

@@ -23,14 +23,15 @@ enabling GitOps-driven rightsizing without Kubernetes VPA.
 13. [Configuration reference](#configuration-reference)
 14. [OOM-aware bumps](#oom-aware-bumps)
 15. [Sample-quality gates](#sample-quality-gates)
-16. [Credential resolution](#credential-resolution)
-17. [Effective config logging](#effective-config-logging)
-18. [Commands](#commands)
-19. [Kubernetes RBAC](#kubernetes-rbac)
-20. [Compatibility](#compatibility)
-21. [Helm chart reference](#helm-chart-reference)
-22. [Observability](#observability)
-23. [JSON log fields reference](#json-log-fields-reference)
+16. [HPA-aware rightsizing](#hpa-aware-rightsizing)
+17. [Credential resolution](#credential-resolution)
+18. [Effective config logging](#effective-config-logging)
+19. [Commands](#commands)
+20. [Kubernetes RBAC](#kubernetes-rbac)
+21. [Compatibility](#compatibility)
+22. [Helm chart reference](#helm-chart-reference)
+23. [Observability](#observability)
+24. [JSON log fields reference](#json-log-fields-reference)
 
 ---
 
@@ -1119,6 +1120,10 @@ Every key in `config:` of [`values.yaml`](../charts/kube-resource-updater/values
 | `kube-resource-updater.limitPolicy` | enum | `compute` \| `raiseLimitsIfNeeded` \| `keepLimits` for both resources. See [Limit policy](#step-7--limit-policy) |
 | `kube-resource-updater.cpuLimitPolicy` / `memoryLimitPolicy` | enum | Same, for one resource (beats `limitPolicy` in the same annotation set) |
 | `kube-resource-updater.limitRaiseRatio` | float | `raiseLimitsIfNeeded`: new limit = request × N when the request exceeds the limit (`1.0`–`10.0`, default `1.0`) |
+| `kube-resource-updater.hpaMode` | enum | How to treat an autoscaler on a `Utilization` target: `ignore` (default), `adjust`, `preserve`, `preserveUnlessUnderProvisioned`. See [HPA-aware rightsizing](#hpa-aware-rightsizing) |
+| `kube-resource-updater.hpaTargetMin` / `hpaTargetMax` | int | Bounds in percent (1-100) for an autoscaler target the tool writes. Defaults `50` / `90` |
+| `kube-resource-updater.hpaSkipScaledResources` | bool | `"true"` = never rightsize the resources an autoscaler scales on |
+| `kube-resource-updater.hpaScalePointHeadroom` | float | Fraction above observed usage the scale point must keep when the needed target is out of bounds. Default `"0.2"` |
 
 Unknown keys log a typo warning at sync time listing the known set. A malformed value (e.g. `oomBumpFactor: "yes"`) falls through to the next layer of the hierarchy rather than crashing.
 
@@ -1328,6 +1333,10 @@ container writes the whole workload, small moves of its siblings included.
   in cooldown is written. A held workload is not "changed", so it does not
   refresh `last-changed` or restart the cooldown.
 
+### HPA-aware
+
+See [HPA-aware rightsizing](#hpa-aware-rightsizing) for semantics: `hpaMode` (`HPA_MODE`, `adjust`), `hpaTargetMin` / `hpaTargetMax` (`50` / `90`), `hpaSkipScaledResources` (`false`), `hpaScalePointHeadroom` (`0.2`) — all per-workload overridable — and the cluster-wide `hpaAdapters` (`HPA_ADAPTERS`, empty).
+
 ### Other
 
 | Config key | Env var (deprecated) | Default | Description |
@@ -1464,6 +1473,161 @@ The coverage gate fails open: a container with no series at all also produces no
 
 ---
 
+## HPA-aware rightsizing
+
+A HorizontalPodAutoscaler (autoscaling/v2) with a `Utilization` target scales on a **percentage of the pod's request**: the scale point is `request x target%`. Lowering a request without adjusting the target moves that point down and the workload scales out earlier, so the rightsizing costs replicas instead of saving resources. The sync therefore reads the autoscalers that target each workload and keeps the scale point where it was.
+
+**Off by default.** `config.hpaMode` is `ignore`: an upgrade changes no request and renders no autoscaler RBAC. To turn it on set `config.hpaMode: adjust` (or `preserve`), or keep `ignore` and set `rbac.autoscalerRead: true` so the `kube-resource-updater.hpaMode` annotation can opt namespaces or workloads in (a workload opted in without that read access is treated as unknown, below).
+
+### What is read
+
+| Source | Notes |
+|---|---|
+| `autoscaling/v2` `HorizontalPodAutoscaler` | Always. `Resource` and `ContainerResource` metrics on `cpu` / `memory`. |
+| Optional scaler adapters (`config.hpaAdapters`) | Scalers that generate an HPA from their own object; the target must be adjusted on that object. None enabled by default; one whose CRD is absent is skipped (info log), one RBAC does not allow is skipped (warning). Known id: `keda` (keda.sh `ScaledObject` cpu / memory triggers). Other scalers plug in as another `ScalerAdapter` in [`src/hpa_adapters.py`](../src/hpa_adapters.py). |
+
+Per metric: `Utilization` is adjusted. `AverageValue` is absolute — no adjustment needed. External / pods / object metrics are ignored for target adjustment; the workload is still rightsized. An HPA that another controller generates (an owner reference) cannot hold a patched target; without its adapter enabled it is flagged in the log, not silently sized around. Two autoscalers on one workload: warned, nothing adjusted.
+
+Utilization is computed on the **sum of the pod's container requests** (or on one container for `ContainerResource` / container-scoped triggers), so the math runs on that sum: the baseline includes containers the tool does not manage (`skipContainers`, containers with no Prometheus data), and a clamp is spread over the managed containers in proportion.
+
+### The math
+
+```
+new_target = round(anchor / new_request)          # anchor = request x target when first seen
+```
+
+which for a fresh anchor is `round(current_request x current_target / new_request)`.
+
+*current_request* = what a running pod has today (see [Which pod is measured](#which-pod-is-measured)); `current_request x current_target` is the **anchor** (below), not a value re-derived each sync. Bounds `hpaTargetMin` / `hpaTargetMax` (default 50 / 90) are widened to include the target in effect, so a target you already run outside them is never pulled in by a recalculation.
+
+| `hpaMode` | Behaviour |
+|---|---|
+| `adjust` | Move the target so the scale point stays. If the needed target is **out of bounds**: set it to the nearest bound and accept the lower scale point **only while `request x bounded_target >= observed usage x (1 + hpaScalePointHeadroom)`** (usage = the request-window percentile, margin not applied); otherwise raise the request just enough (never above the current one). A workload idling at 1-4% of a 90% HPA therefore keeps its 90% target untouched and gets a request just large enough for the headroom. Unknown usage (of any container the metric is computed over): the resource is **held**, not accepted unchecked. |
+| `preserve` | Never move the scale point: clamp the request so the needed target stays in bounds. The cost: with a 90% target and a `hpaTargetMax` of 90, a request can barely drop. OOM-driven memory growth is exempt from the upward clamp. |
+| `preserveUnlessUnderProvisioned` | `preserve`, except a request **increase** is allowed when the HPA is saturated (`status.currentReplicas >= spec.maxReplicas`): the target is kept and the scale point rises. |
+| `ignore` (**default**) | Size as if no autoscaler existed; no autoscaler is read, no `spec.hpa`, no RBAC rendered. |
+
+`hpaSkipScaledResources: "true"` never rightsizes the resources an autoscaler scales on (both `Utilization` and `AverageValue`): their requests stay at what pods run with today, the other resource is sized normally.
+
+### Where it sits in the pipeline
+
+The HPA step runs **last**, after OOM bump / sticky floor, growOnly / shrinkOnly, `maxChangePercent`, cooldown and the floors / ceilings, so it sees the request those steps settled on (a capped change moves the target accordingly; a cooldown keeps requests, so the target does not move). Only the `preserve` modes, the headroom rule and `hpaSkipScaledResources` ever change a request, and they only move it **toward the current one** except where a floor forces more. The hard invariants then run again: min / max request bounds win over the HPA clamp, and `limits >= requests` is restored by raising the limit to the request (a request above its limit is invalid and admission policies reject it). The target is always derived from the request that ends up in the CR; if a bound moved it off the plan the log says so.
+
+### The anchor: why targets do not drift
+
+Each target is derived from an **anchor** kept on the CR (`kube-resource-updater.io/hpa-anchor`): the scale point `request x percent` taken the first time the tool saw the autoscaler, with the autoscaler's own target it came from. `new_target = round(anchor / new_request)`; the previous (rounded) target is never the input, so rounding does not accumulate and a request that goes up and down does not ratchet the scale point. `hpaTargetDeadband` (default 2 points) keeps the target in effect when the recomputation moves it less than that; the anchor is not touched, so skipping a change costs nothing later.
+
+**Changing a target yourself.** Edit the autoscaler's own target where you manage it (the manifest in git, or `kubectl edit`). When the sync sees that its own target differs from the one the anchor was taken from, it re-anchors on your target and the pod's current request sum (INFO in the log) — your value is never overridden. With the webhook on, the live object holds the webhook's value; the webhook records the value the object carried before it patched (and what it wrote) in `kube-resource-updater.io/hpa-source` on the object, and the sync uses that to tell your edit from its own patch. A new autoscaler (different kind or name for the workload) is anchored afresh.
+
+### Which pod is measured
+
+Utilization is computed over **every container of the pod**, including ones injected at admission (service-mesh proxies and the like) that the workload spec does not list. The pod-level sum therefore comes from a **running pod** of the workload (the newest Running, non-terminating one), read from the pod listing OOM detection already makes (one listing, shared). Containers the tool does not size (`skipContainers`, injected ones, containers with no data) count in the sum, and their **usage** is queried like the managed ones' (same percentile and window) for the idle-HPA headroom check. If no running pod is readable, or a needed usage stays unknown, the scaled resources are **held** (below) rather than guessed.
+
+**What the anchor records and when it is not trusted.** Per metric: the scale point, the autoscaler's own target it came from (`src`), the last target the tool asked for (`set`), the container names of the pod and the summed request of the containers the tool does not size, and a last-seen stamp. It is **not** reused, and the tool re-anchors on the autoscaler's current target and the pod's current request sum, when: the autoscaler's own target is neither `src` nor `set` (an edit; `set` is what lets a target you applied by hand from the printed value be recognised as the tool's own, with the webhook off); the stored scale point is not within 0.2x-5x of the current request x target, or is not a sane positive integer (WARNING); the pod's composition changed, e.g. a sidecar was injected since (INFO with old and new); the annotation is unreadable (WARNING) or belongs to another autoscaler (INFO, e.g. an HPA to ScaledObject migration). A sync without the autoscaler (absent, no cpu/memory metric, `hpaMode: ignore`) keeps the anchor for `hpaAnchorRetentionHours`.
+
+**Known limitation.** An operator edit that equals the value the tool last asked for (`set`, or the webhook's last write) is indistinguishable from the tool's own value and goes unseen; with the webhook on it is rewritten at the next admission until the next sync notices a different value.
+
+### Unknown or ambiguous autoscaler state: hold
+
+When the tool cannot be sure what the autoscaler is, moving a request would move the scale point blindly. In these cases the resources the autoscaler scales on are **held at the live CR values** (the pod template's when there is no CR yet), `spec.hpa` and the anchor are carried forward unchanged, and one WARNING per workload names the reason:
+
+- listing autoscalers failed or was **not permitted** in the namespace (a 403 is unknown, not absent); an enabled adapter that may not be listed makes every namespace unknown;
+- two autoscalers target the workload;
+- an HPA is generated by a scaler whose adapter is not enabled (its target cannot be adjusted on the HPA);
+- the merged `hpaTargetMin` / `hpaTargetMax` of a workload contradict each other;
+- no running pod of the workload is readable;
+- the live `ResourceOverride`s of the namespace could not be read (no anchor or baseline to trust).
+
+OOM safety always wins inside a hold (and under `hpaSkipScaledResources`): a container with a fresh OOM or a sticky floor keeps the OOM-driven memory request and limit. When there is no live CR or template value to hold at, the running pod's request is used; with none at all the request is not written.
+
+Which resources: those named in the carried `spec.hpa` plus those of the autoscalers that are known; with neither (a failed list on a first sync) both cpu and memory. `minReplicas == maxReplicas` is not horizontal scaling: no saturation logic, no clamp, sized as if there were no autoscaler (noted once per run).
+
+### Rollout window
+
+A target reaches the autoscaler when the autoscaler is admitted; the new requests reach pods when they restart. Between the two the autoscaler's scale point differs from the pods' by the ratio of old to new request. The sync plans from what running pods actually have (so the window does not compound across syncs), and with `autoRollout` on the window is the time of the rollout. Applying the target only after the rollout completes is not done; keep `maxChangePercent` modest where this matters.
+
+### What is written
+
+The result is carried on the CR as an optional `spec.hpa` section (gitops and direct mode alike):
+
+```yaml
+spec:
+  hpa:
+    ref:
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler    # or the kind a scaler adapter handles
+      name: web
+    metrics:
+      - resource: cpu
+        averageUtilization: 88
+        # container: app               # only for container-scoped metrics
+```
+
+The section is carried forward unchanged when the autoscalers cannot be known (discovery failed for the namespace) and dropped when the autoscaler is gone or the workload is on `ignore`. The sync **never patches an autoscaler itself**: the MR description gets an "HPA targets" table (old -> new target, request, scale point, the math), and the log shows the same per metric. When a target must change and mutation is off, the MR row says `NOT applied: set the target to N% by hand`, and the run logs **one** summary WARNING listing every such target.
+
+### Applying it: `webhook.hpa.enabled` (opt-in, default `false`)
+
+With it on, the webhook gets a second webhook entry (`autoscalers.kube-resource-updater.io`, CREATE / UPDATE of `autoscaling/v2` HPAs plus the resources of the enabled adapters, `failurePolicy: Ignore` always) and rewrites, at admission, just the matching `Utilization` targets from the CR whose `spec.hpa.ref` names the object (matched by namespace + kind + name; the namespace must have opted in; `kube-resource-updater.skip: "true"` on the object bypasses it). The patch is minimal and idempotent: an object already at the target gets no patch and no annotation; otherwise `kube-resource-updater.applied-from` records the CR.
+
+**When the target reaches the autoscaler.** At admission: the next time the object is created or updated (a GitOps sync, `kubectl apply`, a Helm upgrade). Nothing re-admits it when only the CR changed; to apply right away, update the object:
+
+```bash
+kubectl -n <ns> annotate hpa <name> kube-resource-updater.io/touched="$(date +%s)" --overwrite
+```
+
+**Drift in GitOps engines.** The webhook makes the live `spec.metrics` target differ from the manifest in git, so a diff computed *without* admission shows drift. Handle it for the engine you use (each snippet is for HPAs; an enabled adapter's object needs the same for its trigger values):
+
+*Argo CD* — ignore the field and tell sync to respect it:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+spec:
+  ignoreDifferences:
+    - group: autoscaling
+      kind: HorizontalPodAutoscaler
+      jsonPointers:
+        - /spec/metrics
+  syncPolicy:
+    syncOptions:
+      - RespectIgnoreDifferences=true
+```
+
+(`/spec/metrics` ignores all metrics, including targets nobody manages here; a `jqPathExpressions` entry can narrow it to `averageUtilization`. Alternatively, Argo CD's server-side diff, `ServerSideDiff=true`, runs the diff through admission and needs no ignore rule on versions that support it.)
+
+*Flux* — kustomize-controller detects drift with a server-side dry-run apply, which runs mutating admission webhooks, so the webhook's result equals the live object and no drift is reported; verify on your Flux version. For a `HelmRelease` with drift detection enabled, ignore the field:
+
+```yaml
+spec:
+  driftDetection:
+    mode: enabled
+    ignore:
+      - paths: ["/spec/metrics"]
+        target:
+          kind: HorizontalPodAutoscaler
+```
+
+*Plain `kubectl`* — `kubectl apply` goes through admission, so the webhook sets the target on every apply; `kubectl diff` uses a server-side dry-run and shows no difference for it. `kubectl get hpa <name> -o yaml` shows the patched target and the `applied-from` annotation.
+
+Without the webhook, set the target shown in the MR / log by hand (or in git); the CR's `spec.hpa` is still written, so enabling the webhook later needs no re-sync.
+
+### Configuration
+
+| Config key | Env var | Default | Description |
+|---|---|---|---|
+| `hpaMode` | `HPA_MODE` | `ignore` | `ignore`, `adjust`, `preserve`, `preserveUnlessUnderProvisioned`. Per-workload override. |
+| `hpaTargetMin` / `hpaTargetMax` | `HPA_TARGET_MIN` / `HPA_TARGET_MAX` | `50` / `90` | Bounds (percent, 1-100) for a target the tool writes. Per-workload override. |
+| `hpaSkipScaledResources` | `HPA_SKIP_SCALED_RESOURCES` | `false` | Never rightsize the resources an autoscaler scales on. Per-workload override. |
+| `hpaScalePointHeadroom` | `HPA_SCALE_POINT_HEADROOM` | `0.2` | Fraction above observed usage the scale point must keep when the needed target is out of bounds (`adjust`). Per-workload override. |
+| `hpaTargetDeadband` | `HPA_TARGET_DEADBAND` | `2` | A recomputed target within this many points of the one in effect is not written; the anchor is untouched, so nothing accumulates. `0` follows every change. Per-workload override. |
+| `hpaAnchorRetentionHours` | `HPA_ANCHOR_RETENTION_HOURS` | `168` | How long the anchor outlives its autoscaler (absent, no cpu/memory metric, `hpaMode: ignore`); the same autoscaler returning inside the window reuses it. `0` = no grace. Per-workload override. |
+| `hpaAdapters` | `HPA_ADAPTERS` | `[]` | Scaler adapter ids to look for besides plain HPAs (cluster-wide; also grants RBAC and webhook rules). |
+| `webhook.hpa.enabled` (chart) | `WEBHOOK_HPA_ENABLED` | `false` | Mutate autoscaler targets at admission. The chart also tells the sync (`hpaWebhookEnabled`) so logs / MR wording match. |
+
+Annotations: `kube-resource-updater.hpaMode`, `hpaTargetMin`, `hpaTargetMax`, `hpaSkipScaledResources`, `hpaScalePointHeadroom` (namespace or workload). A malformed value is dropped with a warning and falls through to the next layer; a workload whose merged bounds contradict each other (`hpaTargetMin > hpaTargetMax`) is skipped for HPA handling with a warning.
+
+---
+
 ## Credential resolution
 
 Git credentials come from the **`GITLAB_TOKEN`** env var only (the chart populates it from `gitlab.token` or `gitlab.existingSecret`). The ArgoCD repo-Secret fallback that earlier versions supported was removed — a single source kept the matrix of "where did the token actually come from?" small.
@@ -1572,6 +1736,12 @@ Always granted:
 | `deployments.apps`, `statefulsets.apps`, `daemonsets.apps`, `cronjobs.batch` | `get`, `list` | Workload discovery in opted-in namespaces |
 | `resourceoverrides.kube-resource-updater.io` | `get`, `list` | Live CRs: baseline for growOnly / shrinkOnly, maxChangePercent, cooldown, health-gate holds, OOM dedupe and floors |
 
+Gated on `config.hpaMode` not being `ignore` (default `ignore`), or on `rbac.autoscalerRead: true` (per-workload opt-in under a global `ignore`):
+
+| Resource | Verbs | Reason |
+|---|---|---|
+| `horizontalpodautoscalers.autoscaling` | `get`, `list`, `watch` | Read the autoscalers that target each workload (read-only; the sync never patches one). One further grant per adapter in `config.hpaAdapters` (e.g. `scaledobjects.keda.sh` for `keda`). The `pods` read below is rendered for this too |
+
 Gated on `config.oomDetectionEnabled` (default true):
 
 | Resource | Verbs | Reason |
@@ -1596,6 +1766,8 @@ removed along with the three cluster-wide reads it required (`endpoints`,
 it's empty.
 
 ### Webhook ClusterRole (`kube-resource-updater-webhook`)
+
+The webhook needs no autoscaler grants: with `webhook.hpa.enabled` the object being admitted arrives in the request, and the CR is read from the same informer as for pods.
 
 | Resource | Verbs | Reason |
 |---|---|---|

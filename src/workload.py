@@ -36,6 +36,10 @@ class ContainerRecommendation:
     # captured at discovery. Baseline for the per-sync change cap when no
     # ResourceOverride exists yet.
     template_resources: dict = field(default_factory=dict)
+    # Observed usage at the request percentile (margin not applied), filled
+    # in when the recommendation is computed; the HPA-aware step reads it.
+    observed_cpu_m: int | None = None
+    observed_memory_bytes: int | None = None
 
 
 @dataclass
