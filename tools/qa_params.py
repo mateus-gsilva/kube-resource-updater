@@ -145,6 +145,7 @@ Run:
 #   section_review_wiring_behaviour                Wiring — cmd_sync / check-prometheus apply Prometheus access (behaviour)
 #   section_review_fix_8_sanity_query_and_retry    Review fix 8 — sanity query default + preflight retry/backoff
 #   section_limit_policy_with_apply_thresholds     Integration — limit policy x apply thresholds x ceilings x isolation x preflight
+#   section_chart_createmr_bool_forms              chart — createMr credential gate parses booleans like the sync
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -16451,13 +16452,43 @@ def section_limit_policy_with_apply_thresholds() -> None:
                 for m in pat.finditer(line):
                     expr = m.group(1)
                     for b in bools:
-                        # `kindIs "invalid"` is a nil test and `toString ... "true"` an explicit
-                        # string compare (the createMr credential gate); neither is a bare truthy branch.
+                        # `kindIs "invalid"` is a nil test, not a truthy branch.
                         if (f".Values.config.{b}" in expr and "kube-resource-updater.bool" not in expr
-                                and 'kindIs "invalid"' not in expr and "toString" not in expr):
+                                and 'kindIs "invalid"' not in expr):
                             bare.append(f"{fn}:{lineno}:{b}")
     _check("[chart] every template branch on a config boolean goes through kube-resource-updater.bool",
            bare, [])
+
+
+def section_chart_createmr_bool_forms() -> None:
+    """The createMr credential gate reads the boolean the way the Python side
+    does (`1` / `true` / `yes`, any case), not only the literal string "true"."""
+    _section("chart — createMr credential gate parses booleans like the sync")
+
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    if not helm:
+        print(f"  [{_SKIP}] helm CLI not installed — skipping")
+        return
+    chart_dir = _chart_dir()
+    base = ("config.crWriteback.repoUrl=https://x.git,config.crWriteback.path=overrides,"
+            "config.prometheusUrl=http://prom:9090")
+
+    def _rc(value, *, string=True):
+        flag = "--set-string" if string else "--set"
+        r = subprocess.run([helm, "template", "kru", chart_dir, "--set", base,
+                            flag, f"config.createMr={value}"], capture_output=True, text=True)
+        return r.returncode
+
+    for v in ("true", "yes", "1", "TRUE", "Yes"):
+        _check(f"[createMr] string {v!r} without any git credential is rejected", _rc(v) != 0, True)
+    _check("[createMr] boolean true without any git credential is rejected", _rc("true", string=False) != 0, True)
+    for v in ("false", "no", "0", ""):
+        _check(f"[createMr] string {v!r} needs no git credential", _rc(v), 0)
+    r = subprocess.run([helm, "template", "kru", chart_dir, "--set", base + ",git.token=t",
+                        "--set-string", "config.createMr=yes"], capture_output=True, text=True)
+    _check("[createMr] 'yes' with a token renders", r.returncode, 0)
 
 
 def section_overrides_unit_file() -> None:
@@ -16863,6 +16894,7 @@ def main() -> int:
     section_review_wiring_behaviour()
     section_review_fix_8_sanity_query_and_retry()
     section_limit_policy_with_apply_thresholds()
+    section_chart_createmr_bool_forms()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

@@ -46,7 +46,7 @@ run, build the diff, push the branch, then crash on MR-open with a 401.
 {{- if not (has $writebackMode (list "gitops" "direct")) }}
 {{- fail (printf "config.writebackMode = %q is not a valid mode. Allowed values: 'gitops' (commit CRs to git), 'direct' (apply CRs to the cluster API)." $writebackMode) }}
 {{- end }}
-{{- if and .Values.cronjob.enabled (eq $writebackMode "gitops") (eq (toString (.Values.config.createMr | default false)) "true") (not .Values.git.token) (not .Values.git.existingSecret) (not .Values.gitlab.token) (not .Values.gitlab.existingSecret) (not $hasAppAuth) }}
+{{- if and .Values.cronjob.enabled (eq $writebackMode "gitops") (include "kube-resource-updater.bool" .Values.config.createMr) (not .Values.git.token) (not .Values.git.existingSecret) (not .Values.gitlab.token) (not .Values.gitlab.existingSecret) (not $hasAppAuth) }}
 {{- fail "config.createMr=true but no git credentials are set — the MR-open call will get 401 mid-sync. Set a token via git.token, git.existingSecret, gitlab.token, or gitlab.existingSecret; OR configure GitHub App auth (git.appId + git.installationId + git.appPrivateKeySecret); or set config.createMr=false to push direct." }}
 {{- end }}
 

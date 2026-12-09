@@ -842,8 +842,8 @@ Each step feeds the next; later steps win over earlier ones:
                                  limit of step 2/3 if it survived step 4);
                                  keepLimits clamps the request to it. Wins
                                  over the floors and the cap of 4b/5, and
-                                 over the limit ceilings (they only trim the
-                                 headroom limitRaiseRatio adds)
+                                 over the limit ceilings for a limit the policy
+                                 only keeps from the template (not emitted)
 5a'. limit >= request          — a limit below its request is raised to it
 5b. emitCpuLimits=false        — drop limits.cpu (wins over a CPU policy)
 6. OOM suppression detection   — floor/history only for bumps that survived
@@ -936,7 +936,7 @@ Interplay worth knowing:
 - **OOM bumps still raise the memory limit under both non-compute policies** — relieving the OOM is the point of the bump. The bumped limit is recorded as the sticky `oom-floor`, so later syncs keep it (they do not fall back to the template limit), and `keepLimits` clamps the request to the bumped limit, not the template's. `shrinkOnly` still suppresses the bump with the existing `oom-bump-suppressed` warning.
 - **`emitCpuLimits: false` wins over a CPU policy**: the CPU limit (the template's included) is removed and no CPU request clamp applies, since no CPU limit is in force. A kept memory limit is pinned in that case so removing the CPU limit cannot drop it. To keep a template CPU limit, leave `emitCpuLimits: true`.
 - **`growOnly` / `shrinkOnly` / `maxChangePercent`** keep acting on requests. They cannot move a policy-managed limit away from the pod's limit, except `shrinkOnly` suppressing an OOM bump as above.
-- **`min*Limit*` / `max*Limit*` bounds** do not rewrite a limit the policy preserves; `maxCpuLimitM` / `maxMemoryLimitMi` only trim the *extra* headroom `limitRaiseRatio` adds, never below the request.
+- **`min*` floors and `max*` ceilings bound only the values the tool emits.** A limit the policy preserves is the pod template's own, so it is not rewritten: a template limit above `maxCpuLimitM` / `maxMemoryLimitMi` (or below a `min*Limit*` floor) is left as it is. A *raised* limit is emitted, so `maxCpuLimitM` / `maxMemoryLimitMi` apply to it: they trim the headroom `limitRaiseRatio` adds, and a ceiling below the request lowers the request (steps 5 and 5a of the [operation order](#step-6--grow-only--shrink-only-modes)), so `limit >= request` still holds.
 - **Request floors vs `keepLimits`**: when `minMemoryRequestMi` (or the CPU floor) is above the kept limit, the limit wins and the request is lowered to it.
 - Only `cpu` and `memory` limits are managed; other keys in a template's `limits` (for example `ephemeral-storage`) are dropped whenever a CR emits any limit, as before.
 

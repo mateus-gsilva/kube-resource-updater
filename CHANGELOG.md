@@ -233,6 +233,11 @@ non-zero.
   namespace the policy does not select (an excluded namespace, or one removed from the
   lists, whose CR was still around) could still restart workloads. The rollout trigger now
   checks the same policy as admission.
+- **The `createMr` credential check reads the boolean like the sync.** The chart
+  only treated the literal string `"true"` as on, so `--set-string
+  config.createMr=yes` (or `1`) skipped the "no git credentials" render error
+  that the sync would later hit as a 401. It now goes through the same helper as
+  every other config boolean.
 
 ---
 
