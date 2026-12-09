@@ -1239,6 +1239,97 @@ def section_sync_prometheus_and_writeback() -> None:
     _reset_telemetry()
 
 
+# --------------------------------------------------------------------------- #
+# kru explain                                                                  #
+# --------------------------------------------------------------------------- #
+
+def section_explain() -> None:
+    _section("explain — read-only single-workload computation, human + JSON output")
+    import contextlib
+    import main as _main
+    from src import explain
+    from src.health import NOT_HELD
+    from src.workload import ContainerRecommendation, WorkloadRecommendation
+
+    def wl(name="api", kind="Deployment"):
+        return WorkloadRecommendation(name=name, namespace="acme", target_kind=kind, target_name=name,
+                                      containers=[ContainerRecommendation(container_name="web")])
+
+    live = {("acme", "api"): {"containers": {"web": {"requests": {"cpu": "400m", "memory": "512Mi"},
+                                                      "limits": {"cpu": "800m", "memory": "1Gi"}}},
+                              "annotations": {}}}
+    apps, batch, core, custom = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+    core.read_namespace.return_value = MagicMock(
+        metadata=MagicMock(annotations={"kube-resource-updater.enabled": "true"}))
+
+    def run(target, discovered, json_out=False, ns_annotations=None, cfg=None):
+        if ns_annotations is not None:
+            core.read_namespace.return_value = MagicMock(metadata=MagicMock(annotations=ns_annotations))
+        out = io.StringIO()
+        with patch("src.explain.list_workloads", return_value=discovered), \
+             patch("src.explain.fetch_oom_state", return_value=live), \
+             patch("src.explain.detect_oom_events", return_value={}), \
+             patch("src.writeback_webhook._query_prom_values", return_value=_prom()), \
+             patch("src.writeback_webhook.assess_container", return_value=NOT_HELD), \
+             contextlib.redirect_stdout(out):
+            rc = explain.run_explain(target, cfg or _cfg(min_cpu_request_m=50, grow_only=True),
+                                     apps_api=apps, batch_api=batch, core_api=core, custom_api=custom,
+                                     as_json=json_out)
+        return rc, out.getvalue()
+
+    rc, text = run("acme/api", [wl()])
+    _check("[explain] exit 0 for a known workload", rc, 0)
+    _check("[explain] names the workload and says nothing is written",
+           "acme/api" in text and "read-only" in text.lower(), True)
+    _check("[explain] lists the container and both resources",
+           all(x in text for x in ("Container web", "cpu", "memory")), True)
+    _check("[explain] prints raw Prometheus value and the margin",
+           "20m" in text and "+10%" in text, True)
+    _check("[explain] prints the live CR value", "400m" in text, True)
+    for stage in ("health_gate", "source", "bounds_initial", "oom_bump", "oom_floor", "grow_shrink",
+                  "max_change", "floors_final", "cpu_limit_policy"):
+        _check(f"[explain] stage {stage} shown", stage in text, True)
+    _check("[explain] the guard that fired shows before -> after",
+           "22m -> 50m" in text.replace("→", "->"), True)
+    _check("[explain] final value and what would be written",
+           "emitted" in text and "400m" in text, True)
+    write_verbs = ("create", "patch", "replace", "delete", "apply")
+    called = [c[0] for mock in (apps, batch, core, custom) for c in mock.method_calls]
+    _check("[explain] zero write calls against the cluster",
+           [c for c in called if c.split(".")[0].startswith(write_verbs)], [])
+
+    rc, jtext = run("acme/api", [wl()], json_out=True)
+    rows = [json.loads(ln) for ln in jtext.strip().splitlines()]
+    _check("[explain] --json prints one record per container per resource", len(rows), 2)
+    _check("[explain] --json rows use the decision schema",
+           {r["schema"] for r in rows}, {"kru.decision/v1"})
+
+    rc, text = run("acme/missing", [wl()])
+    _check("[explain] unknown workload: exit 1 with a message", (rc, "not found" in text.lower()), (1, True))
+    rc, text = run("acme/api", [wl(), wl(kind="StatefulSet")])
+    _check("[explain] same name under two kinds: exit 1, asks for ns/kind/name",
+           (rc, "kind" in text.lower()), (1, True))
+    rc, text = run("acme/statefulset/api", [wl(), wl(kind="StatefulSet")])
+    _check("[explain] ns/kind/name disambiguates", (rc, "StatefulSet" in text), (0, True))
+    rc, text = run("acme/api", [wl()], ns_annotations={})
+    _check("[explain] namespace not opted in: computed anyway, with a warning",
+           (rc, "not opted in" in text), (0, True))
+    rc, text = run("nonsense", [wl()])
+    _check("[explain] bad target: exit 2", rc, 2)
+
+    # CLI wiring
+    parser_calls = []
+    with patch.object(_main, "cmd_explain", side_effect=lambda a: parser_calls.append(a.target) or 0):
+        with patch.object(sys, "argv", ["main.py", "explain", "acme/api", "--json"]):
+            _main.main()
+        with patch.object(sys, "argv", ["main.py", "sync", "--explain", "acme/api"]):
+            _main.main()
+    _check("[explain] `explain <target>` and `sync --explain <target>` reach cmd_explain",
+           parser_calls, ["acme/api", "acme/api"])
+    from src import runstats
+    _check("[explain] explain starts no telemetry run (no spans, no push)", runstats.current(), None)
+
+
 def run() -> int:
     """Run every observability section; returns the failure count."""
     section_telemetry_settings()
@@ -1254,6 +1345,7 @@ def run() -> int:
     section_decision_record_logging()
     section_sync_run_metrics()
     section_sync_prometheus_and_writeback()
+    section_explain()
     return _failures
 
 

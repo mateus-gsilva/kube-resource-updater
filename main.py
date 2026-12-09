@@ -7,6 +7,8 @@ Commands:
   check-prometheus  Test connectivity to the configured / discovered Prometheus
   sync              Discover opted-in namespaces, compute recommendations,
                       write ResourceOverride CRs to git
+  explain           Read-only: print the decision (inputs, every guard, final
+                      value) for one workload: explain <namespace>/<workload>
   webhook           Run the mutation admission webhook (long-running; reads
                       ResourceOverride CRs and patches pod resources at admission time)
 
@@ -188,8 +190,29 @@ def cmd_check_prometheus(_args: argparse.Namespace) -> int:
     return 0 if status.startswith("OK") else 1
 
 
+def cmd_explain(args: argparse.Namespace) -> int:
+    """Print the decision a sync would make for one workload. Read-only."""
+    from src.explain import run_explain
+
+    cfg = Config.load()
+    _log_module.setup(level=cfg.log_level, fmt=cfg.log_format, color=cfg.log_color)
+    if not cfg.prometheus_url:
+        _log.error("explain needs config.prometheusUrl (CONFIG_FILE, or the chart's ConfigMap).")
+        return 1
+    load_config()
+    return run_explain(
+        args.target, cfg,
+        apps_api=client.AppsV1Api(), batch_api=client.BatchV1Api(),
+        core_api=client.CoreV1Api(), custom_api=client.CustomObjectsApi(),
+        as_json=getattr(args, "json", False),
+    )
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     """One observed sync run: run id on every log line, spans, end-of-run metric push."""
+    if getattr(args, "explain", None):
+        args.target, args.json = args.explain, False
+        return cmd_explain(args)
     return _runstats.observed_sync(lambda: _cmd_sync(args))
 
 
@@ -669,6 +692,18 @@ def main() -> int:
         "--mr", action="store_true", default=None,
         help="Open a merge/pull request instead of pushing directly to the target branch",
     )
+    sync_parser.add_argument(
+        "--explain", metavar="NAMESPACE/WORKLOAD", default=None,
+        help="Read-only: print the decision for one workload instead of syncing (same as `explain`)",
+    )
+    explain_parser = sub.add_parser(
+        "explain",
+        help="Read-only: show why one workload gets the resources it gets (inputs, every guard, final value)",
+    )
+    explain_parser.add_argument("target", metavar="NAMESPACE/WORKLOAD",
+                                help="e.g. acme/api, or acme/statefulset/api when the name is shared by two kinds")
+    explain_parser.add_argument("--json", action="store_true",
+                                help="Print the decision records (one JSON object per line) instead of text")
     webhook_parser = sub.add_parser(
         "webhook",
         help="Run the mutation admission webhook (long-running). Reads ResourceOverride CRs from the cluster.",
@@ -692,6 +727,7 @@ def main() -> int:
     dispatch = {
         "check-prometheus": cmd_check_prometheus,
         "sync":             cmd_sync,
+        "explain":          cmd_explain,
         "webhook":          cmd_webhook,
     }
     if args.command not in dispatch:
