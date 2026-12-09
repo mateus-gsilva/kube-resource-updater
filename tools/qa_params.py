@@ -134,6 +134,16 @@ Run:
 #   section_webhook_wiring_uses_policy             webhook wiring — the policy reaches the cache, the rollout trigger and admission
 #   section_empty_selection_warning                namespace selection — empty selection warns; removal documented
 #   section_release_docs_consistency               docs — release tag in the Git examples; crds.install upgrade note
+#   section_prometheus_auth_headers                Prometheus — request headers, auth, empty-tenant guard
+#   section_webhook_tls_existing_secret            Webhook TLS — existingSecret mode (chart render + reconciler no-op + reload)
+#   section_limit_policy                           limitPolicy — compute | raiseLimitsIfNeeded | keepLimits
+#   section_review_fix_1_ratio_and_workload_isolation  Review fix 1 — limitRaiseRatio hardening + per-workload error isolation
+#   section_review_fix_2_oom_bump_alignment        Review fix 2 — OOM bump target rounded up to a whole Mi
+#   section_review_fix_3_secret_hygiene            Review fix 3 — Prometheus credential validation + exception sanitising
+#   section_review_fix_4_6_prometheus_wire         Review fixes 4-6 — header schema, redirects, basic-auth strip, Authorization
+#   section_review_fix_7_tls_reload_atomicity      Review fix 7 — TLS hot reload atomicity + wiring behaviour
+#   section_review_wiring_behaviour                Wiring — cmd_sync / check-prometheus apply Prometheus access (behaviour)
+#   section_review_fix_8_sanity_query_and_retry    Review fix 8 — sanity query default + preflight retry/backoff
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -6040,7 +6050,7 @@ def section_config_validate() -> None:
         )
         args = _argparse.Namespace(mr=True)  # --mr flag supplied
         # Mock Config.load() so cmd_sync uses our controlled config.
-        with patch("main.Config") as mock_cfg_cls,              patch("main._log_module.setup"),              patch("main.load_config"):
+        with patch("main.Config") as mock_cfg_cls,              patch("main._log_module.setup"),              patch("main.load_config"), patch("main._prometheus_preflight", return_value=0):
             mock_cfg_cls.load.return_value = cfg_no_token
             try:
                 _main.cmd_sync(args)
@@ -6064,7 +6074,7 @@ def section_config_validate() -> None:
             cr_writeback=_CRW(repo_url="https://x", path="overrides"),
         )
         args = _argparse.Namespace(mr=True)
-        with patch("main.Config") as mock_cfg_cls,              patch("main._log_module.setup"),              patch("main.load_config"),              patch("main.log_git_credentials_state"),              patch("main._log_global_config"),              patch("main._resolve_prometheus_url"),              patch("main.list_enabled_namespaces", return_value=[]):
+        with patch("main.Config") as mock_cfg_cls,              patch("main._log_module.setup"),              patch("main.load_config"), patch("main._prometheus_preflight", return_value=0),              patch("main.log_git_credentials_state"),              patch("main._log_global_config"),              patch("main._resolve_prometheus_url"),              patch("main.list_enabled_namespaces", return_value=[]):
             mock_cfg_cls.load.return_value = cfg_with_token
             try:
                 _main.cmd_sync(args)
@@ -10776,7 +10786,7 @@ def section_health_gate() -> None:
         def json(self) -> dict:
             return {"data": {"result": [{"value": [0, "7"]}]}}
 
-    def _fake_get(url, params=None, timeout=None):
+    def _fake_get(url, params=None, timeout=None, **_kw):
         captured.append((params or {}).get("query", ""))
         return _Resp()
 
@@ -11032,7 +11042,7 @@ def section_grow_shrink_baseline_always_fetched() -> None:
 
     with patch("main.Config") as mock_cfg_cls, \
          patch("main._log_module.setup"), \
-         patch("main.load_config"), \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), \
          patch("main.log_git_credentials_state"), \
          patch("main.list_enabled_namespaces",
                return_value=[_NsT(name="ns", annotations={})]), \
@@ -11747,7 +11757,7 @@ def section_writeback_direct_mode() -> None:
                 containers=[_CRec(container_name="app")])
     captured: dict = {}
     with patch("main.Config") as mock_cfg_cls, \
-         patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("main._log_module.setup"), patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), \
          patch("main.log_git_credentials_state") as git_log, \
          patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns", annotations={})]), \
          patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
@@ -12089,7 +12099,7 @@ def section_git_push_rejection() -> None:
     rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
                 containers=[_CRec(container_name="app")])
     with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), \
-         patch("main.load_config"), patch("main.log_git_credentials_state"), \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), patch("main.log_git_credentials_state"), \
          patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns", annotations={})]), \
          patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
          patch("main.build_provider"), \
@@ -12370,7 +12380,7 @@ def section_direct_prune_partial_failure() -> None:
             failed_namespaces.add("ns-broken")
         return recs
     with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), \
-         patch("main.load_config"), \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), \
          patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns", annotations={}),
                                                              _NsT(name="ns-broken", annotations={})]), \
          patch("main.list_workloads", side_effect=_fake_list), patch("main.client"), \
@@ -12445,7 +12455,7 @@ def section_direct_live_state_failure() -> None:
             failed_namespaces.add("ns-bad")
         return {}
     with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), \
-         patch("main.load_config"), \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), \
          patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns-bad", annotations={})]), \
          patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
          patch("src.writeback_webhook.fetch_oom_state", side_effect=_fake_fetch), \
@@ -12730,7 +12740,7 @@ def section_restart_query_retry() -> None:
     def _seq(*items):
         it = iter(items)
 
-        def _get(url, params=None, timeout=None):
+        def _get(url, params=None, timeout=None, **_kw):
             v = next(it)
             if isinstance(v, Exception):
                 raise v
@@ -13970,7 +13980,7 @@ def section_crd_install_independent_of_webhook() -> None:
     nss = [_NsT(name="ns-a", annotations={}), _NsT(name="ns-b", annotations={})]
     writes = []
     with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), \
-         patch("main.load_config"), patch("main._log") as mlog, \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), patch("main._log") as mlog, \
          patch("main.list_enabled_namespaces", return_value=nss), \
          patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
          patch("src.writeback_webhook.fetch_oom_state",
@@ -14684,6 +14694,1572 @@ def section_release_docs_consistency() -> None:
            "meta.helm.sh/release-name" in chart_readme, True)
 
 
+def section_prometheus_auth_headers() -> None:
+    """Prometheus request headers + bearer/basic auth, and the empty-tenant guard.
+
+    Multi-tenant backends answer 200 with an EMPTY result for a missing or
+    wrong tenant header, so the data-access sanity query must fail loudly
+    instead of letting the sync run on nothing.
+    """
+    _section("Prometheus — request headers, auth, empty-tenant guard")
+
+    import json as _json
+    import tempfile
+    import src.prometheus as _prom
+    from src.config import Config as _Config
+
+    def _resp(result=None, status=200, payload=None):
+        m = MagicMock()
+        m.status_code = status
+        m.ok = 200 <= status < 300
+        m.json.return_value = payload if payload is not None else {"data": {"result": result or []}}
+        m.raise_for_status.side_effect = (
+            None if m.ok else __import__("requests").HTTPError(f"HTTP {status}"))
+        return m
+
+    def _clear_caches():
+        for c in (_prom._cache, _prom._mem_cache, _prom._req_cpu_cache, _prom._req_mem_cache,
+                  _prom._restart_cache, _prom._sample_count_cache, _prom._scrape_interval_cache):
+            c.clear()
+        _prom._restart_status.clear()
+
+    # ── headers reach every Prometheus call ──────────────────────────────
+    _prom.configure_request_auth(headers={"X-Tenant-Id": "acme"})
+    _clear_caches()
+    seen: list[dict] = []
+
+    def _fake_get(url, params=None, timeout=None, **kw):
+        seen.append({"url": url, **kw})
+        if "/targets" in url:
+            return _resp(payload={"data": {"activeTargets": []}})
+        if "/status/buildinfo" in url:
+            return _resp(payload={"data": {"version": "2.50"}})
+        return _resp([{"value": [0, "5"]}])
+
+    with patch("src.prometheus.requests.get", side_effect=_fake_get):
+        u = "http://prom-hdr:9090"
+        _prom.detect_scrape_interval(u)
+        _prom.query_cpu_max_m(u, "ns", "c", "w", "7d", "15s")
+        _prom.query_memory_max_bytes(u, "ns", "c", "w", "7d")
+        _prom.query_cpu_request_m(u, "ns", "c", "w", 0.9, "3d")
+        _prom.query_mem_request_bytes(u, "ns", "c", "w", 0.9, "8d")
+        _prom.query_restart_count(u, "ns", "c", "w", "8d")
+        _prom.query_cpu_sample_count(u, "ns", "c", "w", "3d")
+        _prom.query_mem_sample_count(u, "ns", "c", "w", "8d")
+        _prom.check_connectivity(u)
+        _prom.check_data_access(u)
+    _check("[headers] every call carried headers (targets, status/config, 6 queries, buildinfo, sanity)",
+           len(seen) >= 12 and all(s.get("headers", {}).get("X-Tenant-Id") == "acme" for s in seen), True)
+    _check("[headers] scrape-interval detection sent the tenant header",
+           all(s.get("headers", {}).get("X-Tenant-Id") == "acme"
+               for s in seen if "/targets" in s["url"] or "/status/config" in s["url"]), True)
+
+    # ── bearer / basic ───────────────────────────────────────────────────
+    _prom.configure_request_auth(headers={"X-Tenant-Id": "acme"}, bearer_token="tok-123")
+    _clear_caches()
+    seen.clear()
+    with patch("src.prometheus.requests.get", side_effect=_fake_get):
+        _prom.query_memory_max_bytes("http://prom-bearer:9090", "ns", "c", "w", "7d")
+    h = seen[0].get("headers", {})
+    _check("[bearer] Authorization: Bearer <token> sent", h.get("Authorization"), "Bearer tok-123")
+    _check("[bearer] tenant header kept next to the token", h.get("X-Tenant-Id"), "acme")
+
+    _prom.configure_request_auth(basic_username="svc", basic_password="pw")
+    _clear_caches()
+    seen.clear()
+    with patch("src.prometheus.requests.get", side_effect=_fake_get):
+        _prom.query_memory_max_bytes("http://prom-basic:9090", "ns", "c", "w", "7d")
+    _check("[basic] requests auth tuple sent", seen[0].get("auth"), ("svc", "pw"))
+    _check("[basic] no Authorization header hand-built", "Authorization" in seen[0].get("headers", {}), False)
+
+    # ── nothing configured → no extra kwargs (unchanged wire behaviour) ──
+    _prom.configure_request_auth()
+    _clear_caches()
+    seen.clear()
+    with patch("src.prometheus.requests.get", side_effect=_fake_get):
+        _prom.query_memory_max_bytes("http://prom-plain:9090", "ns", "c", "w", "7d")
+    _check("[plain] no headers/auth kwargs when none configured",
+           ("headers" in seen[0], "auth" in seen[0]), (False, False))
+
+    # ── empty-tenant guard ───────────────────────────────────────────────
+    with patch("src.prometheus.requests.get", return_value=_resp([])):
+        ok, detail = _prom.check_data_access("http://prom-empty:9090")
+    _check("[tenant-guard] empty count(up) → not ok", ok, False)
+    _check("[tenant-guard] message names the tenant/auth cause",
+           "tenant" in detail.lower() and "no series" in detail.lower(), True)
+    with patch("src.prometheus.requests.get", return_value=_resp([{"value": [0, "12"]}])):
+        ok, detail = _prom.check_data_access("http://prom-ok:9090")
+    _check("[tenant-guard] non-empty count(up) → ok", ok, True)
+    with patch("src.prometheus.requests.get", return_value=_resp(status=401)):
+        ok, detail = _prom.check_data_access("http://prom-401:9090")
+    _check("[tenant-guard] HTTP 401 → not ok, names credentials", (ok, "401" in detail), (False, True))
+    with patch("src.prometheus.requests.get", side_effect=ConnectionError("refused")):
+        ok, detail = _prom.check_data_access("http://prom-down:9090")
+    _check("[tenant-guard] unreachable → not ok", (ok, "refused" in detail), (False, True))
+    with patch("src.prometheus.requests.get") as g:
+        ok, _d = _prom.check_data_access("http://prom-off:9090", query="")
+    _check("[tenant-guard] empty sanity query disables the check (no request)",
+           (ok, g.call_count), (True, 0))
+
+    def _conn(buildinfo_ok=True, result=None):
+        def _g(url, params=None, timeout=None, **kw):
+            if "/status/buildinfo" in url:
+                return _resp(payload={"data": {"version": "2.50"}})
+            return _resp(result if result is not None else [])
+        return _g
+    with patch("src.prometheus.requests.get", side_effect=_conn()):
+        st = _prom.check_connectivity("http://prom-conn:9090")
+    _check("[tenant-guard] check-prometheus: buildinfo OK but empty data → not OK",
+           st.startswith("OK"), False)
+    with patch("src.prometheus.requests.get", side_effect=_conn(result=[{"value": [0, "3"]}])):
+        st = _prom.check_connectivity("http://prom-conn:9090")
+    _check("[tenant-guard] check-prometheus: data present → OK", st.startswith("OK"), True)
+
+    import main as _main
+    cfg = _base_config()
+    cfg.prometheus_url = "http://prom-pf:9090"
+    with patch("src.prometheus.requests.get", return_value=_resp([])), patch("main.time.sleep"):
+        _check("[tenant-guard] sync preflight returns 1 on empty data", _main._prometheus_preflight(cfg), 1)
+    with patch("src.prometheus.requests.get", return_value=_resp([{"value": [0, "9"]}])):
+        _check("[tenant-guard] sync preflight returns 0 with data", _main._prometheus_preflight(cfg), 0)
+    import inspect as _inspect
+    _check("[tenant-guard] cmd_sync runs the preflight",
+           "_prometheus_preflight(" in _inspect.getsource(_main.cmd_sync), True)
+
+    # ── config: map + env (Secret-sourced) ───────────────────────────────
+    def _load(cm: str, env: dict) -> "_Config":
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write("config:\n  prometheusUrl: http://p:9090\n" + cm)
+            path = f.name
+        try:
+            with patch.dict(os.environ, env, clear=False):
+                return _Config.from_file(path)
+        finally:
+            os.unlink(path)
+
+    for k in ("PROMETHEUS_HEADERS", "PROMETHEUS_BEARER_TOKEN",
+              "PROMETHEUS_BASIC_AUTH_USERNAME", "PROMETHEUS_BASIC_AUTH_PASSWORD"):
+        os.environ.pop(k, None)
+    cfg = _load("  prometheusHeaders:\n    X-Tenant-Id: acme\n", {})
+    _check("[config] prometheusHeaders map parsed", cfg.prometheus_headers, {"X-Tenant-Id": "acme"})
+    _check("[config] sanity query defaults to a series the tool reads", cfg.prometheus_sanity_query,
+           "count(container_memory_working_set_bytes)")
+    cfg = _load("  prometheusHeaders:\n    X-Tenant-Id: acme\n",
+                {"PROMETHEUS_HEADERS": _json.dumps({"x-tenant-id": "globex", "X-Api-Key": "k"}),
+                 "PROMETHEUS_BEARER_TOKEN": "tok"})
+    _check("[config] env (Secret) headers override the ConfigMap ones case-insensitively",
+           {k.lower(): v for k, v in cfg.prometheus_headers.items()},
+           {"x-tenant-id": "globex", "x-api-key": "k"})
+    _check("[config] bearer token read from env", cfg.prometheus_bearer_token, "tok")
+    cfg = _load("  prometheusSanityQuery: ''\n", {})
+    _check("[config] empty prometheusSanityQuery honoured (guard off)", cfg.prometheus_sanity_query, "")
+    cfg = _load("", {"PROMETHEUS_HEADERS": "{not json"})
+    _check("[config] malformed PROMETHEUS_HEADERS → recorded, no crash", bool(cfg.prometheus_auth_errors), True)
+
+    def _exit(cfg):
+        try:
+            cfg.validate()
+            return None
+        except SystemExit as exc:
+            return exc.code
+
+    base = _base_config()
+    base.prometheus_url = "http://p:9090"
+    base.create_mr = False
+    base.git_token = "t"
+    base.cr_writeback = CrWritebackConfig(repo_url="https://x", path="overrides")
+    _check("[validate] plain header ok", (setattr(base, "prometheus_headers", {"X-Tenant-Id": "acme"}), _exit(base))[1], None)
+    base.prometheus_headers = {"Bad Name": "x"}
+    _check("[validate] invalid header name rejected", _exit(base), 2)
+    base.prometheus_headers = {"X-A": "a\r\nInjected: 1"}
+    _check("[validate] CR/LF in header value rejected", _exit(base), 2)
+    base.prometheus_headers = {"Authorization": "Bearer x"}
+    base.prometheus_bearer_token = "tok"
+    _check("[validate] Authorization header + bearer token is ambiguous", _exit(base), 2)
+    base.prometheus_headers = {}
+    base.prometheus_basic_username = "u"
+    base.prometheus_basic_password = "p"
+    _check("[validate] bearer + basic together rejected", _exit(base), 2)
+    base.prometheus_bearer_token = ""
+    base.prometheus_basic_username = ""
+    _check("[validate] basic password without username rejected", _exit(base), 2)
+    base.prometheus_basic_password = ""
+    base.prometheus_auth_errors = ["boom"]
+    _check("[validate] recorded parse error surfaces as exit(2)", _exit(base), 2)
+
+    # ── chart: Secret-backed credentials, plain tenant header ────────────
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable")
+        _prom.configure_request_auth()
+        return
+
+    def _cj(*sets):
+        cmd = [helm, "template", "kru", chart_dir,
+               "--set", "config.prometheusUrl=http://p:9090",
+               "--set", "config.writebackMode=direct",
+               "--show-only", "templates/cronjob.yaml"]
+        for kv in sets:
+            cmd += ["--set", kv]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    rc, out = _cj()
+    _check("[chart] default render ok, no PROMETHEUS_* env", (rc, "PROMETHEUS_" in out), (0, False))
+    rc, out = _cj("prometheus.existingSecret=prom-creds", "prometheus.bearerTokenKey=token",
+                  "prometheus.headersKey=headers")
+    _check("[chart] bearer token rendered as secretKeyRef",
+           "name: PROMETHEUS_BEARER_TOKEN" in out and "name: prom-creds" in out and "key: token" in out, True)
+    _check("[chart] headers JSON rendered as secretKeyRef",
+           "name: PROMETHEUS_HEADERS" in out and "key: headers" in out, True)
+    rc, out = _cj("prometheus.existingSecret=prom-creds", "prometheus.basicAuthUsernameKey=user",
+                  "prometheus.basicAuthPasswordKey=pass")
+    _check("[chart] basic auth username + password rendered as secretKeyRefs",
+           "name: PROMETHEUS_BASIC_AUTH_USERNAME" in out and "name: PROMETHEUS_BASIC_AUTH_PASSWORD" in out, True)
+    rc, _o = _cj("prometheus.bearerTokenKey=token")
+    _check("[chart] credential key without existingSecret fails the render", rc != 0, True)
+    rc, _o = _cj("prometheus.existingSecret=s", "prometheus.bearerTokenKey=t",
+                 "prometheus.basicAuthUsernameKey=u", "prometheus.basicAuthPasswordKey=p")
+    _check("[chart] bearer + basic together fails the render", rc != 0, True)
+    rc, _o = _cj("prometheus.existingSecret=s", "prometheus.basicAuthUsernameKey=u")
+    _check("[chart] basic username without password key fails the render", rc != 0, True)
+    r = subprocess.run([helm, "template", "kru", chart_dir,
+                        "--set", "config.prometheusUrl=http://p:9090", "--set", "config.writebackMode=direct",
+                        "--set", "config.prometheusHeaders.X-Tenant-Id=acme",
+                        "--show-only", "templates/configmap.yaml"], capture_output=True, text=True)
+    _check("[chart] plain tenant header lands in the ConfigMap",
+           "prometheusHeaders:" in r.stdout and "X-Tenant-Id: acme" in r.stdout, True)
+    _check("[chart] no credential value ever lands in the ConfigMap",
+           "PROMETHEUS_BEARER_TOKEN" in r.stdout, False)
+    _prom.configure_request_auth()
+
+
+def section_webhook_tls_existing_secret() -> None:
+    """webhook.tls.mode — `self` (in-process reconciler) vs `existingSecret`
+    (operator-provided kubernetes.io/tls Secret, caBundle from chart values).
+
+    In `existingSecret` mode the reconciler must never create/patch the Secret
+    nor patch a caBundle, the chart must drop Secret write permissions, and a
+    rotated Secret must reach the TLS server without a Secret read via the API.
+    """
+    _section("Webhook TLS — existingSecret mode (chart render + reconciler no-op + reload)")
+
+    import shutil
+    import subprocess
+    import tempfile
+    import time as _time
+
+    # ── chart ────────────────────────────────────────────────────────────
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    pem_b64 = base64.b64encode(
+        b"-----BEGIN CERTIFICATE-----\nMIIBqa\n-----END CERTIFICATE-----\n").decode()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable — chart asserts skipped")
+    else:
+        def _tpl(show: str, *sets):
+            cmd = [helm, "template", "kru", chart_dir,
+                   "--set", "config.prometheusUrl=http://p:9090",
+                   "--set", "config.writebackMode=direct",
+                   "--set", "webhook.enabled=true",
+                   "--show-only", show]
+            for kv in sets:
+                cmd += ["--set", kv]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            return r.returncode, r.stdout + r.stderr
+
+        ext = ["webhook.tls.mode=existingSecret", "webhook.tls.secretName=acme-webhook-tls",
+               f"webhook.tls.caBundle={pem_b64}", "webhook.validating.enabled=true"]
+
+        # default (self) — behaviour unchanged
+        rc, dep = _tpl("templates/webhook/deployment.yaml")
+        _check("[tls-self] default render ok", rc, 0)
+        _check("[tls-self] cert volume stays an emptyDir",
+               "- name: cert\n          emptyDir: {}" in dep, True)
+        _check("[tls-self] WEBHOOK_TLS_MODE=self injected",
+               'name: WEBHOOK_TLS_MODE\n              value: "self"' in dep, True)
+        rc, mwc = _tpl("templates/webhook/mutatingwebhookconfiguration.yaml")
+        _check("[tls-self] MWC renders no caBundle (reconciler owns it)", "caBundle" in mwc, False)
+        rc, rbac = _tpl("templates/webhook/rbac.yaml")
+        _check("[tls-self] webhook Role with Secret write verbs still rendered",
+               'resources: ["secrets"]' in rbac and '"create", "update", "patch"' in rbac, True)
+        _check("[tls-self] MWC patch rule still rendered",
+               "mutatingwebhookconfigurations" in rbac, True)
+
+        # existingSecret
+        rc, dep = _tpl("templates/webhook/deployment.yaml", *ext)
+        _check("[tls-ext] render ok", rc, 0)
+        _check("[tls-ext] cert volume is the operator's Secret",
+               "- name: cert\n          secret:\n            secretName: \"acme-webhook-tls\"" in dep, True)
+        _check("[tls-ext] cert volume mounted read-only",
+               "mountPath: /var/run/kube-resource-updater/cert\n              readOnly: true" in dep, True)
+        _check("[tls-ext] WEBHOOK_TLS_MODE=existingSecret injected",
+               'name: WEBHOOK_TLS_MODE\n              value: "existingSecret"' in dep, True)
+        _check("[tls-ext] reload interval injected", "WEBHOOK_TLS_RELOAD_INTERVAL_SECONDS" in dep, True)
+        _check("[tls-ext] no reconciler-only env (VWC name) in this mode", "WEBHOOK_VWC" in dep, False)
+        rc, mwc = _tpl("templates/webhook/mutatingwebhookconfiguration.yaml", *ext)
+        _check("[tls-ext] MWC caBundle comes from webhook.tls.caBundle", f'caBundle: "{pem_b64}"' in mwc, True)
+        rc, vwc = _tpl("templates/webhook/validatingwebhookconfiguration.yaml", *ext)
+        _check("[tls-ext] VWC caBundle comes from webhook.tls.caBundle", f'caBundle: "{pem_b64}"' in vwc, True)
+        rc, rbac = _tpl("templates/webhook/rbac.yaml", *ext)
+        _check("[tls-ext] RBAC render ok", rc, 0)
+        _check("[tls-ext] no Secret permission of any kind", "secrets" in rbac, False)
+        _check("[tls-ext] no Role / RoleBinding at all (nothing namespaced left to grant)",
+               "kind: Role\n" in rbac or "kind: RoleBinding" in rbac, False)
+        _check("[tls-ext] no admission-configuration patch rights",
+               "webhookconfigurations" in rbac, False)
+        _check("[tls-ext] CR watch rule kept", "resourceoverrides" in rbac, True)
+
+        # validation
+        rc, _o = _tpl("templates/webhook/deployment.yaml", "webhook.tls.mode=bogus")
+        _check("[tls-validate] unknown mode fails the render", rc != 0, True)
+        rc, o = _tpl("templates/webhook/deployment.yaml", "webhook.tls.mode=existingSecret",
+                     f"webhook.tls.caBundle={pem_b64}")
+        _check("[tls-validate] existingSecret without secretName fails", (rc != 0, "secretName" in o), (True, True))
+        rc, o = _tpl("templates/webhook/deployment.yaml", "webhook.tls.mode=existingSecret",
+                     "webhook.tls.secretName=s")
+        _check("[tls-validate] existingSecret without caBundle fails (apiserver would not trust it)",
+               (rc != 0, "caBundle" in o), (True, True))
+        rc, o = _tpl("templates/webhook/deployment.yaml", "webhook.tls.mode=existingSecret",
+                     "webhook.tls.secretName=s", "webhook.tls.caBundle=bm90LWEtcGVt")
+        _check("[tls-validate] caBundle that is not a base64 PEM certificate fails", rc != 0, True)
+        rc, o = _tpl("templates/webhook/deployment.yaml", "webhook.tls.secretName=s")
+        _check("[tls-validate] secretName with mode self fails (silently ignored otherwise)", rc != 0, True)
+        rc, o = _tpl("templates/webhook/deployment.yaml", f"webhook.tls.caBundle={pem_b64}")
+        _check("[tls-validate] tls.caBundle with mode self fails", rc != 0, True)
+
+    # ── reconciler ───────────────────────────────────────────────────────
+    try:
+        from src.webhook_cert import CertReconciler, _generate_cert
+    except ModuleNotFoundError as exc:
+        if exc.name == "cryptography":
+            print(f"  [{_SKIP}] cryptography not installed locally — reconciler asserts skipped")
+            return
+        raise
+
+    svc, ns = "kube-resource-updater-webhook", "kube-resource-updater"
+    mat = _generate_cert(svc, ns)
+    mat2 = _generate_cert(svc, ns)
+
+    def _write(d, m):
+        for name, data in (("tls.crt", m.cert_pem), ("tls.key", m.key_pem), ("ca.crt", m.ca_pem)):
+            with open(os.path.join(d, name), "wb") as fh:
+                fh.write(data)
+
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, mat)
+        core, adm = MagicMock(), MagicMock()
+        rec = CertReconciler(secret_name="s", namespace=ns, service_name=svc,
+                             webhook_configuration_name="mwc", validating_webhook_configuration_name="vwc",
+                             cert_dir=d, core_v1=core, admission_v1=adm, mode="existingSecret",
+                             reload_interval_seconds=0.05)
+        rec.run_once_blocking()
+        _check("[recon-ext] bootstrap makes no Secret API call at all", core.method_calls, [])
+        _check("[recon-ext] bootstrap makes no admission-configuration API call at all", adm.method_calls, [])
+        with open(os.path.join(d, "tls.crt"), "rb") as fh:
+            _check("[recon-ext] mounted cert left untouched", fh.read(), mat.cert_pem)
+
+        # background loop: still no API traffic, never exits the process on a healthy cert
+        with patch("src.webhook_cert.os._exit") as ex:
+            rec.start()
+            _time.sleep(0.3)
+            rec.stop()
+        _check("[recon-ext] watch loop makes no API call", (core.method_calls, adm.method_calls), ([], []))
+        _check("[recon-ext] watch loop never exits the process on a healthy cert", ex.call_count, 0)
+
+        # near-expiry cert: log only — the external issuer owns renewal
+        import datetime as _dt
+        from src import webhook_cert as _wc
+        soon = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(days=3)
+        with patch.object(_wc, "_cert_expiry", return_value=soon), patch("src.webhook_cert.os._exit") as ex:
+            rec._check_external()
+        _check("[recon-ext] near-expiry cert does not regenerate or exit",
+               (ex.call_count, core.method_calls, adm.method_calls), (0, [], []))
+
+    # missing / invalid files fail loudly at bootstrap
+    with tempfile.TemporaryDirectory() as d:
+        rec = CertReconciler(secret_name="s", namespace=ns, service_name=svc, webhook_configuration_name="m",
+                             cert_dir=d, core_v1=MagicMock(), admission_v1=MagicMock(), mode="existingSecret")
+        try:
+            rec.run_once_blocking()
+            raised = False
+        except RuntimeError as exc:
+            raised = "tls.crt" in str(exc)
+        _check("[recon-ext] missing mounted cert → RuntimeError naming the file", raised, True)
+    try:
+        CertReconciler(secret_name="s", namespace=ns, service_name=svc, webhook_configuration_name="m",
+                       cert_dir="/x", core_v1=MagicMock(), admission_v1=MagicMock(), mode="bogus")
+        raised = False
+    except ValueError:
+        raised = True
+    _check("[recon] unknown mode rejected", raised, True)
+
+    # self mode still creates the Secret when it is missing (default behaviour preserved)
+    from kubernetes.client.rest import ApiException
+    with tempfile.TemporaryDirectory() as d:
+        core, adm = MagicMock(), MagicMock()
+        core.read_namespaced_secret.side_effect = ApiException(status=404)
+        core.replace_namespaced_secret.side_effect = ApiException(status=404)
+        adm.read_mutating_webhook_configuration.return_value = MagicMock(webhooks=[])
+        rec = CertReconciler(secret_name="s", namespace=ns, service_name=svc, webhook_configuration_name="mwc",
+                             cert_dir=d, core_v1=core, admission_v1=adm)
+        rec.run_once_blocking()
+        _check("[recon-self] default mode still creates the Secret", core.create_namespaced_secret.call_count, 1)
+
+    # ── hot reload of a rotated mounted cert (no restart, no API) ────────
+    import socket
+    import ssl as _ssl
+    import threading
+    from cryptography import x509
+
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, mat)
+        ctx = _ssl.create_default_context(_ssl.Purpose.CLIENT_AUTH)
+        ctx.load_cert_chain(os.path.join(d, "tls.crt"), os.path.join(d, "tls.key"))
+        rec = CertReconciler(secret_name="s", namespace=ns, service_name=svc, webhook_configuration_name="m",
+                             cert_dir=d, core_v1=MagicMock(), admission_v1=MagicMock(), mode="existingSecret")
+        rec.run_once_blocking()
+        rec.attach_ssl_context(ctx)
+
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+        stop = threading.Event()
+
+        def _accept():
+            srv.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    conn, _a = srv.accept()
+                except OSError:
+                    continue
+                try:
+                    ctx.wrap_socket(conn, server_side=True).close()
+                except OSError:
+                    pass
+        t = threading.Thread(target=_accept, daemon=True)
+        t.start()
+
+        def _served_serial():
+            cctx = _ssl.create_default_context()
+            cctx.check_hostname = False
+            cctx.verify_mode = _ssl.CERT_NONE
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+                with cctx.wrap_socket(raw, server_hostname=svc) as s:
+                    return x509.load_der_x509_certificate(s.getpeercert(binary_form=True)).serial_number
+
+        serial1 = x509.load_pem_x509_certificate(mat.cert_pem).serial_number
+        serial2 = x509.load_pem_x509_certificate(mat2.cert_pem).serial_number
+        _check("[reload] initial cert served", _served_serial(), serial1)
+        _check("[reload] unchanged files → no reload", rec._check_external(), False)
+        _write(d, mat2)
+        _check("[reload] rotated files detected and reloaded", rec._check_external(), True)
+        _check("[reload] live TLS context now serves the rotated cert", _served_serial(), serial2)
+        # half-rotated pair (cert from one issuance, key from another) must not break serving
+        with open(os.path.join(d, "tls.key"), "wb") as fh:
+            fh.write(mat.key_pem)
+        _check("[reload] mismatched key pair is rejected, old cert keeps serving",
+               (rec._check_external(), _served_serial()), (False, serial2))
+        stop.set()
+        t.join(timeout=2)
+        srv.close()
+
+
+def section_limit_policy() -> None:
+    """`limitPolicy: compute | raiseLimitsIfNeeded | keepLimits` (per resource).
+
+    Motivation: runtimes that size themselves from the container limit at
+    render time (JVM heap from the memory limit) and admission policies that
+    require limits >= requests. Invariants checked end to end through the real
+    admission patch builder: a limit present in the pod template survives
+    (unless emitCpuLimits=false drops CPU) and limit >= request on every
+    container.
+    """
+    _section("limitPolicy — compute | raiseLimitsIfNeeded | keepLimits")
+
+    import copy as _copy
+    from types import SimpleNamespace
+    from src.config import ResourceConfig as _RC
+    from src.overrides import parse_annotations
+    from src.webhook_cache import ContainerOverride, ResourceOverride
+    from src.webhook_patch import build_patches
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback import _parse_cpu_m, _parse_memory_bytes
+    from src.writeback_webhook import OomEvent, _build_containers_payload
+
+    P = "kube-resource-updater."
+    M = 1024 * 1024
+
+    # ── config / annotations ─────────────────────────────────────────────
+    d = _RC()
+    _check("[default] limitPolicy defaults to compute (current behaviour)", d.limit_policy, "compute")
+    _check("[default] effective cpu/memory policy inherit the generic one",
+           (d.effective_cpu_limit_policy, d.effective_memory_limit_policy), ("compute", "compute"))
+    _check("[default] limitRaiseRatio defaults to 1.0", d.limit_raise_ratio, 1.0)
+    rc = _RC.from_dict({"limitPolicy": "keepLimits", "memoryLimitPolicy": "raiseLimitsIfNeeded",
+                        "limitRaiseRatio": "1.25"})
+    _check("[config] generic + per-resource policy parsed",
+           (rc.effective_cpu_limit_policy, rc.effective_memory_limit_policy, rc.limit_raise_ratio),
+           ("keepLimits", "raiseLimitsIfNeeded", 1.25))
+    _check("[config] env fallback parsed",
+           (lambda: (os.environ.__setitem__("LIMIT_POLICY", "keepLimits"),
+                     _RC.from_env().limit_policy,
+                     os.environ.pop("LIMIT_POLICY"))[1])(), "keepLimits")
+
+    base = _base_config()
+    eff = resolve_for_workload(base, {P + "limitPolicy": "keepLimits"}, {}).resource
+    _check("[hier] namespace limitPolicy applies to both resources",
+           (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("keepLimits", "keepLimits"))
+    eff = resolve_for_workload(base, {P + "limitPolicy": "keepLimits"},
+                               {P + "memoryLimitPolicy": "compute"}).resource
+    _check("[hier] workload per-resource key overrides the namespace generic key",
+           (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("keepLimits", "compute"))
+    helm = _base_config()
+    helm.resource.cpu_limit_policy = "keepLimits"
+    eff = resolve_for_workload(helm, {}, {P + "limitPolicy": "compute"}).resource
+    _check("[hier] a generic annotation replaces a helm per-resource value (hierarchy holds)",
+           (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("compute", "compute"))
+    eff = resolve_for_workload(base, {P + "memoryLimitPolicy": "keepLimits", P + "cpuLimitPolicy": "keepLimits"},
+                               {P + "limitPolicy": "compute"}).resource
+    _check("[hier] a workload generic limitPolicy resets the NAMESPACE per-resource policies too (specific layer wins)",
+           (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("compute", "compute"))
+    eff = resolve_for_workload(base, {P + "memoryLimitPolicy": "keepLimits", P + "cpuLimitPolicy": "keepLimits"},
+                               {P + "limitPolicy": "raiseLimitsIfNeeded", P + "cpuLimitPolicy": "compute"}).resource
+    _check("[hier] ... but a per-resource key in the same workload layer still beats its generic key",
+           (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("compute", "raiseLimitsIfNeeded"))
+    eff = resolve_for_workload(base, {P + "limitPolicy": "keepLimits"}, {P + "cpuLimitPolicy": "compute"}).resource
+    _check("[hier] a workload per-resource key still overrides a namespace generic one",
+           (eff.effective_cpu_limit_policy, eff.effective_memory_limit_policy), ("compute", "keepLimits"))
+    eff = resolve_for_workload(base, {}, {P + "limitRaiseRatio": "2"}).resource
+    _check("[hier] limitRaiseRatio annotation", eff.limit_raise_ratio, 2.0)
+    parsed = parse_annotations({P + "limitPolicy": "bogus", P + "cpuLimitPolicy": "KEEPLIMITS",
+                                P + "memoryLimitPolicy": "", P + "limitRaiseRatio": "abc"},
+                               scope="workload")
+    _check("[annotation] unknown policy / empty / non-numeric ratio dropped (warning), valid kept",
+           parsed, {"cpuLimitPolicy": "keepLimits"})
+    eff = resolve_for_workload(base, {}, {P + "limitPolicy": "bogus"}).resource
+    _check("[annotation] a bad annotation leaves the inherited policy in force",
+           eff.effective_memory_limit_policy, "compute")
+
+    def _exit(rc_):
+        cfg_ = _base_config()
+        cfg_.create_mr = False
+        cfg_.prometheus_url = "http://prom:9090"
+        cfg_.resource = rc_
+        try:
+            cfg_.validate()
+            return None
+        except SystemExit as exc:
+            return exc.code
+    _check("[validate] unknown limitPolicy rejected", _exit(_RC(limit_policy="bogus")), 2)
+    _check("[validate] unknown per-resource policy rejected", _exit(_RC(cpu_limit_policy="nope")), 2)
+    _check("[validate] limitRaiseRatio < 1 rejected (would leave limit < request)",
+           _exit(_RC(limit_raise_ratio=0.9)), 2)
+    _check("[validate] valid policy accepted", _exit(_RC(limit_policy="keepLimits", limit_raise_ratio=1.5)), None)
+
+    # ── payload ──────────────────────────────────────────────────────────
+    def _cfg(**kw):
+        c = _base_config()
+        c.prometheus_url = "http://prom:9090"
+        for k, v in kw.items():
+            if hasattr(c.resource, k):
+                setattr(c.resource, k, v)
+            else:
+                setattr(c, k, v)
+        return c
+
+    def _rec(template=None):
+        return _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                     containers=[_CRec(container_name="app", template_resources=template or {})])
+
+    def _build(cfg, template=None, live=None, events=None, prom=None, state_extra=None):
+        prom = prom or SimpleNamespace(cpu_request_m=200, memory_request_bytes=128 * M,
+                                       cpu_limit_m=800, memory_limit_bytes=384 * M)
+        state = dict(state_extra or {})
+        if live is not None:
+            state["containers"] = {"app": live}
+        with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", return_value=prom):
+            payload, ann, _h = _build_containers_payload(
+                _rec(template), cfg, oom_state=state or None, oom_events=events or {},
+                oom_eligible=True, health_gate_enabled=False)
+        return payload, ann
+
+    def _admit(template, payload):
+        """Run the CR through the real patch builder on a pod with `template`; return final resources."""
+        pod = {"metadata": {"namespace": "ns", "annotations": {"a": "b"}},
+               "spec": {"containers": [{"name": "app", "resources": _copy.deepcopy(template)}]}}
+        if not template:
+            pod["spec"]["containers"][0].pop("resources")
+        ro = ResourceOverride(
+            namespace="ns", name="api", selector_match_labels={},
+            containers=tuple(ContainerOverride(name=e["name"], requests=e.get("requests", {}),
+                                               limits=e.get("limits", {}), limits_set="limits" in e)
+                             for e in payload))
+        res = pod["spec"]["containers"][0].setdefault("resources", {})
+        for op in build_patches(pod, [ro]):
+            if not op.path.startswith("/spec/containers/0/resources"):
+                continue
+            rest = op.path[len("/spec/containers/0/resources"):].strip("/")
+            if rest == "":
+                res.clear()
+                res.update(op.value)
+            elif op.op == "remove":
+                res.pop(rest, None)
+            else:
+                res[rest] = op.value
+        return res
+
+    def _ge(lim, req, key):
+        parse = _parse_cpu_m if key == "cpu" else _parse_memory_bytes
+        return parse(lim) >= parse(req)
+
+    T = {"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "500m", "memory": "256Mi"}}
+
+    # compute (default) is unchanged
+    p, _a = _build(_cfg(), T)
+    _check("[compute] default emits the Prometheus-computed limits",
+           p[0]["limits"], {"cpu": "800m", "memory": "384Mi"})
+
+    # keepLimits
+    p, _a = _build(_cfg(limit_policy="keepLimits"), T)
+    _check("[keep] no limits emitted at all (pod keeps its template limits)", "limits" in p[0], False)
+    _check("[keep] requests still computed", p[0]["requests"], {"cpu": "200m", "memory": "128Mi"})
+    _check("[keep] admitted pod still has the template limits", _admit(T, p)["limits"], T["limits"])
+    big = SimpleNamespace(cpu_request_m=900, memory_request_bytes=512 * M, cpu_limit_m=2000, memory_limit_bytes=1024 * M)
+    p, _a = _build(_cfg(limit_policy="keepLimits"), T, prom=big)
+    _check("[keep] request above the template limit is clamped to it (cpu + memory)",
+           p[0]["requests"], {"cpu": "500m", "memory": "256Mi"})
+    _check("[keep] clamped request keeps limit >= request after admission",
+           all(_ge(_admit(T, p)["limits"][k], p[0]["requests"][k], k) for k in ("cpu", "memory")), True)
+    p, _a = _build(_cfg(limit_policy="keepLimits"), {}, prom=big)
+    _check("[keep] template without limits: nothing emitted, nothing to clamp against",
+           ("limits" in p[0], p[0]["requests"]), (False, {"cpu": "900m", "memory": "512Mi"}))
+    p, _a = _build(_cfg(limit_policy="keepLimits"), {"limits": {"memory": "256Mi"}}, prom=big)
+    _check("[keep] only the resource that has a template limit is clamped",
+           p[0]["requests"], {"cpu": "900m", "memory": "256Mi"})
+    p, _a = _build(_cfg(limit_policy="keepLimits", min_memory_request_mi=512), T, prom=big)
+    _check("[keep] the limit clamp wins over a request floor (request > limit would be rejected)",
+           p[0]["requests"]["memory"], "256Mi")
+    live_hi = {"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "4", "memory": "2Gi"}}
+    p, _a = _build(_cfg(limit_policy="keepLimits", grow_only=True), T, live=live_hi)
+    _check("[keep] growOnly cannot resurrect a larger live CR limit", "limits" in p[0], False)
+    p, _a = _build(_cfg(limit_policy="keepLimits", max_change_percent=10), T, live=live_hi)
+    _check("[keep] maxChangePercent still caps the request, limit untouched",
+           ("limits" in p[0], p[0]["requests"]["memory"]), (False, "70Mi"))
+
+    # mixed resources: pin the kept limit, otherwise the webhook's whole-subtree replace would drop it
+    p, _a = _build(_cfg(memory_limit_policy="keepLimits"), T)
+    _check("[mixed] cpu computed + memory kept: memory limit pinned to the template value",
+           p[0]["limits"], {"cpu": "800m", "memory": "256Mi"})
+    _check("[mixed] admitted pod keeps its template memory limit",
+           _admit(T, p)["limits"]["memory"], "256Mi")
+    p, _a = _build(_cfg(cpu_limit_policy="keepLimits"), T)
+    _check("[mixed] cpu kept + memory computed: cpu limit pinned",
+           p[0]["limits"], {"cpu": "500m", "memory": "384Mi"})
+
+    # raiseLimitsIfNeeded
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), T)
+    _check("[raise] request below the limit: limit left alone (nothing emitted)",
+           "limits" in p[0], False)
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), T, prom=big)
+    _check("[raise] request above the limit: limit raised to the request (ratio 1.0)",
+           p[0]["limits"], {"cpu": "900m", "memory": "512Mi"})
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded", limit_raise_ratio=1.5), T, prom=big)
+    _check("[raise] configurable ratio: limit = request x 1.5",
+           p[0]["limits"], {"cpu": "1350m", "memory": "768Mi"})
+    only_mem = SimpleNamespace(cpu_request_m=200, memory_request_bytes=512 * M, cpu_limit_m=800, memory_limit_bytes=384 * M)
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), T, prom=only_mem)
+    _check("[raise] only the resource whose request exceeds its limit is raised (cpu limit pinned)",
+           p[0]["limits"], {"cpu": "500m", "memory": "512Mi"})
+    live_lim = {"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "1", "memory": "300Mi"}}
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), T, live=live_lim)
+    _check("[raise] the pod TEMPLATE limit is the base, not the live CR's: limits return to the template",
+           "limits" in p[0], False)
+    _check("[raise] admitted pod gets the template limits back",
+           _admit(T, p)["limits"], T["limits"])
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), T, live=live_lim, prom=big)
+    _check("[raise] request above the template limit: raised to the request regardless of the live CR",
+           p[0]["limits"], {"cpu": "900m", "memory": "512Mi"})
+    big_t = {"requests": {"memory": "64Mi"}, "limits": {"memory": "4Gi"}}
+    live_c = {"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "400m", "memory": "1200Mi"}}
+    p, _a = _build(_cfg(memory_limit_policy="raiseLimitsIfNeeded", cpu_limit_policy="keepLimits"), big_t, live=live_c)
+    _check("[raise] switching from compute: template 4Gi + live CR 1200Mi -> back to 4Gi (no limits emitted)",
+           "limits" in p[0], False)
+    _check("[raise] ... and the admitted pod runs with the template's 4Gi",
+           _admit(big_t, p).get("limits", {}).get("memory"), "4Gi")
+    p, _a = _build(_cfg(memory_limit_policy="raiseLimitsIfNeeded"), big_t, live=live_c,
+                   prom=SimpleNamespace(cpu_request_m=200, memory_request_bytes=5 * 1024 * M,
+                                        cpu_limit_m=800, memory_limit_bytes=384 * M))
+    _check("[raise] request 5Gi > template 4Gi: raised to the request; the next sync derives it again from the template",
+           p[0]["limits"]["memory"], "5Gi")
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded"), {}, prom=big)
+    _check("[raise] no limit anywhere: none invented", "limits" in p[0], False)
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded", limit_raise_ratio=2, max_memory_limit_mi=600), T, prom=big)
+    _check("[raise] ratio is trimmed by maxMemoryLimitMi but never below the request",
+           p[0]["limits"]["memory"], "600Mi")
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded", max_memory_limit_mi=400), T, prom=big)
+    # The max* ceiling is a hard invariant (step 5 runs before the policy
+    # assert): it lowers the request to the clamped limit instead of letting
+    # the raised limit climb past it, and limit >= request still holds.
+    _check("[raise] a limit ceiling below the request wins: request lowered to it, limit >= request",
+           (p[0]["requests"]["memory"], p[0]["limits"]["memory"]), ("400Mi", "400Mi"))
+    p, _a = _build(_cfg(limit_policy="raiseLimitsIfNeeded", shrink_only=True), T, prom=big,
+                   live={"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "500m", "memory": "256Mi"}})
+    _check("[raise] shrinkOnly cannot leave limit < request (the invariant wins)",
+           _ge(p[0].get("limits", {}).get("memory", "256Mi"), p[0]["requests"]["memory"], "memory"), True)
+
+    # emitCpuLimits interplay
+    p, _a = _build(_cfg(limit_policy="keepLimits", emit_cpu_limits=False), T)
+    _check("[emitCpu] keepLimits + emitCpuLimits=false: cpu limit dropped, memory limit pinned",
+           p[0]["limits"], {"memory": "256Mi"})
+    _check("[emitCpu] admitted pod: memory limit kept, cpu limit gone",
+           _admit(T, p)["limits"], {"memory": "256Mi"})
+    p, _a = _build(_cfg(limit_policy="keepLimits", emit_cpu_limits=False), {"limits": {"cpu": "500m"}})
+    _check("[emitCpu] only a cpu template limit: explicit empty limits removes it", p[0]["limits"], {})
+    p, _a = _build(_cfg(cpu_limit_policy="raiseLimitsIfNeeded", emit_cpu_limits=False), T, prom=big)
+    _check("[emitCpu] emitCpuLimits=false wins over a cpu policy; memory policy compute untouched",
+           p[0]["limits"], {"memory": "1Gi"})
+    p, _a = _build(_cfg(limit_policy="keepLimits", emit_cpu_limits=False), T, prom=big)
+    _check("[emitCpu] no cpu clamp when no cpu limit will be in force (memory still clamped)",
+           p[0]["requests"], {"cpu": "900m", "memory": "256Mi"})
+
+    # OOM interplay: the bump still raises the memory limit — that is the point
+    trap = OomEvent(namespace="ns", workload_name="api", container="app",
+                    finished_at="2026-01-01T00:00:00Z", trap_limit_bytes=256 * M)
+    for pol in ("keepLimits", "raiseLimitsIfNeeded"):
+        p, ann = _build(_cfg(limit_policy=pol), T, events={"app": trap})
+        _check(f"[oom/{pol}] fresh OOM raises the memory limit to trap x oomBumpFactor",
+               p[0]["limits"]["memory"], "384Mi")
+        _check(f"[oom/{pol}] cpu limit still pinned to the template", p[0]["limits"]["cpu"], "500m")
+        _check(f"[oom/{pol}] floor annotation recorded",
+               ann.get("kube-resource-updater.io/oom-floor.app"), "384Mi")
+        _check(f"[oom/{pol}] limit >= request after admission",
+               all(_ge(_admit(T, p)["limits"][k], p[0]["requests"][k], k) for k in ("cpu", "memory")), True)
+        sticky = {"floor": {"app": 384 * M}, "last_event": {"app": "2026-01-01T00:00:00Z"},
+                  "containers": {"app": {"requests": p[0]["requests"], "limits": p[0]["limits"]}}}
+        p2, _a = _build(_cfg(limit_policy=pol), T, state_extra=sticky)
+        _check(f"[oom/{pol}] sticky floor keeps the bumped memory limit on later syncs",
+               p2[0]["limits"]["memory"], "384Mi")
+    p, _a = _build(_cfg(limit_policy="keepLimits"), T, events={"app": trap}, prom=big)
+    _check("[oom/keep] request clamp follows the bumped limit, not the template's",
+           _parse_memory_bytes(p[0]["requests"]["memory"]) <= _parse_memory_bytes(p[0]["limits"]["memory"]), True)
+    p, ann = _build(_cfg(limit_policy="keepLimits", shrink_only=True), T, events={"app": trap},
+                    live={"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "500m", "memory": "256Mi"}})
+    _check("[oom/keep] shrinkOnly still suppresses the bump (existing precedence kept)",
+           "kube-resource-updater.io/oom-floor.app" in ann, False)
+
+    # ── invariants over the whole matrix, end to end through admission ───
+    bad = []
+    for pol in ("compute", "keepLimits", "raiseLimitsIfNeeded"):
+        for emit_cpu in (True, False):
+            for tmpl in (T, {}, {"limits": {"memory": "256Mi"}}, {"limits": {"cpu": "500m"}}):
+                for pr in (None, big):
+                    for ev in (None, trap):
+                        for mn in (0, 300):
+                            cfg = _cfg(limit_policy=pol, emit_cpu_limits=emit_cpu, min_memory_request_mi=mn)
+                            payload, _a = _build(cfg, tmpl, prom=pr, events={"app": ev} if ev else None)
+                            if not payload:
+                                continue
+                            res = _admit(tmpl, payload)
+                            lim, req = res.get("limits", {}), res.get("requests", {})
+                            for k in ("cpu", "memory"):
+                                if lim.get(k) and req.get(k) and not _ge(lim[k], req[k], k):
+                                    bad.append(("lim<req", pol, emit_cpu, k, lim, req))
+                                if pol != "compute" and (tmpl.get("limits") or {}).get(k) and not lim.get(k) \
+                                        and not (k == "cpu" and not emit_cpu):
+                                    bad.append(("template limit lost", pol, emit_cpu, k, lim))
+    _check("[invariants] limit >= request and template limits preserved over policy x emitCpu x template x oom x floor",
+           bad[:3], [])
+
+    # ── chart ────────────────────────────────────────────────────────────
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if helm and os.path.isdir(chart_dir):
+        def _cm(*sets):
+            cmd = [helm, "template", "kru", chart_dir, "--set", "config.prometheusUrl=http://p:9090",
+                   "--set", "config.writebackMode=direct", "--show-only", "templates/configmap.yaml"]
+            for kv in sets:
+                cmd += ["--set", kv]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            return r.returncode, r.stdout + r.stderr
+        rc_, out = _cm()
+        _check("[chart] default renders limitPolicy: compute", (rc_, "limitPolicy: compute" in out), (0, True))
+        rc_, out = _cm("config.limitPolicy=keepLimits", "config.memoryLimitPolicy=raiseLimitsIfNeeded",
+                       "config.limitRaiseRatio=1.5")
+        _check("[chart] policies and ratio reach the ConfigMap",
+               ("limitPolicy: keepLimits" in out, "memoryLimitPolicy: raiseLimitsIfNeeded" in out,
+                "limitRaiseRatio: \"1.5\"" in out), (True, True, True))
+        rc_, _o = _cm("config.limitPolicy=bogus")
+        _check("[chart] unknown policy rejected by the schema", rc_ != 0, True)
+        rc_, _o = _cm("config.cpuLimitPolicy=bogus")
+        _check("[chart] unknown per-resource policy rejected by the schema", rc_ != 0, True)
+        with open(os.path.join(chart_dir, "values.yaml"), encoding="utf-8") as fh:
+            _vals = fh.read()
+        _check("[chart] values.yaml documents @param config.limitPolicy", "@param config.limitPolicy " in _vals, True)
+
+
+def _run_cmd_sync(cfg, *, write_back=None, preflight=0):
+    """Drive main.cmd_sync end to end against fakes; returns (rc, write-back kwargs)."""
+    import argparse as _ap
+    import main as _main
+    from types import SimpleNamespace as _NsT
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                containers=[_CRec(container_name="app")])
+    captured: dict = {}
+    with patch("main.Config") as mock_cfg_cls, patch("main._log_module.setup"), \
+         patch("main.load_config"), patch("main._prometheus_preflight", return_value=preflight) as pf, \
+         patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns", annotations={})]), \
+         patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
+         patch("src.writeback_webhook.fetch_oom_state", return_value={}), \
+         patch("src.writeback_webhook.detect_oom_events", return_value={}), \
+         patch("main.write_back_webhook_all",
+               side_effect=write_back or (lambda **kw: captured.update(kw))):
+        mock_cfg_cls.load.return_value = cfg
+        rc = _main.cmd_sync(_ap.Namespace(mr=None))
+    return rc, captured, pf
+
+
+def _direct_cfg():
+    c = _base_config()
+    c.create_mr = False
+    c.writeback_mode = "direct"
+    c.prometheus_url = "http://prom:9090"
+    return c
+
+
+def section_review_fix_1_ratio_and_workload_isolation() -> None:
+    """Review fix 1: a hostile limitRaiseRatio cannot crash the sync, and any
+    single workload's failure is isolated (logged, skipped, counted)."""
+    _section("Review fix 1 — limitRaiseRatio hardening + per-workload error isolation")
+
+    from types import SimpleNamespace
+    from src.limit_policy import apply_limit_policy
+    from src.overrides import parse_annotations
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback import ResourceBounds
+    import src.writeback_webhook as _wb
+
+    P = "kube-resource-updater."
+    for bad in ("nan", "inf", "-inf", "1e9", "0.5", "-1", "abc", "11"):
+        _check(f"[ratio-annotation] {bad!r} rejected (warn + ignore)",
+               parse_annotations({P + "limitRaiseRatio": bad}, scope="workload"), {})
+    _check("[ratio-annotation] 1.5 accepted",
+           parse_annotations({P + "limitRaiseRatio": "1.5"}, scope="workload"), {"limitRaiseRatio": 1.5})
+
+    M = 1024 * 1024
+    for ratio, want in ((float("nan"), "300Mi"), (float("inf"), "3000Mi"), (1e9, "3000Mi"), (0.1, "300Mi")):
+        try:
+            out, _p, _n = apply_limit_policy(
+                {"requests": {"memory": "300Mi"}}, cpu_policy="compute", memory_policy="raiseLimitsIfNeeded",
+                raise_ratio=ratio, live=None, template={"limits": {"memory": "256Mi"}}, bounds=ResourceBounds())
+            got = out["limits"]["memory"]
+        except Exception as exc:  # noqa: BLE001
+            got = f"raised {type(exc).__name__}"
+        _check(f"[ratio-clamp] apply_limit_policy(ratio={ratio}) stays finite and sane", got, want)
+
+    # ── per-workload isolation ───────────────────────────────────────────
+    def _rec(name):
+        return _WRec(name=name, namespace="ns", target_kind="Deployment", target_name=name,
+                     containers=[_CRec(container_name="app")])
+    cfg = _base_config()
+    cfg.prometheus_url = "http://prom:9090"
+    real = _wb._build_containers_payload
+
+    def _flaky(rec, *a, **kw):
+        if rec.target_name == "boom":
+            raise ValueError("synthetic failure")
+        return [{"name": "app", "requests": {"cpu": "10m"}}], {}, {}
+    _wb.reset_workload_build_errors()
+    with patch("src.writeback_webhook._build_containers_payload", side_effect=_flaky):
+        entries, _held = _wb._build_entries([(_rec("boom"), cfg), (_rec("fine"), cfg)])
+    by_name = {e.cr_name: e for e in entries}
+    _check("[isolation] the healthy workload still gets its entry", "fine" in by_name and not by_name["fine"].dry_run, True)
+    _check("[isolation] the failing workload yields a placeholder that preserves its committed CR",
+           ("boom" in by_name, by_name.get("boom") and by_name["boom"].dry_run), (True, True))
+    _check("[isolation] the failure is counted", _wb.workload_build_errors(), [("ns", "boom")])
+    del real
+
+    # a real hostile config value through the real builder: no exception escapes
+    hostile = _base_config()
+    hostile.prometheus_url = "http://prom:9090"
+    hostile.resource.limit_policy = "raiseLimitsIfNeeded"
+    hostile.resource.limit_raise_ratio = float("nan")
+    r2 = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+               containers=[_CRec(container_name="app",
+                                 template_resources={"limits": {"memory": "256Mi"}})])
+    prom = SimpleNamespace(cpu_request_m=200, memory_request_bytes=512 * M, cpu_limit_m=800, memory_limit_bytes=1024 * M)
+    _wb.reset_workload_build_errors()
+    with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", return_value=prom):
+        entries, _h = _wb._build_entries([(r2, hostile)])
+    _check("[isolation] NaN ratio reaching the builder no longer aborts (clamped)",
+           (len(entries), _wb.workload_build_errors()), (1, []))
+
+    # ── cmd_sync: errors → exit 1 but the run completes ──────────────────
+    def _wb_with_error(**kw):
+        _wb._WORKLOAD_BUILD_ERRORS.append(("ns", "api"))
+        return [("https://x/pull/1", ["ns"])]
+    rc, _cap, _pf = _run_cmd_sync(_direct_cfg(), write_back=_wb_with_error)
+    _check("[isolation] a workload error makes the sync exit 1 after finishing the run", rc, 1)
+    rc, _cap, _pf = _run_cmd_sync(_direct_cfg(), write_back=lambda **kw: [("https://x/pull/1", ["ns"])])
+    _check("[isolation] a clean run still exits 0", rc, 0)
+
+
+def section_review_fix_2_oom_bump_alignment() -> None:
+    """Review fix 2: an OOM bump target that is not a whole number of Mi must
+    still take effect under every limit policy (it was silently dropped)."""
+    _section("Review fix 2 — OOM bump target rounded up to a whole Mi")
+
+    from types import SimpleNamespace
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback import _parse_memory_bytes
+    from src.writeback_webhook import OomEvent, _build_containers_payload
+
+    M = 1024 * 1024
+    for tmpl_mem in ("512M", "2G"):
+        trap_b = _parse_memory_bytes(tmpl_mem)
+        raw_target = int(trap_b * 1.5)
+        rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                    containers=[_CRec(container_name="app",
+                                      template_resources={"limits": {"memory": tmpl_mem}})])
+        ev = OomEvent(namespace="ns", workload_name="api", container="app",
+                      finished_at="2026-01-01T00:00:00Z", trap_limit_bytes=trap_b)
+        prom = SimpleNamespace(cpu_request_m=100, memory_request_bytes=64 * M, cpu_limit_m=200,
+                               memory_limit_bytes=128 * M)
+        for pol in ("compute", "keepLimits", "raiseLimitsIfNeeded"):
+            cfg = _base_config()
+            cfg.prometheus_url = "http://prom:9090"
+            cfg.resource.limit_policy = pol
+            with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", return_value=prom):
+                payload, ann, _h = _build_containers_payload(
+                    rec, cfg, oom_state=None, oom_events={"app": ev}, oom_eligible=True,
+                    health_gate_enabled=False)
+            lim = payload[0].get("limits", {}).get("memory", "")
+            lim_b = _parse_memory_bytes(lim) if lim else 0
+            tag = f"[oom-align {tmpl_mem}/{pol}]"
+            _check(f"{tag} memory limit covers the bump target (no rounding loss)", lim_b >= raw_target, True)
+            _check(f"{tag} limit is a whole number of Mi", lim_b % M, 0)
+            _check(f"{tag} floor annotation recorded (bump took effect)",
+                   "kube-resource-updater.io/oom-floor.app" in ann, True)
+            _check(f"{tag} history recorded", "kube-resource-updater.io/oom-boost-history.app" in ann, True)
+            _check(f"{tag} event consumed AND floor present (not consumed silently)",
+                   ("kube-resource-updater.io/oom-last-event.app" in ann,
+                    "kube-resource-updater.io/oom-floor.app" in ann), (True, True))
+
+
+def section_review_fix_3_secret_hygiene() -> None:
+    """Review fix 3: header/credential values are validated with requests' own
+    rules (incl. env/Secret-sourced ones) and never reach a log line."""
+    _section("Review fix 3 — Prometheus credential validation + exception sanitising")
+
+    import logging
+    import tempfile
+    import src.prometheus as _prom
+    from src.config import Config as _Config
+
+    def _exit(cfg):
+        try:
+            cfg.validate()
+            return None
+        except SystemExit as exc:
+            return exc.code
+
+    def _cfg(**kw):
+        c = _base_config()
+        c.prometheus_url = "http://p:9090"
+        c.create_mr = False
+        c.git_token = "t"
+        for k, v in kw.items():
+            setattr(c, k, v)
+        return c
+
+    SECRET = "s3cr3t-value-XYZ"
+    bad_values = {
+        "leading space": " " + SECRET,
+        "trailing space": SECRET + " ",
+        "embedded newline": SECRET + "\nX-Evil: 1",
+        "control char": SECRET + "\x00",
+        "non-latin1": SECRET + "☃",
+    }
+    for label, val in bad_values.items():
+        _check(f"[validate] header value with {label} rejected", _exit(_cfg(prometheus_headers={"X-Tenant-Id": val})), 2)
+        _check(f"[validate] bearer token with {label} rejected",
+               _exit(_cfg(prometheus_bearer_token=val)), 2)
+    _check("[validate] bearer token containing inner whitespace rejected",
+           _exit(_cfg(prometheus_bearer_token="a b")), 2)
+    _check("[validate] basic username/password with a control char rejected",
+           (_exit(_cfg(prometheus_basic_username="u\n", prometheus_basic_password="p")),
+            _exit(_cfg(prometheus_basic_username="u", prometheus_basic_password="p\x00"))), (2, 2))
+    _check("[validate] basic username containing ':' rejected",
+           _exit(_cfg(prometheus_basic_username="a:b", prometheus_basic_password="p")), 2)
+    _check("[validate] clean header + token accepted",
+           _exit(_cfg(prometheus_headers={"X-Tenant-Id": "acme"}, prometheus_bearer_token="tok")), None)
+
+    # validation errors name the header, never the value
+    class _Cap(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.lines = []
+
+        def emit(self, record):
+            self.lines.append(record.getMessage())
+    cap = _Cap()
+    root = logging.getLogger()
+    root.addHandler(cap)
+    old = root.level
+    root.setLevel(logging.DEBUG)
+    try:
+        _exit(_cfg(prometheus_headers={"X-Tenant-Id": " " + SECRET}))
+        _exit(_cfg(prometheus_bearer_token=SECRET + "\n"))
+        # a request with an invalid header value: requests raises InvalidHeader quoting the value
+        _prom.configure_request_auth(headers={"X-Tenant-Id": " " + SECRET})
+        for c in (_prom._cache, _prom._mem_cache, _prom._req_cpu_cache, _prom._req_mem_cache,
+                  _prom._restart_cache, _prom._sample_count_cache, _prom._scrape_interval_cache):
+            c.clear()
+        u = "http://127.0.0.1:9"
+        _prom.query_memory_max_bytes(u, "ns", "c", "w", "7d")
+        _prom.query_cpu_request_m(u, "ns", "c", "w", 0.9, "3d")
+        _prom.detect_scrape_interval(u)
+        st = _prom.check_connectivity(u)
+        ok, detail = _prom.check_data_access(u)
+        _prom.configure_request_auth(bearer_token=SECRET + "\nX: y")
+        st2 = _prom.check_connectivity(u)
+        ok2, detail2 = _prom.check_data_access(u)
+    finally:
+        root.removeHandler(cap)
+        root.setLevel(old)
+        _prom.configure_request_auth()
+    joined = "\n".join(cap.lines + [st, detail, st2, detail2])
+    _check("[no-leak] no log line / status string contains the secret value", SECRET in joined, False)
+    _check("[no-leak] InvalidHeader is mapped to a fixed message naming the header",
+           "X-Tenant-Id" in detail, True)
+
+    # direct unit: _safe_exc scrubs configured secrets + URL userinfo from arbitrary exceptions
+    _prom.configure_request_auth(bearer_token="tok-ABCDEFG", basic_username="", headers={"X-Api-Key": "key-123456"})
+    msg = _prom._safe_exc(RuntimeError("boom tok-ABCDEFG and key-123456 at http://user:pw@host:9090/x"))
+    _prom.configure_request_auth()
+    _check("[no-leak] _safe_exc scrubs bearer, header values and URL userinfo",
+           any(t in msg for t in ("tok-ABCDEFG", "key-123456", "user:pw")), False)
+
+    # env/Secret-sourced values go through the same rules (from_file path)
+    def _load(env):
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write("config:\n  prometheusUrl: http://p:9090\n")
+            path = f.name
+        try:
+            with patch.dict(os.environ, env, clear=False):
+                return _Config.from_file(path)
+        finally:
+            os.unlink(path)
+    import json as _json
+    c = _load({"PROMETHEUS_HEADERS": _json.dumps({"X-Api-Key": " lead"})})
+    c.create_mr = False
+    c.git_token = "t"
+    c.cr_writeback = CrWritebackConfig(repo_url="https://x", path="o")
+    _check("[validate] Secret-sourced header with leading space rejected", _exit(c), 2)
+    c = _load({"PROMETHEUS_BEARER_TOKEN": "tok\nX: y"})
+    c.create_mr = False
+    c.git_token = "t"
+    c.cr_writeback = CrWritebackConfig(repo_url="https://x", path="o")
+    _check("[validate] Secret-sourced bearer with a newline rejected", _exit(c), 2)
+
+    # check-prometheus validates the Prometheus access config before probing
+    import argparse as _ap
+    import main as _main
+    bad = _cfg(prometheus_headers={"X-Tenant-Id": " lead"})
+    with patch("main.Config") as mc, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("main.check_connectivity", return_value="OK (version: 1)") as cc:
+        mc.load.return_value = bad
+        try:
+            rc = _main.cmd_check_prometheus(_ap.Namespace())
+        except SystemExit as exc:
+            rc = ("exit", exc.code)
+    _check("[check-prometheus] invalid headers rejected before any request", (rc, cc.called), (("exit", 2), False))
+
+
+def section_review_fix_4_6_prometheus_wire() -> None:
+    """Review fixes 4-6 + minor: string-only header values (chart), no redirects
+    (custom headers must not follow a 3xx to another host), stripped basic-auth
+    secrets, and no Authorization in the plain ConfigMap map."""
+    _section("Review fixes 4-6 — header schema, redirects, basic-auth strip, Authorization")
+
+    import json as _json
+    import shutil
+    import subprocess
+    import tempfile
+    import src.prometheus as _prom
+    from src.config import Config as _Config
+
+    # ── 4: chart schema — string-only header values ──────────────────────
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if helm and os.path.isdir(chart_dir):
+        def _tpl(values_yaml):
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+                f.write(values_yaml)
+                path = f.name
+            try:
+                r = subprocess.run([helm, "template", "kru", chart_dir, "-f", path,
+                                    "--set", "config.prometheusUrl=http://p:9090",
+                                    "--set", "config.writebackMode=direct",
+                                    "--show-only", "templates/configmap.yaml"],
+                                   capture_output=True, text=True)
+            finally:
+                os.unlink(path)
+            return r.returncode, r.stdout + r.stderr
+        rc, out = _tpl("config:\n  prometheusHeaders:\n    X-Tenant-Id: \"0042\"\n")
+        _check("[schema] quoted numeric-looking id renders verbatim", (rc, 'X-Tenant-Id: "0042"' in out), (0, True))
+        rc, out = _tpl("config:\n  prometheusHeaders:\n    X-Tenant-Id: 0042\n")
+        _check("[schema] unquoted 0042 (YAML reads it as octal 34) is rejected, not silently mangled", rc != 0, True)
+        rc, out = _tpl("config:\n  prometheusHeaders:\n    X-Tenant-Id: 42\n")
+        _check("[schema] unquoted integer header value rejected", rc != 0, True)
+    else:
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable")
+
+    # ── 5: no redirect following ─────────────────────────────────────────
+    def _resp(status=200, location=None, result=None):
+        m = MagicMock()
+        m.status_code = status
+        m.ok = 200 <= status < 300
+        m.is_redirect = 300 <= status < 400
+        m.headers = {"Location": location} if location else {}
+        m.json.return_value = {"data": {"result": result if result is not None else [{"value": [0, "1"]}]}}
+        return m
+
+    def _clear():
+        for c in (_prom._cache, _prom._mem_cache, _prom._req_cpu_cache, _prom._req_mem_cache,
+                  _prom._restart_cache, _prom._sample_count_cache, _prom._scrape_interval_cache):
+            c.clear()
+        _prom._restart_status.clear()
+
+    seen = []
+
+    def _rec(url, params=None, timeout=None, **kw):
+        seen.append(kw)
+        if "/targets" in url:
+            return _resp()
+        return _resp()
+    _prom.configure_request_auth(headers={"X-Api-Key": "key-123456"})
+    _clear()
+    u = "http://prom-redir:9090"
+    with patch("src.prometheus.requests.get", side_effect=_rec):
+        _prom.detect_scrape_interval(u)
+        _prom.query_cpu_max_m(u, "ns", "c", "w", "7d", "15s")
+        _prom.query_memory_max_bytes(u, "ns", "c", "w", "7d")
+        _prom.query_cpu_request_m(u, "ns", "c", "w", 0.9, "3d")
+        _prom.query_mem_request_bytes(u, "ns", "c", "w", 0.9, "8d")
+        _prom.query_restart_count(u, "ns", "c", "w", "8d")
+        _prom.query_cpu_sample_count(u, "ns", "c", "w", "3d")
+        _prom.query_mem_sample_count(u, "ns", "c", "w", "8d")
+        _prom.check_connectivity(u)
+        _prom.check_data_access(u)
+    _check("[redirect] every Prometheus call (incl. scrape-interval, connectivity, sanity) sets allow_redirects=False",
+           len(seen) >= 12 and all(k.get("allow_redirects") is False for k in seen), True)
+
+    with patch("src.prometheus.requests.get", return_value=_resp(302, "https://other.example.com/prom")):
+        ok, detail = _prom.check_data_access("http://prom-redir:9090")
+        st = _prom.check_connectivity("http://prom-redir:9090")
+    _check("[redirect] 3xx → clear error naming the host and the fix",
+           (ok, "other.example.com" in detail, "prometheusUrl" in detail), (False, True, True))
+    _check("[redirect] check-prometheus does not report OK on a redirect", st.startswith("OK"), False)
+    _clear()
+    with patch("src.prometheus.requests.get", return_value=_resp(301, "https://u:pw@other.example.com/x")) as g:
+        val = _prom.query_memory_max_bytes("http://prom-redir2:9090", "ns", "c", "w", "7d")
+    _check("[redirect] a redirected query yields no value (and never follows)", (val, g.call_count), (None, 1))
+    _prom.configure_request_auth()
+
+    # ── 6 + minor: config parsing ────────────────────────────────────────
+    def _load(cm, env):
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write("config:\n  prometheusUrl: http://p:9090\n" + cm)
+            path = f.name
+        try:
+            with patch.dict(os.environ, env, clear=False):
+                c = _Config.from_file(path)
+        finally:
+            os.unlink(path)
+        c.create_mr = False
+        c.git_token = "t"
+        c.cr_writeback = CrWritebackConfig(repo_url="https://x", path="o")
+        return c
+
+    def _exit(c):
+        try:
+            c.validate()
+            return None
+        except SystemExit as exc:
+            return exc.code
+
+    c = _load("", {"PROMETHEUS_BASIC_AUTH_USERNAME": "svc\n", "PROMETHEUS_BASIC_AUTH_PASSWORD": "pw\r\n"})
+    _check("[basic-strip] username/password from a Secret are stripped like the bearer token",
+           (c.prometheus_basic_username, c.prometheus_basic_password), ("svc", "pw"))
+    _check("[basic-strip] the stripped pair validates", _exit(c), None)
+    for name in ("Authorization", "authorization", "AUTHORIZATION"):
+        c = _load(f"  prometheusHeaders:\n    {name}: Bearer x\n", {})
+        _check(f"[authz] {name} in config.prometheusHeaders rejected (credentials only via Secret)", _exit(c), 2)
+    c = _load("", {"PROMETHEUS_HEADERS": _json.dumps({"Authorization": "Bearer from-secret"})})
+    _check("[authz] a Secret-sourced Authorization header is still allowed", _exit(c), None)
+
+
+def section_review_fix_7_tls_reload_atomicity() -> None:
+    """Review fix 7: the live TLS context is only ever loaded from a private copy
+    of bytes that were already validated together; wiring is tested by behaviour."""
+    _section("Review fix 7 — TLS hot reload atomicity + wiring behaviour")
+
+    import socket
+    import ssl as _ssl
+    import stat
+    import tempfile
+    import threading
+    try:
+        from cryptography import x509
+        from src.webhook_cert import CertReconciler, _generate_cert
+    except ModuleNotFoundError as exc:
+        if exc.name == "cryptography":
+            print(f"  [{_SKIP}] cryptography not installed locally")
+            return
+        raise
+
+    svc, ns = "kube-resource-updater-webhook", "kube-resource-updater"
+    A, B = _generate_cert(svc, ns), _generate_cert(svc, ns)
+
+    def _write(d, m, key=None):
+        for name, data in (("tls.crt", m.cert_pem), ("tls.key", key or m.key_pem), ("ca.crt", m.ca_pem)):
+            with open(os.path.join(d, name), "wb") as fh:
+                fh.write(data)
+
+    def _rec(d):
+        r = CertReconciler(secret_name="s", namespace=ns, service_name=svc, webhook_configuration_name="m",
+                           cert_dir=d, core_v1=MagicMock(), admission_v1=MagicMock(), mode="existingSecret")
+        r.run_once_blocking()
+        return r
+
+    class _Serving:
+        """Real TLS listener on the live context so a broken context fails a handshake."""
+        def __init__(self, ctx):
+            self.srv = socket.socket()
+            self.srv.bind(("127.0.0.1", 0))
+            self.srv.listen(4)
+            self.port = self.srv.getsockname()[1]
+            self.stop = threading.Event()
+            self.t = threading.Thread(target=self._loop, args=(ctx,), daemon=True)
+            self.t.start()
+
+        def _loop(self, ctx):
+            self.srv.settimeout(0.2)
+            while not self.stop.is_set():
+                try:
+                    conn, _a = self.srv.accept()
+                except OSError:
+                    continue
+                try:
+                    ctx.wrap_socket(conn, server_side=True).close()
+                except OSError:
+                    pass
+
+        def serial(self):
+            cctx = _ssl.create_default_context()
+            cctx.check_hostname = False
+            cctx.verify_mode = _ssl.CERT_NONE
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=5) as raw:
+                    with cctx.wrap_socket(raw, server_hostname=svc) as s:
+                        return x509.load_der_x509_certificate(s.getpeercert(binary_form=True)).serial_number
+            except OSError as exc:
+                return f"handshake failed: {type(exc).__name__}"
+
+        def close(self):
+            self.stop.set()
+            self.t.join(timeout=2)
+            self.srv.close()
+
+    sa = x509.load_pem_x509_certificate(A.cert_pem).serial_number
+    sb = x509.load_pem_x509_certificate(B.cert_pem).serial_number
+
+    # ── harmful direction: new cert, OLD key, over a LIVE context ────────
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, A)
+        ctx = _ssl.create_default_context(_ssl.Purpose.CLIENT_AUTH)
+        ctx.load_cert_chain(os.path.join(d, "tls.crt"), os.path.join(d, "tls.key"))
+        r = _rec(d)
+        r.attach_ssl_context(ctx)
+        srv = _Serving(ctx)
+        _write(d, B, key=A.key_pem)  # cert from issuance B, key still from A
+        _check("[harm] mismatched pair is refused", r._check_external(), False)
+        _check("[harm] the live context still serves the previous cert (not left half-loaded)", srv.serial(), sa)
+        _write(d, B)
+        _check("[harm] the consistent rotated pair is then accepted", (r._check_external(), srv.serial()), (True, sb))
+        srv.close()
+
+    # ── files change between validation and live load ────────────────────
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, A)
+        ctx = _ssl.create_default_context(_ssl.Purpose.CLIENT_AUTH)
+        ctx.load_cert_chain(os.path.join(d, "tls.crt"), os.path.join(d, "tls.key"))
+        r = _rec(d)
+        r.attach_ssl_context(ctx)
+        srv = _Serving(ctx)
+        _write(d, B)
+        real_cdc = _ssl.create_default_context
+
+        def _racy(*a, **kw):
+            throwaway = real_cdc(*a, **kw)
+            real_load = throwaway.load_cert_chain
+
+            def _load(certfile, keyfile=None, *x, **y):
+                out = real_load(certfile, keyfile, *x, **y)
+                _write(d, B, key=A.key_pem)  # mounted files go inconsistent right after validation
+                return out
+            return _Proxy(throwaway, _load)
+
+        class _Proxy:
+            def __init__(self, inner, load):
+                self._inner, self.load_cert_chain = inner, load
+
+            def __getattr__(self, n):
+                return getattr(self._inner, n)
+        with patch("src.webhook_cert.ssl.create_default_context", _racy):
+            res = r._check_external()
+        _check("[race] files changing after validation cannot reach the live context",
+               (res, srv.serial()), (True, sb))
+        srv.close()
+
+    # ── the live context loads from a private 0700 copy, never the mounted path ──
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, A)
+        r = _rec(d)
+        _write(d, B)
+        calls = []
+
+        class _LiveCtx:
+            def load_cert_chain(self, certfile, keyfile=None, *a, **k):
+                calls.append((certfile, keyfile,
+                              stat.S_IMODE(os.stat(os.path.dirname(certfile)).st_mode),
+                              stat.S_IMODE(os.stat(certfile).st_mode),
+                              stat.S_IMODE(os.stat(keyfile).st_mode),
+                              open(certfile, "rb").read() == B.cert_pem))
+        r.attach_ssl_context(_LiveCtx())
+        _check("[private-copy] reload succeeds", r._check_external(), True)
+        cf, kf, dmode, cmode, kmode, same = calls[0]
+        _check("[private-copy] live load never reads the mounted paths",
+               (os.path.dirname(cf) != d, os.path.dirname(kf) != d), (True, True))
+        _check("[private-copy] copy dir is 0700 and files 0600", (dmode, cmode, kmode), (0o700, 0o600, 0o600))
+        _check("[private-copy] copy holds exactly the validated bytes", same, True)
+        _check("[private-copy] the copy is removed afterwards", os.path.exists(os.path.dirname(cf)), False)
+
+    # ── interval clamp ───────────────────────────────────────────────────
+    from src.webhook_cert import parse_reload_interval
+    _check("[interval] clamped to >= 1 second",
+           [parse_reload_interval(v) for v in ("0", "-5", "0.2", "45", "nan", "abc", "", None, "inf")],
+           [1.0, 1.0, 1.0, 45.0, 30.0, 30.0, 30.0, 30.0, 30.0])
+
+    # ── wiring, behaviourally ────────────────────────────────────────────
+    import argparse as _ap
+    import main as _main
+    import src.webhook_server as _ws
+
+    def _cmd_webhook(mode, interval="30"):
+        seen = {}
+        with tempfile.TemporaryDirectory() as d:
+            _write(d, A)
+            real_cls = CertReconciler
+
+            class _Spy(real_cls):
+                def __init__(self, **kw):
+                    seen["interval"] = kw.get("reload_interval_seconds")
+                    super().__init__(core_v1=MagicMock(), admission_v1=MagicMock(), **kw)
+                    seen["reconciler"] = self
+
+                def run_once_blocking(self):
+                    if self._mode == "existingSecret":
+                        return super().run_once_blocking()
+
+                def start(self):
+                    seen["started"] = True
+            env = {"WEBHOOK_TLS_MODE": mode, "WEBHOOK_TLS_RELOAD_INTERVAL_SECONDS": interval,
+                   "POD_NAMESPACE": ns, "WEBHOOK_SERVICE": svc}
+            with patch.dict(os.environ, env), patch("main.Config") as mc, patch("main._log_module.setup"), \
+                 patch("main.load_config"), patch("src.k8s.custom_objects_api"), \
+                 patch("src.webhook_cert.CertReconciler", _Spy), \
+                 patch("src.webhook_server.run", side_effect=lambda **kw: seen.update(run=kw)):
+                mc.load.return_value = _base_config()
+                args = _ap.Namespace(port=9443, cert_dir=d, metrics_port=8080)
+                seen["rc"] = _main.cmd_webhook(args)
+        return seen
+
+    s_ext = _cmd_webhook("existingSecret", "0")
+    _check("[wire-main] existingSecret: the reconciler is handed to the server as cert_reloader",
+           s_ext["run"].get("cert_reloader") is s_ext["reconciler"], True)
+    _check("[wire-main] existingSecret: watcher started", s_ext.get("started"), True)
+    _check("[wire-main] reload interval env 0 is clamped to >= 1", s_ext["interval"], 1.0)
+    s_self = _cmd_webhook("self")
+    _check("[wire-main] self mode: no cert_reloader passed", s_self["run"].get("cert_reloader"), None)
+    s_bad = _cmd_webhook("bogus")
+    _check("[wire-main] unknown mode exits 2 without starting the server", (s_bad["rc"], "run" in s_bad), (2, False))
+
+    # webhook_server: run() builds the TLS context through the reloader hook
+    class _Stop(Exception):
+        pass
+    holder = {}
+
+    def _capture(cert_file, key_file, cert_reloader=None):
+        holder["args"] = (cert_file, key_file, cert_reloader)
+        raise _Stop()
+    sentinel = object()
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, A)
+        with patch("src.webhook_server.NamespaceCache"), patch("src.webhook_server.ResourceOverrideCache"), \
+             patch("src.webhook_server.client"), patch("src.webhook_server._build_ssl_context", _capture):
+            try:
+                _ws.run(9443, d, 8080, MagicMock(), status_enabled=False, cert_reloader=sentinel)
+            except _Stop:
+                pass
+    _check("[wire-server] run() passes the cert files and the reloader to the context builder",
+           holder.get("args") and (holder["args"][0].endswith("tls.crt"), holder["args"][2] is sentinel), (True, True))
+
+    class _Reloader:
+        ctx = None
+
+        def attach_ssl_context(self, ctx):
+            self.ctx = ctx
+    rl = _Reloader()
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, A)
+        built = _ws._build_ssl_context(os.path.join(d, "tls.crt"), os.path.join(d, "tls.key"), rl)
+    _check("[wire-server] the built context is attached to the reloader", rl.ctx is built and built is not None, True)
+    _check("[wire-server] no reloader → plain context", _ws._build_ssl_context(
+        *(lambda d: (_write(d, A), (os.path.join(d, "tls.crt"), os.path.join(d, "tls.key")))[1])(
+            tempfile.mkdtemp()), None) is not None, True)
+
+
+def section_review_wiring_behaviour() -> None:
+    """Behavioural wiring checks (replace source greps): the commands really
+    apply the Prometheus headers/auth and run the data-access preflight."""
+    _section("Wiring — cmd_sync / check-prometheus apply Prometheus access (behaviour)")
+
+    import argparse as _ap
+    import main as _main
+    import src.prometheus as _prom
+
+    cfg = _direct_cfg()
+    cfg.prometheus_headers = {"X-Tenant-Id": "acme"}
+    cfg.prometheus_bearer_token = "tok-123"
+    _prom.configure_request_auth()
+    seen = {}
+
+    def _spy_preflight(c):
+        seen["headers"] = dict(_prom._request_headers)
+        return 0
+    with patch("main._prometheus_preflight", side_effect=_spy_preflight):
+        # _run_cmd_sync patches the preflight itself; call cmd_sync directly here
+        from types import SimpleNamespace as _NsT
+        from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+        rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                    containers=[_CRec(container_name="app")])
+        with patch("main.Config") as mc, patch("main._log_module.setup"), patch("main.load_config"), \
+             patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns", annotations={})]), \
+             patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
+             patch("src.writeback_webhook.fetch_oom_state", return_value={}), \
+             patch("src.writeback_webhook.detect_oom_events", return_value={}), \
+             patch("main.write_back_webhook_all", return_value=None):
+            mc.load.return_value = cfg
+            _main.cmd_sync(_ap.Namespace(mr=None))
+    _check("[wire-sync] headers and bearer are configured BEFORE the preflight runs",
+           seen.get("headers"), {"X-Tenant-Id": "acme", "Authorization": "Bearer tok-123"})
+
+    # the preflight is really run, and its failure aborts before any write-back
+    called = {}
+    rc, cap, pf = _run_cmd_sync(_direct_cfg(), preflight=1,
+                                write_back=lambda **kw: called.update(kw))
+    _check("[wire-sync] a failing preflight aborts the sync (exit 1) before write-back",
+           (rc, bool(called), pf.call_count), (1, False, 1))
+
+    # check-prometheus applies the config to the probe it makes
+    _prom.configure_request_auth()
+    probe = {}
+
+    def _spy_conn(url, q="count(up)"):
+        probe["headers"] = dict(_prom._request_headers)
+        return "OK (version: 1)"
+    with patch("main.Config") as mc, patch("main._log_module.setup"), patch("main.load_config"), \
+         patch("main.check_connectivity", side_effect=_spy_conn):
+        mc.load.return_value = cfg
+        rc = _main.cmd_check_prometheus(_ap.Namespace())
+    _check("[wire-check] check-prometheus probes WITH the configured headers/auth",
+           (rc, probe.get("headers")), (0, {"X-Tenant-Id": "acme", "Authorization": "Bearer tok-123"}))
+    _prom.configure_request_auth()
+
+
+def section_review_fix_8_sanity_query_and_retry() -> None:
+    """Review fix 8: the sanity query checks a series the tool actually reads, and
+    the sync preflight retries transient failures before aborting."""
+    _section("Review fix 8 — sanity query default + preflight retry/backoff")
+
+    import tempfile
+    import main as _main
+    import src.prometheus as _prom
+    from src.config import Config as _Config
+
+    want = "count(container_memory_working_set_bytes)"
+    _check("[default] module default is a series the tool reads", _prom.DEFAULT_SANITY_QUERY, want)
+    _check("[default] Config dataclass default", _base_config().prometheus_sanity_query, want)
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        f.write("config:\n  prometheusUrl: http://p:9090\n")
+        path = f.name
+    try:
+        _check("[default] ConfigMap without the key", _Config.from_file(path).prometheus_sanity_query, want)
+    finally:
+        os.unlink(path)
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if helm and os.path.isdir(chart_dir):
+        r = subprocess.run([helm, "template", "kru", chart_dir, "--set", "config.prometheusUrl=http://p:9090",
+                            "--set", "config.writebackMode=direct", "--show-only", "templates/configmap.yaml"],
+                           capture_output=True, text=True)
+        _check("[default] chart renders the same default", f"prometheusSanityQuery: {want}" in r.stdout, True)
+
+    def _resp(result=None, status=200):
+        m = MagicMock()
+        m.status_code = status
+        m.ok = 200 <= status < 300
+        m.json.return_value = {"data": {"result": result if result is not None else []}}
+        return m
+
+    cfg = _base_config()
+    cfg.prometheus_url = "http://prom-retry:9090"
+    ok_resp = _resp([{"value": [0, "9"]}])
+
+    def _run(side_effect):
+        with patch("src.prometheus.requests.get", side_effect=side_effect) as g, \
+             patch("main.time.sleep") as sl:
+            rc = _main._prometheus_preflight(cfg)
+        return rc, g.call_count, [c.args[0] for c in sl.call_args_list]
+
+    _check("[retry] first attempt succeeds: no sleep", _run([ok_resp]), (0, 1, []))
+    _check("[retry] transient blip then success: retried with 2s backoff",
+           _run([ConnectionError("blip"), ok_resp]), (0, 2, [2]))
+    _check("[retry] empty twice then data: backoff 2s, 5s",
+           _run([_resp([]), _resp([]), ok_resp]), (0, 3, [2, 5]))
+    _check("[retry] persistent failure: 1 + 3 retries with 2s/5s/10s, then abort",
+           _run([ConnectionError("down")] * 4), (1, 4, [2, 5, 10]))
+    _check("[retry] persistently empty (wrong tenant): aborts after the retries",
+           _run([_resp([])] * 4), (1, 4, [2, 5, 10]))
+    _check("[retry] 401/403 are definitive: no retry", _run([_resp(status=401)]), (1, 1, []))
+    redir = _resp(status=302)
+    redir.headers = {"Location": "https://other.example.com/"}
+    _check("[retry] a redirect is definitive: no retry", _run([redir]), (1, 1, []))
+    cfg.prometheus_sanity_query = ""
+    _check("[retry] disabled check never queries", _run([]), (0, 0, []))
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -15076,6 +16652,16 @@ def main() -> int:
     section_webhook_wiring_uses_policy()
     section_empty_selection_warning()
     section_release_docs_consistency()
+    section_prometheus_auth_headers()
+    section_webhook_tls_existing_secret()
+    section_limit_policy()
+    section_review_fix_1_ratio_and_workload_isolation()
+    section_review_fix_2_oom_bump_alignment()
+    section_review_fix_3_secret_hygiene()
+    section_review_fix_4_6_prometheus_wire()
+    section_review_fix_7_tls_reload_atomicity()
+    section_review_wiring_behaviour()
+    section_review_fix_8_sanity_query_and_retry()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

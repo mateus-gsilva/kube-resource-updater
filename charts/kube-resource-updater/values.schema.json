@@ -109,6 +109,10 @@
         "minCpuChangePercent": { "type": ["string", "number"] },
         "minMemoryChangeMi": { "type": ["string", "number"] },
         "minMemoryChangePercent": { "type": ["string", "number"] },
+        "limitPolicy": { "type": "string", "enum": ["compute", "raiseLimitsIfNeeded", "keepLimits"] },
+        "cpuLimitPolicy": { "type": "string", "enum": ["", "compute", "raiseLimitsIfNeeded", "keepLimits"] },
+        "memoryLimitPolicy": { "type": "string", "enum": ["", "compute", "raiseLimitsIfNeeded", "keepLimits"] },
+        "limitRaiseRatio": { "type": ["string", "number"] },
         "oomDetectionEnabled": { "type": ["boolean", "string"] },
         "oomBumpFactor": { "type": ["string", "number"] },
         "oomFloorEnabled": { "type": ["boolean", "string"] },
@@ -128,6 +132,11 @@
           }
         },
         "prometheusUrl": { "type": "string" },
+        "prometheusHeaders": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "prometheusSanityQuery": { "type": "string" },
         "gitlabUsername": { "type": "string" },
         "mr": {
           "type": "object",
@@ -159,6 +168,16 @@
       }
     },
 
+    "prometheus": {
+      "type": "object",
+      "properties": {
+        "existingSecret": { "type": "string" },
+        "bearerTokenKey": { "type": "string" },
+        "basicAuthUsernameKey": { "type": "string" },
+        "basicAuthPasswordKey": { "type": "string" },
+        "headersKey": { "type": "string" }
+      }
+    },
     "gitlab": {
       "type": "object",
       "properties": {
@@ -280,6 +299,15 @@
         "sideEffects": { "type": "string" },
         "resources": { "type": "object" },
         "caBundle": { "type": "string" },
+        "tls": {
+          "type": "object",
+          "properties": {
+            "mode": { "type": "string", "enum": ["self", "existingSecret"] },
+            "secretName": { "type": "string" },
+            "caBundle": { "type": "string" },
+            "reloadIntervalSeconds": { "type": "integer", "minimum": 1 }
+          }
+        },
         "namespaceSelector": { "type": "object" },
         "objectSelector": { "type": "object" },
         "validating": {

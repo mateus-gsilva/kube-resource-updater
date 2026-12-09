@@ -283,6 +283,32 @@ config:
   ## @param config.minMemoryChangePercent Minimum memory change in percent of max(current, new) worth writing (0 = no percent threshold, at most 100)
   minMemoryChangePercent: "0"
 
+  ## Limit policy — how a container's LIMIT is decided, separately from its
+  ## request. For runtimes that size themselves from the container limit when
+  ## they start (a JVM heap taken from the memory limit) and for admission
+  ## policies that require limits >= requests.
+  ##
+  ##   compute              (default) limits from the Prometheus peak /
+  ##                        multipliers, as always.
+  ##   raiseLimitsIfNeeded  start from the pod-template limit; only while the
+  ##                        new request exceeds it, raise it to
+  ##                        request x limitRaiseRatio (1.0-10.0).
+  ##   keepLimits           never emit a limit — the pod keeps its template
+  ##                        limit and the request is clamped to it.
+  ##
+  ## An OOM bump still raises the memory limit under either policy.
+  ## `emitCpuLimits: false` wins over a CPU policy. Per-workload overrides:
+  ## `kube-resource-updater.limitPolicy` / `.cpuLimitPolicy` /
+  ## `.memoryLimitPolicy` / `.limitRaiseRatio`. See docs/reference.md.
+  ## @param config.limitPolicy Limit policy for cpu and memory: "compute" | "raiseLimitsIfNeeded" | "keepLimits"
+  limitPolicy: compute
+  ## @param config.cpuLimitPolicy Per-resource override of limitPolicy for cpu ("" inherits)
+  cpuLimitPolicy: ""
+  ## @param config.memoryLimitPolicy Per-resource override of limitPolicy for memory ("" inherits)
+  memoryLimitPolicy: ""
+  ## @param config.limitRaiseRatio raiseLimitsIfNeeded: the raised limit is request x N (1.0 = the request itself; range 1.0-10.0)
+  limitRaiseRatio: "1.0"
+
   ## OOM-aware. Detects `OOMKilled` events on opted-in
   ## workloads at sync time (slow-path only — 's webhook
   ## fast-path was removed; see ROADMAP). When the most recent OOM
@@ -462,6 +488,26 @@ config:
   ##
   ## @param config.prometheusUrl Prometheus URL (REQUIRED when cronjob.enabled)
   prometheusUrl: ""
+  ## Static request headers sent on EVERY Prometheus call (queries, scrape-interval
+  ## detection, the connectivity and sanity checks). The typical use is a tenant
+  ## id for a multi-tenant backend. PLAIN values only —
+  ## credentials belong in a Secret via `prometheus.*` below.
+  ##
+  ##     prometheusHeaders:
+  ##       X-Tenant-Id: acme
+  ##
+  ## Values must be STRINGS: quote numeric-looking ids (`"0042"` — an unquoted
+  ## 0042 is read by YAML as octal 34; the schema rejects it) and use
+  ## `--set-string` on the command line. No `Authorization` here.
+  ##
+  ## @param config.prometheusHeaders Plain (non-secret) HTTP headers sent with every Prometheus request, e.g. X-Tenant-Id
+  prometheusHeaders: {}
+  ## Data-access sanity query. Multi-tenant backends answer HTTP 200 with an
+  ## EMPTY result for a missing or wrong tenant, so the sync runs this query
+  ## first and aborts (writing nothing) when it returns no series. Set to ""
+  ## only for a backend that lacks that series.
+  ## @param config.prometheusSanityQuery PromQL that must return at least one series before a sync runs ("" disables the check)
+  prometheusSanityQuery: "count(container_memory_working_set_bytes)"
   ## @param config.gitlabUsername DEPRECATED — use git.username instead. Kept as a config-file
   ## alias so existing ConfigMaps that carry `gitlabUsername:` continue to work without operator
   ## action. The Python side reads git.username first, falls back to gitlabUsername.
@@ -534,6 +580,26 @@ git:
   appPrivateKeySecret: ""
   ## @param git.appPrivateKeySecretKey Key within git.appPrivateKeySecret that holds the PEM private key.
   appPrivateKeySecretKey: privateKey
+
+## @section Prometheus credentials
+##
+## Credentials for a Prometheus that needs authentication. Always taken from an
+## EXISTING Secret (never inline): the chart renders `secretKeyRef` env vars
+## only, so no credential value is ever written into a ConfigMap or into
+## release values. Set at most one of bearer token / basic auth. Plain headers
+## (tenant ids) go in `config.prometheusHeaders`; `headersKey` is for headers
+## whose VALUE is secret.
+prometheus:
+  ## @param prometheus.existingSecret Existing Secret holding the Prometheus credentials (required when any *Key below is set)
+  existingSecret: ""
+  ## @param prometheus.bearerTokenKey Key in the Secret holding a bearer token (sent as `Authorization: Bearer <token>`)
+  bearerTokenKey: ""
+  ## @param prometheus.basicAuthUsernameKey Key in the Secret holding a basic-auth username
+  basicAuthUsernameKey: ""
+  ## @param prometheus.basicAuthPasswordKey Key in the Secret holding the basic-auth password (required with basicAuthUsernameKey)
+  basicAuthPasswordKey: ""
+  ## @param prometheus.headersKey Key in the Secret holding a JSON object of extra headers with secret values, e.g. {"X-Api-Key": "..."}; merged over config.prometheusHeaders
+  headersKey: ""
 
 ## @section GitLab credentials (DEPRECATED — use git: above for new installations)
 ##
@@ -751,23 +817,50 @@ webhook:
       cpu: 200m
       memory: 256Mi
 
-  ## TLS — handled by an in-process cert reconciler (src/webhook_cert.py).
-  ## On first start, the webhook pod generates a self-signed CA + serving cert,
-  ## stores them in a Secret, and patches the MutatingWebhookConfiguration's
-  ## caBundle. Renewal is automatic (30 days before expiry); rotation
-  ## triggers a pod restart so aiohttp picks up the new cert. No
-  ## cert-manager dependency. The chart-level Secret is created on demand by
-  ## the reconciler — there is no template for it here.
+  ## TLS — two modes, `webhook.tls.mode`:
   ##
-  ## The MWC/VWC templates intentionally do NOT render `caBundle`:
-  ## omitting the field means no GitOps engine owns it via SSA, so the
-  ## reconciler's injected value persists through every sync without a brief
-  ## fail-open window. Set `webhook.caBundle` ONLY when using an external PKI
-  ## (e.g. cert-manager ca-injector or a corporate CA) and you want the chart
-  ## to own the field — then configure the in-process reconciler not to
-  ## overwrite it. When set, the value is emitted into both the
-  ## MutatingWebhookConfiguration and ValidatingWebhookConfiguration.
-  ## @param webhook.caBundle Optional base64-encoded CA bundle for the webhook TLS cert (default empty → in-process reconciler owns it)
+  ##   self (default)    an in-process cert reconciler (src/webhook_cert.py)
+  ##                     generates a self-signed CA + serving cert on first
+  ##                     start, stores them in a Secret and patches the
+  ##                     MutatingWebhookConfiguration's caBundle. Renewal is
+  ##                     automatic (30 days before expiry); rotation restarts
+  ##                     the pod. No cert-manager dependency. The MWC/VWC
+  ##                     templates intentionally do NOT render `caBundle`, so
+  ##                     no GitOps engine owns it via SSA and the reconciler's
+  ##                     value persists without a fail-open window.
+  ##
+  ##   existingSecret    the serving cert is provided from OUTSIDE — e.g.
+  ##                     a certificate controller or a secret-sync operator —
+  ##                     as a generic `kubernetes.io/tls` Secret in the
+  ##                     release namespace. The chart mounts it
+  ##                     read-only and renders `webhook.tls.caBundle` into the
+  ##                     MutatingWebhookConfiguration (and the
+  ##                     ValidatingWebhookConfiguration when enabled). The
+  ##                     in-process reconciler then makes NO API call: it never
+  ##                     creates the Secret, never patches a caBundle, and the
+  ##                     chart drops every Secret and webhook-configuration
+  ##                     permission from the webhook's RBAC. A rotated Secret
+  ##                     is picked up without a restart: kubelet refreshes the
+  ##                     mounted volume (up to ~1-2 min) and the webhook
+  ##                     reloads the files into its live TLS context every
+  ##                     `reloadIntervalSeconds` — no reloader annotation, no
+  ##                     checksum, no coordinated restart of the replicas.
+  ##                     The cert must carry the DNS SAN
+  ##                     `<webhook-service>.<namespace>.svc`, and `tls.crt`
+  ##                     must hold the full chain. Keep `caBundle` in step with
+  ##                     the issuer's CA — a CA rotation is a chart upgrade.
+  ##                     The Secret must exist before the pod can start.
+  tls:
+    ## @param webhook.tls.mode Serving-cert source: "self" (in-process reconciler) | "existingSecret" (operator-provided kubernetes.io/tls Secret)
+    mode: self
+    ## @param webhook.tls.secretName existingSecret mode: name of the kubernetes.io/tls Secret (tls.crt + tls.key) to mount
+    secretName: ""
+    ## @param webhook.tls.caBundle existingSecret mode: base64-encoded PEM of the CA that signed the serving cert (rendered into the webhook configurations)
+    caBundle: ""
+    ## @param webhook.tls.reloadIntervalSeconds existingSecret mode: how often the webhook checks the mounted cert for rotation
+    reloadIntervalSeconds: 30
+
+  ## @param webhook.caBundle Legacy; only honoured in tls.mode "self" (default empty → the in-process reconciler owns the field, which also overwrites any value set here). For an externally managed cert use webhook.tls.mode=existingSecret + webhook.tls.caBundle.
   caBundle: ""
 
   ## namespaceSelector — only excludes hard-coded system namespaces.

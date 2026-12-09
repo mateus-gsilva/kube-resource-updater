@@ -28,6 +28,7 @@ import dataclasses
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from kubernetes import client
@@ -38,7 +39,7 @@ from src.discovery import list_enabled_namespaces
 from src.k8s import load_config
 from src.namespaces import NamespacePolicy
 from src.overrides import is_workload_skipped, resolve_for_workload, resolve_skip_containers
-from src.prometheus import check_connectivity
+from src.prometheus import check_connectivity, configure_request_auth, probe_data_access
 from src.workload import WorkloadRecommendation, list_workloads
 from src.writeback import log_git_credentials_state
 from src.writeback_webhook import GitPushError, write_back_webhook_all
@@ -97,6 +98,54 @@ def _resolve_prometheus_url(cfg: Config) -> str:
     return cfg.prometheus_url
 
 
+def _configure_prometheus_access(cfg: Config) -> None:
+    """Apply the configured Prometheus headers/auth to every Prometheus call.
+
+    Logs header NAMES and the auth scheme only — never a value.
+    """
+    configure_request_auth(
+        headers=cfg.prometheus_headers,
+        bearer_token=cfg.prometheus_bearer_token,
+        basic_username=cfg.prometheus_basic_username,
+        basic_password=cfg.prometheus_basic_password,
+    )
+    auth = ("bearer" if cfg.prometheus_bearer_token
+            else "basic" if cfg.prometheus_basic_username else "none")
+    if cfg.prometheus_headers or auth != "none":
+        _log.info("[prometheus] request headers: %s; auth: %s",
+                  ", ".join(sorted(cfg.prometheus_headers)) or "none", auth)
+
+
+# Pauses before each retry of the preflight: 1 attempt + 3 retries, so a blip
+# at CronJob start (Prometheus or a proxy restarting) does not fail the run.
+PREFLIGHT_BACKOFF_SECONDS = (2, 5, 10)
+
+
+def _prometheus_preflight(cfg: Config) -> int:
+    """Fail loudly when the Prometheus URL answers but holds no data for us.
+
+    A wrong or missing multi-tenant header yields HTTP 200 with an empty
+    result, which the per-container queries would silently treat as "no
+    history". Transient failures are retried with backoff; rejected
+    credentials and redirects are definitive. 0 = go, 1 = abort the sync
+    (nothing is written).
+    """
+    attempts = len(PREFLIGHT_BACKOFF_SECONDS) + 1
+    for attempt in range(attempts):
+        ok, detail, retryable = probe_data_access(cfg.prometheus_url, cfg.prometheus_sanity_query)
+        if ok:
+            return 0
+        if not retryable or attempt == attempts - 1:
+            break
+        pause = PREFLIGHT_BACKOFF_SECONDS[attempt]
+        _log.warning("[prometheus] data-access check failed (%s) — retrying in %ds (%d/%d)",
+                     detail, pause, attempt + 1, attempts - 1)
+        time.sleep(pause)
+    _log.error("[prometheus] data-access check failed for %s: %s — aborting the sync before "
+               "anything is written", cfg.prometheus_url, detail)
+    return 1
+
+
 def _log_global_config(cfg: Config) -> None:
     """Log all active global config values once at startup."""
     rc = cfg.resource
@@ -127,6 +176,10 @@ def _log_global_config(cfg: Config) -> None:
     if cfg.is_direct:     flags.append("writebackMode=direct")
     elif not cfg.create_mr: flags.append("createMr=false")
     if rc.round_values:   flags.append("roundValues=true")
+    if rc.effective_cpu_limit_policy != "compute":
+        flags.append(f"cpuLimitPolicy={rc.effective_cpu_limit_policy}")
+    if rc.effective_memory_limit_policy != "compute":
+        flags.append(f"memoryLimitPolicy={rc.effective_memory_limit_policy}")
     if flags:
         _log.info("[config] flags: %s", "  ".join(flags))
 
@@ -175,6 +228,9 @@ def _log_effective_overrides(rec: WorkloadRecommendation, eff: Config, base: Con
          (brc.min_cpu_change_m, brc.min_cpu_change_percent), lambda v: f"{v[0]}m/{v[1]:g}%"),
         ("minMemoryChange",  (rc.min_memory_change_mi, rc.min_memory_change_percent),
          (brc.min_memory_change_mi, brc.min_memory_change_percent), lambda v: f"{v[0]}Mi/{v[1]:g}%"),
+        ("cpuLimitPolicy",   rc.effective_cpu_limit_policy,    brc.effective_cpu_limit_policy,    str),
+        ("memoryLimitPolicy", rc.effective_memory_limit_policy, brc.effective_memory_limit_policy, str),
+        ("limitRaiseRatio",  rc.limit_raise_ratio,        brc.limit_raise_ratio,       lambda v: f"{v:g}x"),
     ]:
         if val != dval:
             parts.append(f"{name}={fmt(val)}")
@@ -195,7 +251,9 @@ def cmd_check_prometheus(_args: argparse.Namespace) -> int:
         _log.warning("No Prometheus URL configured (set config.prometheusUrl in chart values).")
         return 1
     _resolve_prometheus_url(cfg)
-    status = check_connectivity(cfg.prometheus_url)
+    cfg.validate_prometheus_access()
+    _configure_prometheus_access(cfg)
+    status = check_connectivity(cfg.prometheus_url, cfg.prometheus_sanity_query)
     level = _log.info if status.startswith("OK") else _log.warning
     level("[check] %s: %s", cfg.prometheus_url, status)
     return 0 if status.startswith("OK") else 1
@@ -266,6 +324,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     # already be set in cfg (Config.validate enforces this at startup; the
     # chart's validate.yaml mirrors the check at helm-install time).
     _resolve_prometheus_url(cfg)
+    _configure_prometheus_access(cfg)
 
     # Three explicit phases — `phase_ctx` sets the JSON `phase` field on every
     # record emitted inside the block. The text-mode banner (a colored
@@ -395,6 +454,10 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
     with _log_module.phase_ctx("recommend"):
         _log_module.log_phase_banner(_log, "recommend")
+        # Prove the Prometheus URL + credentials can read data BEFORE any
+        # recommendation or write-back work (empty-tenant guard).
+        if _prometheus_preflight(cfg):
+            return 1
         # 4. OOM-aware. When enabled, fetch the live state
         # (annotations from existing CRs) AND scan pods for fresh OOM events.
         # Per-workload eligibility resolves through the same hierarchy as the
@@ -519,6 +582,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
             installation_id=cfg.git_installation_id,
             app_private_key=cfg.git_app_private_key,
         )
+        from src.writeback_webhook import reset_workload_build_errors
+        reset_workload_build_errors()
         try:
             results = write_back_webhook_all(
                 workloads_with_configs=pairs,
@@ -552,8 +617,14 @@ def cmd_sync(args: argparse.Namespace) -> int:
                        "nothing was pushed", exc.returncode)
             return 1
 
+    from src.writeback_webhook import workload_build_errors
+    n_errors = len(workload_build_errors())
+    if n_errors:
+        _log.error("[sync] %d workload(s) failed to compute and were skipped this sync "
+                   "(see the [workload-error] lines); exiting non-zero", n_errors)
+    exit_code = 1 if n_errors else 0
     if not results:
-        return 0
+        return exit_code
 
     with _log_module.phase_ctx("result"):
         # Subtitle reflects how many MR/push tuples the writeback returned.
@@ -580,7 +651,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 _log.info("")
             _log.info("%s: %s", label, url, extra={"result_type": label.lower(), "result_url": url})
             _log.info("-> namespaces: %s", ", ".join(namespaces))
-    return 0
+    return exit_code
 
 
 def cmd_webhook(args: argparse.Namespace) -> int:
@@ -596,7 +667,9 @@ def cmd_webhook(args: argparse.Namespace) -> int:
     cert on first start, writes them to the cert-dir for aiohttp, patches the
     MutatingWebhookConfiguration's caBundle, and rotates ahead of expiry.
     Invoked here before the aiohttp server binds — `run_once_blocking()` only
-    returns once the cert materials exist on disk.
+    returns once the cert materials exist on disk. With `WEBHOOK_TLS_MODE=
+    existingSecret` (chart `webhook.tls.mode`) the cert is operator-provided and
+    mounted instead; the reconciler then only validates and hot-reloads it.
     """
     cfg = Config.load()
     _log_module.setup(level=cfg.log_level, fmt=cfg.log_format, color=cfg.log_color)
@@ -629,16 +702,29 @@ def cmd_webhook(args: argparse.Namespace) -> int:
     # clusters with custom `clusterDomain` set the chart value and the
     # template wires it through this env var.
     cluster_domain = os.environ.get("WEBHOOK_CLUSTER_DOMAIN", "cluster.local")
+    # `self` (default): the in-process reconciler owns the serving-cert Secret
+    # and the caBundle. `existingSecret`: the operator mounts a kubernetes.io/tls
+    # Secret and supplies the caBundle through the chart — the reconciler then
+    # makes no API call and only watches the mounted files (hot reload).
+    tls_mode = os.environ.get("WEBHOOK_TLS_MODE", "self").strip() or "self"
+    from src.webhook_cert import parse_reload_interval
+    reload_interval = parse_reload_interval(os.environ.get("WEBHOOK_TLS_RELOAD_INTERVAL_SECONDS", "30"))
 
-    reconciler = CertReconciler(
-        secret_name=secret_name,
-        namespace=namespace,
-        service_name=service_name,
-        webhook_configuration_name=mwc_name,
-        validating_webhook_configuration_name=vwc_name,
-        cluster_domain=cluster_domain,
-        cert_dir=args.cert_dir,
-    )
+    try:
+        reconciler = CertReconciler(
+            mode=tls_mode,
+            reload_interval_seconds=reload_interval,
+            secret_name=secret_name,
+            namespace=namespace,
+            service_name=service_name,
+            webhook_configuration_name=mwc_name,
+            validating_webhook_configuration_name=vwc_name,
+            cluster_domain=cluster_domain,
+            cert_dir=args.cert_dir,
+        )
+    except ValueError as exc:
+        _log.error("[webhook-cert] %s (env WEBHOOK_TLS_MODE)", exc)
+        return 2
     reconciler.run_once_blocking()
     reconciler.start()
 
@@ -688,6 +774,7 @@ def cmd_webhook(args: argparse.Namespace) -> int:
             NamespacePolicy.from_config(cfg),
             release_namespace=cfg.release_namespace or namespace,
         ),
+        cert_reloader=reconciler if tls_mode == "existingSecret" else None,
     )
     return 0
 

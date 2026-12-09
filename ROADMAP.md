@@ -26,6 +26,7 @@ None open.
 | | Item |
 |---|---|
 | 🔴 | **CPU-throttle-aware bump (mirrors OOM-aware)** — driven by `container_cpu_cfs_throttled_seconds_total / container_cpu_cfs_periods_total`. Bump path `new_limit = current_limit × cpuBumpFactor` (default 1.25), per-container sticky floors and history annotations mirroring the OOM design. Open design questions: continuous-signal trap semantics (OOM is binary, throttling isn't), false positives on bursty batch workloads, latency expectations, interaction with the multiplier-based limit. |
+| 🟡 | **Limit policy for other resources** — `limitPolicy` manages `cpu` and `memory` limits only; other keys in a template's `limits` (e.g. `ephemeral-storage`) are dropped whenever a CR emits any limit, because the webhook replaces the whole `limits` sub-tree. A per-key merge in the webhook would let a kept limit stay un-pinned. |
 
 ### Observability
 
@@ -42,6 +43,12 @@ None open.
 |---|---|
 | 🟡 | **push-only write-back mode** — `config.writebackMode: push-only` commits + pushes the work branch and stops (the user opens the PR). `gitops` and `direct` are shipped. |
 | 🟡 | **Validate GitHub App auth against a live GitHub App** — App auth shipped in 0.1.4 but is **alpha**: the JWT → installation-token exchange and the "App not installed" 401/403 path are mock-tested only. Exercise against a real GitHub App install (token mint, MR open) before recommending it for production. |
+
+### Webhook TLS
+
+| | Item |
+|---|---|
+| 🟡 | **caBundle from the mounted Secret** — in `webhook.tls.mode: existingSecret` the CA is a chart value, so an issuer CA rotation is a chart upgrade. Reading `ca.crt` from the mounted Secret and patching the webhook configurations would remove that step, at the cost of giving the webhook patch rights it deliberately lacks today. |
 
 ### Workload coverage
 

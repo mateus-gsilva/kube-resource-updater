@@ -254,6 +254,27 @@ def _resolve_goal_knobs(base_rc, layers: list[Mapping[str, Any]]) -> dict[str, A
     return out
 
 
+def _parse_raise_ratio(s: str) -> float:
+    """`limitRaiseRatio`: finite and within [1, 10]; anything else is dropped
+    by the caller (warning), so a typo cannot produce absurd limits or crash
+    the sync."""
+    import math
+    val = float(s)
+    if not math.isfinite(val) or not (1.0 <= val <= 10.0):
+        raise ValueError(f"expected a number between 1.0 and 10.0, got {s!r}")
+    return val
+
+
+def _parse_limit_policy(s: str) -> str:
+    """Canonical limit-policy name; raises on anything unknown (caller drops
+    the annotation with a warning, so the inherited policy stays in force)."""
+    from src.config import LIMIT_POLICIES, _limit_policy
+    val = _limit_policy(s, default="")
+    if val not in LIMIT_POLICIES:
+        raise ValueError(f"expected one of {', '.join(LIMIT_POLICIES)}, got {s!r}")
+    return val
+
+
 # (target, field, parser) per camelCase key. "target" is the dataclass that
 # owns the attribute; "field" is its Python attribute name (snake_case).
 _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
@@ -322,6 +343,14 @@ _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
     "minCpuChangePercent":   ("resource", "min_cpu_change_percent",  _parse_percent_threshold),
     "minMemoryChangeMi":     ("resource", "min_memory_change_mi",    _parse_nonneg_int),
     "minMemoryChangePercent": ("resource", "min_memory_change_percent", _parse_percent_threshold),
+    # Limit policy (compute | raiseLimitsIfNeeded | keepLimits). `limitPolicy`
+    # sets both resources; the per-resource keys win within one merged
+    # annotation set. See `apply` for how `limitPolicy` resets helm-level
+    # per-resource values.
+    "limitPolicy":           ("resource", "limit_policy",            _parse_limit_policy),
+    "cpuLimitPolicy":        ("resource", "cpu_limit_policy",        _parse_limit_policy),
+    "memoryLimitPolicy":     ("resource", "memory_limit_policy",     _parse_limit_policy),
+    "limitRaiseRatio":       ("resource", "limit_raise_ratio",       _parse_raise_ratio),
 }
 
 # Public set of key names callers can introspect (e.g. for a `--list-keys`
@@ -490,6 +519,13 @@ def merge(*layers: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for layer in layers:
         if layer:
+            # A generic `limitPolicy` in a more specific layer replaces the
+            # per-resource policies of the layers below it (the more specific
+            # layer wins), unless this same layer sets them itself.
+            if "limitPolicy" in layer:
+                for key in ("cpuLimitPolicy", "memoryLimitPolicy"):
+                    if key not in layer:
+                        out.pop(key, None)
             out.update(layer)
     return out
 
@@ -531,6 +567,13 @@ def apply(base: Config, overrides: Mapping[str, Any]) -> Config:
             config_overrides[attr] = value
         elif target == "resource":
             resource_overrides[attr] = value
+
+    # A generic `limitPolicy` replaces whatever the lower layers set per
+    # resource (helm cpuLimitPolicy / memoryLimitPolicy); per-resource keys in
+    # the same merged annotation set still win over it.
+    if "limitPolicy" in overrides:
+        resource_overrides.setdefault("cpu_limit_policy", None)
+        resource_overrides.setdefault("memory_limit_policy", None)
 
     new_resource = (
         dataclasses.replace(base.resource, **resource_overrides)

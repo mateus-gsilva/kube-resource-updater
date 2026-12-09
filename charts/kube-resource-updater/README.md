@@ -182,6 +182,10 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `config.minCpuChangePercent` | Minimum CPU change in percent of max(current, new) worth writing (0 = no percent threshold, at most 100) | `0` |
 | `config.minMemoryChangeMi` | Minimum memory change in MiB worth writing (0 = no unit threshold) | `0` |
 | `config.minMemoryChangePercent` | Minimum memory change in percent of max(current, new) worth writing (0 = no percent threshold, at most 100) | `0` |
+| `config.limitPolicy` | Limit policy for cpu and memory: "compute" \| "raiseLimitsIfNeeded" \| "keepLimits" | `compute` |
+| `config.cpuLimitPolicy` | Per-resource override of limitPolicy for cpu ("" inherits) | `""` |
+| `config.memoryLimitPolicy` | Per-resource override of limitPolicy for memory ("" inherits) | `""` |
+| `config.limitRaiseRatio` | raiseLimitsIfNeeded: the raised limit is request x N (1.0 = the request itself; range 1.0-10.0) | `1.0` |
 | `config.oomDetectionEnabled` | Detect OOMKilled and bump memory at sync time | `true` |
 | `config.oomBumpFactor` | Multiplier on the limit at OOM time (1.5 = +50% headroom). Bumped value also stamped as the CR's `oom-floor` annotation. | `1.5` |
 | `config.oomFloorEnabled` | Make OOM bumps sticky via `oom-floor.<container>` annotation | `true` |
@@ -196,6 +200,8 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `config.crWriteback.branch` | Branch within crWriteback.repoUrl (defaults to "main") | `main` |
 | `config.crWriteback.path` | In-repo directory where files land (REQUIRED in gitops mode) | `""` |
 | `config.prometheusUrl` | Prometheus URL (REQUIRED when cronjob.enabled) | `""` |
+| `config.prometheusHeaders` | Plain (non-secret) HTTP headers sent with every Prometheus request, e.g. X-Tenant-Id. String values only (quote numeric ids); no Authorization | `{}` |
+| `config.prometheusSanityQuery` | PromQL that must return at least one series before a sync runs ("" disables the check) | `count(container_memory_working_set_bytes)` |
 | `config.gitlabUsername` | DEPRECATED — use git.username instead. Kept as a config-file alias so existing ConfigMaps that carry `gitlabUsername:` continue to work without operator action. The Python side reads git.username first, falls back to gitlabUsername. | `""` |
 | `config.mr.assignees` | Comma-separated GitLab usernames to assign on MR open | `""` |
 | `config.mr.reviewers` | Comma-separated GitLab usernames to add as reviewers | `""` |
@@ -213,6 +219,16 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `git.existingSecretKey` | Key within git.existingSecret that holds the token. | `token` |
 | `git.apiUrl` | Optional API base URL override for GitHub Enterprise Server or self-hosted GitLab. When empty, the provider factory derives the URL from the repoUrl host. Examples: "https://ghe.mycompany.com/api/v3" (GitHub Enterprise), "https://gitlab.mycompany.com" (self-hosted GitLab). | `""` |
 | `git.username` | Git HTTP username for token-based auth. Only needed when the token is a user-generated PAT that requires a username prefix (GitLab user PATs). Pipeline/project tokens and GitHub tokens do NOT need a username — they authenticate on the token alone. | `oauth2` |
+
+### Prometheus credentials
+
+| Name | Description | Value |
+| ---- | ----------- | ----- |
+| `prometheus.existingSecret` | Existing Secret holding the Prometheus credentials (required when any *Key below is set) | `""` |
+| `prometheus.bearerTokenKey` | Key in the Secret holding a bearer token (sent as `Authorization: Bearer <token>`) | `""` |
+| `prometheus.basicAuthUsernameKey` | Key in the Secret holding a basic-auth username | `""` |
+| `prometheus.basicAuthPasswordKey` | Key in the Secret holding the basic-auth password (required with basicAuthUsernameKey) | `""` |
+| `prometheus.headersKey` | Key in the Secret holding a JSON object of extra headers with secret values, e.g. {"X-Api-Key": "..."}; merged over config.prometheusHeaders | `""` |
 
 ### GitLab credentials (DEPRECATED — use git: above for new installations)
 
@@ -326,7 +342,11 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `webhook.sideEffects` | Standard k8s admission field; `None` documents that the webhook does not affect external state | `None` |
 | `webhook.resources.requests` | CPU/memory requests for the webhook pod | `{"cpu":"50m","memory":"96Mi"}` |
 | `webhook.resources.limits` | CPU/memory limits for the webhook pod | `{"cpu":"200m","memory":"256Mi"}` |
-| `webhook.caBundle` | Optional base64-encoded CA bundle for the webhook TLS cert (default empty → in-process reconciler owns it) | `""` |
+| `webhook.tls.mode` | Serving-cert source: "self" (in-process reconciler) \| "existingSecret" (operator-provided kubernetes.io/tls Secret) | `self` |
+| `webhook.tls.secretName` | existingSecret mode: name of the kubernetes.io/tls Secret (tls.crt + tls.key) to mount | `""` |
+| `webhook.tls.caBundle` | existingSecret mode: base64-encoded PEM of the CA that signed the serving cert (rendered into the webhook configurations) | `""` |
+| `webhook.tls.reloadIntervalSeconds` | existingSecret mode: how often the webhook checks the mounted cert for rotation | `30` |
+| `webhook.caBundle` | Legacy; only honoured in tls.mode "self" (default empty → the in-process reconciler owns the field, which also overwrites any value set here). For an externally managed cert use webhook.tls.mode=existingSecret + webhook.tls.caBundle. | `""` |
 | `webhook.validating.enabled` | Reject CR creates/updates whose selector + container set overlaps an existing CR in the same namespace. | `true` |
 | `webhook.autoRollout.enabled` | Cluster-wide default for the auto-rollout hierarchy. Per-workload / per-namespace annotations override this. | `false` |
 | `webhook.autoRollout.debounceSeconds` | How long to wait after the last CR change before patching the workload's PodTemplate. | `30` |

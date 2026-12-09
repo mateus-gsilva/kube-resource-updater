@@ -35,6 +35,11 @@ from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
 from src import log as _log_module
 from src.health import NOT_HELD, assess_container
+from src.limit_policy import (
+    COMPUTE as _LP_COMPUTE,
+    apply_limit_policy,
+    ensure_limit_covers_request,
+)
 from src.writeback import (
     ResourceBounds,
     _apply_grow_shrink,
@@ -174,6 +179,19 @@ _MR_DESCRIPTION_TRUNCATION_FOOTER_FMT = (
 _MR_DESCRIPTION_TRUNCATION_FOOTER = _MR_DESCRIPTION_TRUNCATION_FOOTER_FMT.format(n=0)
 
 
+# Workloads whose payload could not be built this sync (any exception). One
+# bad workload is logged, skipped and counted; it never aborts the run.
+_WORKLOAD_BUILD_ERRORS: list[tuple[str, str]] = []
+
+
+def workload_build_errors() -> list[tuple[str, str]]:
+    return list(_WORKLOAD_BUILD_ERRORS)
+
+
+def reset_workload_build_errors() -> None:
+    _WORKLOAD_BUILD_ERRORS.clear()
+
+
 @dataclass
 class WebhookEntry:
     """One workload's pending CR write — bundle of metadata + computed resources."""
@@ -296,6 +314,7 @@ def write_back_webhook_all(
     # can tell "no value" from "query failed".
     from src.prometheus import query_error_namespaces, reset_query_errors
     reset_query_errors()
+    reset_workload_build_errors()
     entries, held_report = _build_entries(
         workloads_with_configs,
         oom_state_lookup=oom_state_lookup,
@@ -500,15 +519,36 @@ def _build_entries(
         floor_enabled = floor_enabled_lookup.get(wl_key, True)
         floor_reset = floor_reset_lookup.get(wl_key, False)
 
-        containers_payload, oom_annotations, held = _build_containers_payload(
-            rec, cfg,
-            oom_state=oom_state,
-            oom_events=wl_events,
-            oom_eligible=eligible,
-            oom_floor_enabled=floor_enabled,
-            oom_floor_reset=floor_reset,
-            health_gate_enabled=gate_lookup.get(wl_key, True),
-        )
+        try:
+            containers_payload, oom_annotations, held = _build_containers_payload(
+                rec, cfg,
+                oom_state=oom_state,
+                oom_events=wl_events,
+                oom_eligible=eligible,
+                oom_floor_enabled=floor_enabled,
+                oom_floor_reset=floor_reset,
+                health_gate_enabled=gate_lookup.get(wl_key, True),
+            )
+        except Exception as exc:  # noqa: BLE001 — isolate one workload from the run
+            _log.error(
+                "[workload-error] %s/%s: could not compute its ResourceOverride (%s: %s) — "
+                "skipped this sync; its committed CR is left as it is",
+                rec.namespace, rec.target_name, type(exc).__name__, exc,
+                extra={"namespace": rec.namespace, "workload": rec.target_name, "status": "error"},
+            )
+            _WORKLOAD_BUILD_ERRORS.append(wl_key)
+            # A dry-run placeholder: carried forward as-is by the write-back
+            # (gitops keeps the committed doc, direct mode applies nothing),
+            # so a failure never reads as "workload gone".
+            try:
+                selector = _derive_selector(rec)
+            except Exception:  # noqa: BLE001
+                selector = {}
+            out.append(WebhookEntry(
+                namespace=rec.namespace, cr_name=cr_name, selector_labels=selector,
+                containers=[], create_mr=cfg.create_mr, dry_run=True,
+            ))
+            continue
         held_report.extend(
             HeldContainer(rec.namespace, rec.target_name, container, reason)
             for container, reason in sorted(held.items())
@@ -1263,8 +1303,27 @@ def _build_containers_payload(
                     "limits": {"cpu": f"{cpu_cap_m}m", "memory": _fmt_memory(str(mem_lim_b))},
                 }
 
+        # ── (1b) Limit policy — seed ──────────────────────────────────────
+        # keepLimits / raiseLimitsIfNeeded decide the limit from the pod's
+        # own limits instead of the Prometheus peak. Seeded BEFORE the OOM
+        # steps so the bump starts from the limit the pod really runs with
+        # (the OOM trap), and asserted again after the policies below.
+        cpu_lp = rc.effective_cpu_limit_policy
+        mem_lp = rc.effective_memory_limit_policy
+        lp_managed = cpu_lp != _LP_COMPUTE or mem_lp != _LP_COMPUTE
+        lp_live = prev_res_lookup.get(c.container_name) if prev_res_lookup else None
+        lp_template = getattr(c, "template_resources", None) or {}
+        lp_passthrough: set[str] = set()
+        if lp_managed:
+            res, lp_passthrough, _lp_notes = apply_limit_policy(
+                res, cpu_policy=cpu_lp, memory_policy=mem_lp,
+                raise_ratio=rc.limit_raise_ratio, live=lp_live, template=lp_template,
+                bounds=bounds, emit_cpu_limits=rc.emit_cpu_limits,
+            )
+
         # ── OPERATION ORDER ────────────────────────────────
         # 1. Initial floors/ceilings already applied inside _build_container_resources.
+        # 1b. Limit policy, seed: a policy-managed limit starts from the pod's own limit.
         # 2. OOM bump if fresh event (computes desired lim/req; may be reverted
         #    by grow/shrink below — that's intentional, operator policy wins).
         # 3. Sticky OOM floor from prior bumps.
@@ -1272,7 +1331,10 @@ def _build_containers_payload(
         # 4b. Per-sync change cap (maxChangePercent).
         # 5. Final ceilings then floors pass (hard invariants always win over
         #    policy; floors last).
+        # 5a. Limit policy, assert: last word on the limit of a managed resource
+        #     (wins over the floors and the cap), then limit >= request.
         # 5b. CPU-limit emission policy.
+        #     5-5b are `_finalize_resources`.
         # 6. Detect "bump was reverted by policy": don't update oom_floor
         #    annotation, advance last_event for dedupe, log clear warning.
         # 7. (whole workload, after the loop) Apply thresholds: no container
@@ -1322,7 +1384,12 @@ def _build_containers_payload(
                     )
                 else:
                     oom_bump_attempted = True
+                    # Round UP to a whole Mi: limits and the recorded floor are
+                    # formatted in Mi, and a target between two Mi values would
+                    # otherwise format below itself — the bump would then fail
+                    # the "did it take effect" comparison and be dropped.
                     oom_bump_target_bytes = int(ev.trap_limit_bytes * rc.oom_bump_factor)
+                    oom_bump_target_bytes = -(-oom_bump_target_bytes // _MIB) * _MIB
                     # Cap at maxMemoryLimitMi (if set; 0 = unbounded). Operator
                     # ceiling beats bump — workload that exceeds wants explicit raise.
                     if rc.max_memory_limit_mi:
@@ -1350,6 +1417,15 @@ def _build_containers_payload(
             floor_bytes = prior_floor.get(c.container_name)
             if floor_bytes:
                 res = _apply_oom_floor(res, floor_bytes, rc.memory_limit_multiplier)
+
+        # Memory limit an OOM bump / sticky floor imposed (0 = none). Used by
+        # the limit-policy assert below so a kept limit still rises for it.
+        oom_limit_bytes = 0
+        if oom_bump_attempted or (oom_floor_enabled and prior_floor.get(c.container_name)):
+            oom_limit_bytes = max(
+                oom_bump_target_bytes if oom_bump_attempted else 0,
+                prior_floor.get(c.container_name, 0) if oom_floor_enabled else 0,
+            )
 
         # ── (4) grow/shrink vs apiserver-source old_res ───────────────────
         # Operator policy — clamps res relative to what's currently in the
@@ -1411,13 +1487,26 @@ def _build_containers_payload(
         # of the other dimension (minCpuRequestM > maxCpuLimitM) raises the
         # limit back to the floored request. Same-dimension min > max is
         # rejected earlier (workload skipped).
-        res = _enforce_floors(_clamp_to_ceilings(res, bounds), bounds)
-
-        # ── (5b) CPU-limit emission policy ────────────────────────────────
-        # Applied last so no earlier step (Prometheus, cold-start synthesis,
-        # grow/shrink carrying the old CR value) can reintroduce it.
-        if not rc.emit_cpu_limits:
-            res = _drop_cpu_limit(res)
+        res, res_pre_lp, lp_passthrough, lp_notes = _finalize_resources(
+            res, bounds=bounds, rc=rc, cpu_lp=cpu_lp, mem_lp=mem_lp,
+            lp_live=lp_live, lp_template=lp_template, oom_limit_bytes=oom_limit_bytes,
+        )
+        if lp_managed:
+            for note in lp_notes:
+                _log.info("  [limit-policy] %s/%s/%s: %s",
+                          rec.namespace, rec.target_name, c.container_name, note)
+            if (cpu_lp != _LP_COMPUTE and not rc.emit_cpu_limits
+                    and (lp_template.get("limits") or {}).get("cpu")):
+                _log.info(
+                    "  [limit-policy] %s/%s/%s: emitCpuLimits=false overrides cpuLimitPolicy=%s — "
+                    "the template's CPU limit is removed",
+                    rec.namespace, rec.target_name, c.container_name, cpu_lp)
+            floor_req = (res_pre_lp.get("requests") or {})
+            if (res.get("requests") or {}) != floor_req:
+                _log.info(
+                    "  [limit-policy] %s/%s/%s: request lowered to stay within the kept limit "
+                    "(wins over minimum-request floors; a request above its limit is rejected "
+                    "at admission)", rec.namespace, rec.target_name, c.container_name)
 
         # ── (6) OOM bump suppression detection ────────────────────────────
         bump_took_effect = False
@@ -1482,7 +1571,10 @@ def _build_containers_payload(
                     _fmt_memory(str(final_lim_bytes)),
                 )
 
-        entry = _payload_entry(c.container_name, res, rc.emit_cpu_limits)
+        entry = _payload_entry(
+            c.container_name, res, rc.emit_cpu_limits,
+            lp_passthrough=lp_passthrough if lp_managed else None,
+        )
         if entry is None:
             continue
         payload.append(entry)
@@ -1791,8 +1883,61 @@ def _apply_max_change(
     return out
 
 
-def _payload_entry(name: str, res: dict, emit_cpu_limits: bool) -> dict | None:
+def _emitted_resources(res: dict, emit_cpu_limits: bool,
+                       lp_passthrough: set[str] | None) -> dict:
+    """What the CR carries for `res`: the limits the limit policy only passes
+    through from the pod template are omitted (the webhook leaves the template's
+    limits alone), unless `emitCpuLimits: false` forces the sub-tree to be
+    replaced, in which case the kept memory limit is pinned."""
+    limits = res.get("limits") or {}
+    if (lp_passthrough is not None and emit_cpu_limits
+            and not any(k not in lp_passthrough for k in limits)):
+        out = dict(res)
+        out.pop("limits", None)
+        return out
+    return res
+
+
+def _finalize_resources(res: dict, *, bounds, rc, cpu_lp: str, mem_lp: str,
+                        lp_live: dict | None, lp_template: dict,
+                        oom_limit_bytes: int) -> tuple[dict, dict, set[str], list[str]]:
+    """The single tail every emitted value goes through, in this order:
+
+      (5)  ceilings, then floors (floors win)
+      (5a) limit policy, the last word on the limit of a policy-managed
+           resource; an OOM-imposed memory limit still raises a kept limit
+      (5a') limit >= request
+      (5b) CPU-limit emission policy (`emitCpuLimits: false`)
+
+    Used for the value written, the value the apply thresholds compare and the
+    value a threshold hold keeps, so the three cannot drift apart. Returns
+    `(res, res_before_limit_policy, passthrough, notes)`.
+    """
+    res = _enforce_floors(_clamp_to_ceilings(res, bounds), bounds)
+    res_pre_lp = res
+    passthrough: set[str] = set()
+    notes: list[str] = []
+    if cpu_lp != _LP_COMPUTE or mem_lp != _LP_COMPUTE:
+        # A grow/shrink that suppressed the OOM bump keeps it suppressed: the
+        # OOM limit only applies while the memory limit still carries it.
+        mem_now = (res.get("limits") or {}).get("memory")
+        oom_survives = bool(mem_now) and _parse_memory_bytes(mem_now) >= oom_limit_bytes
+        res, passthrough, notes = apply_limit_policy(
+            res, cpu_policy=cpu_lp, memory_policy=mem_lp,
+            raise_ratio=rc.limit_raise_ratio, live=lp_live, template=lp_template,
+            bounds=bounds, oom_limit_bytes=oom_limit_bytes if oom_survives else 0,
+            emit_cpu_limits=rc.emit_cpu_limits,
+        )
+    res = ensure_limit_covers_request(res)
+    if not rc.emit_cpu_limits:
+        res = _drop_cpu_limit(res)
+    return res, res_pre_lp, passthrough, notes
+
+
+def _payload_entry(name: str, res: dict, emit_cpu_limits: bool,
+                   lp_passthrough: set[str] | None = None) -> dict | None:
     """One `spec.containers[]` item from computed resources (None when empty)."""
+    res = _emitted_resources(res, emit_cpu_limits, lp_passthrough)
     requests = res.get("requests") or {}
     limits = res.get("limits") or {}
     if not requests and not limits:

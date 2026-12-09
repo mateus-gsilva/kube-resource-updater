@@ -283,3 +283,24 @@ quoted values produce, so every chart branch on a config boolean goes through th
 {{- if has (lower (trim .)) (list "1" "true" "yes") -}}true{{- end -}}
 {{- else if . -}}true{{- end -}}
 {{- end -}}
+
+{{/*
+Webhook TLS mode: "self" (in-process cert reconciler, default) or
+"existingSecret" (operator-provided kubernetes.io/tls Secret + chart caBundle).
+*/}}
+{{- define "kube-resource-updater.webhook.tlsMode" -}}
+{{- (.Values.webhook.tls | default dict).mode | default "self" -}}
+{{- end }}
+
+{{/*
+caBundle the webhook configurations carry. In existingSecret mode it is
+webhook.tls.caBundle; in self mode only the legacy webhook.caBundle (empty by
+default, so the in-process reconciler owns the field).
+*/}}
+{{- define "kube-resource-updater.webhook.caBundle" -}}
+{{- if eq (include "kube-resource-updater.webhook.tlsMode" .) "existingSecret" -}}
+{{- (.Values.webhook.tls).caBundle | default "" -}}
+{{- else -}}
+{{- .Values.webhook.caBundle | default "" -}}
+{{- end -}}
+{{- end }}

@@ -11,10 +11,16 @@ deprecated env-var path stays around as a fallback for local development
 import logging
 import math
 import os
+import re
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 _log = logging.getLogger(__name__)
+
+# PromQL the sync runs before any work; it must return at least one series.
+# A series the tool itself reads, so "answers but holds no data for this
+# caller" (e.g. a wrong tenant) is caught. "" disables the check.
+DEFAULT_SANITY_QUERY = "count(container_memory_working_set_bytes)"
 
 CONFIG_FILE = "/etc/kube-resource-updater/config.yaml"
 
@@ -151,6 +157,97 @@ def _apply_goal(goal: str, resource: str, percentile: "float | None",
             preset[1] if margin is None else margin)
 
 
+# ── Limit policy ──────────────────────────────────────────────────────────── #
+LIMIT_POLICIES = ("compute", "raiseLimitsIfNeeded", "keepLimits")
+_LIMIT_POLICY_BY_LOWER = {p.lower(): p for p in LIMIT_POLICIES}
+
+
+def _limit_policy(val, default: "str | None" = "compute") -> "str | None":
+    """Canonical limit-policy name (case-insensitive); unknown strings pass
+    through unchanged so `Config.validate` can name them; empty -> `default`."""
+    if val is None or str(val).strip() == "":
+        return default
+    raw = str(val).strip()
+    return _LIMIT_POLICY_BY_LOWER.get(raw.lower(), raw)
+
+
+# ── Prometheus access (headers / auth) ───────────────────────────────────── #
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
+_PROM_AUTH_ENV = (
+    "PROMETHEUS_HEADERS",
+    "PROMETHEUS_BEARER_TOKEN",
+    "PROMETHEUS_BASIC_AUTH_USERNAME",
+    "PROMETHEUS_BASIC_AUTH_PASSWORD",
+)
+
+
+def header_value_problem(value: str) -> str:
+    """Why `value` is unusable as an HTTP header value ("" when fine).
+
+    Mirrors what `requests` refuses (leading whitespace, CR/LF) plus what it
+    would mangle or fail on later (trailing whitespace, other control
+    characters, characters outside Latin-1). The message never contains the
+    value — callers put the header NAME next to it.
+    """
+    if value != value.strip():
+        return "has leading or trailing whitespace"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return "contains a control character (such as a line break)"
+    if any(ord(ch) > 255 for ch in value):
+        return "contains a character outside Latin-1"
+    return ""
+
+
+def _merge_prometheus_headers(cm_headers, env_json: str) -> "tuple[dict[str, str], list[str]]":
+    """Merge ConfigMap headers with the Secret-sourced JSON object from env.
+
+    Env wins per header name, compared case-insensitively (HTTP header names
+    are). Returns `(headers, errors)`; a malformed value is reported, never
+    raised, so `Config.validate` can print every problem at once.
+    """
+    errors: list[str] = []
+    merged: dict[str, str] = {}
+    if cm_headers:
+        if isinstance(cm_headers, dict):
+            merged.update({str(k): str(v) for k, v in cm_headers.items()})
+            if any(str(k).lower() == "authorization" for k in cm_headers):
+                errors.append(
+                    "config.prometheusHeaders must not set Authorization — credentials come "
+                    "only from a Secret (prometheus.bearerTokenKey / basicAuth*Key / headersKey)"
+                )
+        else:
+            errors.append("config.prometheusHeaders must be a map of header name to value")
+    if env_json and env_json.strip():
+        try:
+            import json
+            extra = json.loads(env_json)
+            if not isinstance(extra, dict):
+                raise ValueError("not a JSON object")
+            for k, v in extra.items():
+                for existing in [m for m in merged if m.lower() == str(k).lower()]:
+                    del merged[existing]
+                merged[str(k)] = str(v)
+        except ValueError as exc:
+            errors.append(f"PROMETHEUS_HEADERS is not a JSON object of header name to value ({exc})")
+    return merged, errors
+
+
+def _prometheus_access_kwargs(cm_headers, sanity_query) -> dict:
+    """`Config` kwargs for the Prometheus access block (ConfigMap + env)."""
+    headers, errors = _merge_prometheus_headers(cm_headers, os.environ.get("PROMETHEUS_HEADERS", ""))
+    return dict(
+        prometheus_headers=headers,
+        prometheus_bearer_token=os.environ.get("PROMETHEUS_BEARER_TOKEN", "").strip(),
+        # Stripped like the bearer token: Secrets made with --from-file carry a
+        # trailing newline that would otherwise corrupt the credential.
+        prometheus_basic_username=os.environ.get("PROMETHEUS_BASIC_AUTH_USERNAME", "").strip(),
+        prometheus_basic_password=os.environ.get("PROMETHEUS_BASIC_AUTH_PASSWORD", "").strip(),
+        # None (key absent) keeps the default; an explicit "" disables the guard.
+        prometheus_sanity_query=(DEFAULT_SANITY_QUERY if sanity_query is None else str(sanity_query).strip()),
+        prometheus_auth_errors=errors,
+    )
+
+
 @dataclass
 class ResourceConfig:
     """Parameters for resource recommendations (Prometheus source) and global bounds.
@@ -251,6 +348,30 @@ class ResourceConfig:
         return bool(self.min_cpu_change_m or self.min_cpu_change_percent
                     or self.min_memory_change_mi or self.min_memory_change_percent)
 
+    # ── Limit policy ─────────────────────────────────────────────────────
+    # How a container's LIMIT is decided, per resource (see
+    # docs/reference.md "Limit policy"):
+    #   compute              limits come from the Prometheus peak / multipliers
+    #   raiseLimitsIfNeeded  start from the pod-template limit; only while the
+    #                        new request exceeds it, raise it to
+    #                        request x limit_raise_ratio
+    #   keepLimits           never emit a limit; the pod keeps its template
+    #                        limit and the request is clamped to it
+    # `limit_policy` is the default for both resources; the per-resource
+    # fields (None = inherit) override it.
+    limit_policy: str = "compute"
+    cpu_limit_policy: "str | None" = None
+    memory_limit_policy: "str | None" = None
+    limit_raise_ratio: float = 1.0
+
+    @property
+    def effective_cpu_limit_policy(self) -> str:
+        return self.cpu_limit_policy or self.limit_policy
+
+    @property
+    def effective_memory_limit_policy(self) -> str:
+        return self.memory_limit_policy or self.limit_policy
+
     @property
     def effective_cpu_request_margin(self) -> float:
         return self.cpu_request_margin if self.cpu_request_margin is not None else self.margin_fraction
@@ -340,6 +461,10 @@ class ResourceConfig:
                 d.get("minMemoryChangeMi", 0) or 0, field="minMemoryChangeMi"),
             min_memory_change_percent=float(d.get("minMemoryChangePercent", 0) or 0),
             goal_layer=_goal_layer(d),
+            limit_policy=_limit_policy(d.get("limitPolicy")),
+            cpu_limit_policy=_limit_policy(d.get("cpuLimitPolicy"), default=None),
+            memory_limit_policy=_limit_policy(d.get("memoryLimitPolicy"), default=None),
+            limit_raise_ratio=float(d.get("limitRaiseRatio", 1.0) or 1.0),
         )
 
     @classmethod
@@ -403,6 +528,10 @@ class ResourceConfig:
                 "memRequestMargin": env.get("MEM_REQUEST_MARGIN") or None,
                 "marginFraction": env.get("MARGIN_FRACTION") or None,
             }),
+            limit_policy=_limit_policy(os.environ.get("LIMIT_POLICY")),
+            cpu_limit_policy=_limit_policy(os.environ.get("CPU_LIMIT_POLICY"), default=None),
+            memory_limit_policy=_limit_policy(os.environ.get("MEMORY_LIMIT_POLICY"), default=None),
+            limit_raise_ratio=float(os.environ.get("LIMIT_RAISE_RATIO", "1.0") or 1.0),
         )
 
 
@@ -507,6 +636,20 @@ class Config:
     # Namespace the release runs in (chart-injected). Never managed, even when
     # annotated — the webhook excludes it from admission.
     release_namespace: str = ""
+    # ── Prometheus access ────────────────────────────────────────────────
+    # Static request headers for every Prometheus call (e.g. a multi-tenant
+    # `X-Tenant-Id`), merged from `config.prometheusHeaders` (ConfigMap,
+    # plain values) and the PROMETHEUS_HEADERS env (JSON object, from a
+    # Secret). Credentials only ever arrive via env: PROMETHEUS_BEARER_TOKEN
+    # or PROMETHEUS_BASIC_AUTH_USERNAME / _PASSWORD. The sanity query must
+    # return at least one series at sync start — a multi-tenant backend
+    # answers 200 with an empty result for a wrong tenant. "" disables it.
+    prometheus_headers: dict = field(default_factory=dict)
+    prometheus_bearer_token: str = ""
+    prometheus_basic_username: str = ""
+    prometheus_basic_password: str = ""
+    prometheus_sanity_query: str = DEFAULT_SANITY_QUERY
+    prometheus_auth_errors: list = field(default_factory=list)
 
     @property
     def is_direct(self) -> bool:
@@ -561,6 +704,55 @@ class Config:
                 _log.error("[config] %s", msg)
             sys.exit(2)
 
+    def prometheus_access_errors(self) -> list[str]:
+        """Problems with the Prometheus headers / credentials (empty = fine).
+
+        Messages name the offending header or credential, never its value.
+        """
+        errors: list[str] = list(self.prometheus_auth_errors)
+        for name, value in self.prometheus_headers.items():
+            if not _HEADER_NAME_RE.match(name):
+                errors.append(f"config.prometheusHeaders: {name!r} is not a valid HTTP header name")
+            problem = header_value_problem(str(value))
+            if problem:
+                errors.append(f"config.prometheusHeaders[{name}] {problem}")
+        for label, value in (("Prometheus bearer token", self.prometheus_bearer_token),
+                             ("Prometheus basic-auth username", self.prometheus_basic_username),
+                             ("Prometheus basic-auth password", self.prometheus_basic_password)):
+            problem = header_value_problem(value)
+            if not problem and label.endswith("token") and any(ch.isspace() for ch in value):
+                problem = "contains whitespace"
+            if problem:
+                errors.append(f"{label} {problem}")
+        if ":" in self.prometheus_basic_username:
+            errors.append("Prometheus basic-auth username contains ':' (not allowed by RFC 7617)")
+        has_bearer = bool(self.prometheus_bearer_token)
+        has_basic = bool(self.prometheus_basic_username or self.prometheus_basic_password)
+        if has_bearer and has_basic:
+            errors.append(
+                "Prometheus bearer token and basic auth are both set — pick one "
+                "(prometheus.bearerTokenKey OR prometheus.basicAuth*Key)"
+            )
+        if self.prometheus_basic_password and not self.prometheus_basic_username:
+            errors.append("Prometheus basic auth password is set without a username")
+        if (has_bearer or has_basic) and any(
+                k.lower() == "authorization" for k in self.prometheus_headers):
+            errors.append(
+                "config.prometheusHeaders sets Authorization while a bearer token / basic auth "
+                "is also configured — ambiguous; drop one of them"
+            )
+        return errors
+
+    def validate_prometheus_access(self) -> None:
+        """Exit 2 on a bad Prometheus header/credential (used by `check-prometheus`,
+        which has no business failing on unrelated git settings)."""
+        import sys
+        errors = self.prometheus_access_errors()
+        for msg in errors:
+            _log.error("[config] %s", msg)
+        if errors:
+            sys.exit(2)
+
     def validate(self) -> None:
         """Fail fast at runtime when configuration is missing or inconsistent.
 
@@ -582,7 +774,6 @@ class Config:
         Each failure category logs its specific message + the chart-value
         path to fix, then exits with code 2.
         """
-        import re
         import sys
 
         errors: list[str] = []
@@ -624,6 +815,9 @@ class Config:
                 "config.prometheusUrl is empty — required "
                 "(auto-discovery was removed). Set it to a reachable Prometheus URL."
             )
+
+        # ── (1b) Prometheus headers / auth ────────────────────────────────
+        errors.extend(self.prometheus_access_errors())
 
         # ── (2) Inconsistent bounds ───────────────────────────────────────
         rc = self.resource
@@ -671,6 +865,23 @@ class Config:
             errors.append(
                 f"config.maxChangePercent = {rc.max_change_percent} is negative — "
                 f"use 0 to disable the per-sync change cap"
+            )
+
+        for attr, label in [
+            ("limit_policy",         "config.limitPolicy"),
+            ("cpu_limit_policy",     "config.cpuLimitPolicy"),
+            ("memory_limit_policy",  "config.memoryLimitPolicy"),
+        ]:
+            val = getattr(rc, attr)
+            if val is not None and val not in LIMIT_POLICIES:
+                errors.append(
+                    f"{label} = {val!r} is not a valid limit policy. "
+                    f"Allowed values: {', '.join(LIMIT_POLICIES)}."
+                )
+        if not (1.0 <= rc.limit_raise_ratio <= 10.0):
+            errors.append(
+                f"config.limitRaiseRatio = {rc.limit_raise_ratio} is out of range [1.0, 10.0] — "
+                f"a ratio below 1 would leave the raised limit under the request"
             )
 
         if rc.cooldown_hours < 0:
@@ -1057,6 +1268,7 @@ class Config:
             exclude_namespaces=_parse_csv(cfg.get("excludeNamespaces")),
             default_enabled=_bool(cfg.get("defaultEnabled", False)),
             release_namespace=str(cfg.get("releaseNamespace", "") or "").strip(),
+            **_prometheus_access_kwargs(cfg.get("prometheusHeaders"), cfg.get("prometheusSanityQuery")),
         )
 
     @classmethod
@@ -1131,6 +1343,7 @@ class Config:
             exclude_namespaces=_parse_csv(os.environ.get("EXCLUDE_NAMESPACES", "")),
             default_enabled=os.environ.get("DEFAULT_ENABLED", "false").lower() in ("1", "true", "yes"),
             release_namespace=os.environ.get("POD_NAMESPACE", "").strip(),
+            **_prometheus_access_kwargs(None, os.environ.get("PROMETHEUS_SANITY_QUERY")),
         )
 
     @classmethod

@@ -30,6 +30,11 @@ kubectl label crd resourceoverrides.kube-resource-updater.io \
 Installs with the webhook on already had the CRD from the chart and need nothing. The CRD
 keeps `helm.sh/resource-policy: keep`, so `helm uninstall` still never deletes it.
 
+**A sync against an unreachable or empty Prometheus now fails up front.**
+The empty-tenant guard aborts the sync with exit code 1 (nothing is written)
+instead of warning per container. Set `config.prometheusSanityQuery: ""` to
+disable the check, for example for a backend that lacks the default series.
+
 ### Added
 
 **Apply thresholds (`config.minCpuChangeM`, `minCpuChangePercent`,
@@ -86,6 +91,59 @@ tag. The vendored `common` subchart is committed, so a fresh clone renders with 
 `helm dependency build`; a QA check pins that (tracked, not ignored, matches
 `Chart.lock`, renders from tracked files only).
 
+**Prometheus request headers and authentication.** Static headers
+(`config.prometheusHeaders`, e.g. a multi-tenant `X-Tenant-Id`) and an
+optional bearer token or basic auth (`prometheus.existingSecret` +
+`bearerTokenKey` / `basicAuthUsernameKey` / `basicAuthPasswordKey` /
+`headersKey`) are sent on every Prometheus call, including the connectivity
+check and scrape-interval detection. Credentials are read from an existing
+Secret via `secretKeyRef` env vars only; they are never rendered into the
+ConfigMap and never logged. Invalid combinations (bearer + basic, an
+`Authorization` header next to either, a malformed header) fail at
+`helm template` or at config load.
+
+**Empty-tenant guard.** Multi-tenant backends answer HTTP 200 with an
+empty result for a missing or wrong tenant. The sync now runs a sanity query
+(`config.prometheusSanityQuery`) before any work and
+aborts with exit code 1 — writing nothing — when it returns no series, is
+rejected with 401/403 or is unreachable; `check-prometheus` reports
+`NO DATA`. The default query is `count(container_memory_working_set_bytes)`,
+a series the tool reads; transient failures are retried 3 times with
+2s/5s/10s backoff first. Header values must be strings (quote numeric ids), are
+validated (no stray whitespace/control characters; never logged), redirects are
+never followed, and `Authorization` is rejected in `config.prometheusHeaders`.
+
+**Externally managed webhook TLS (`webhook.tls.mode: existingSecret`).**
+Default stays `self` (the in-process reconciler, unchanged). In
+`existingSecret` mode the chart mounts an operator-provided `kubernetes.io/tls`
+Secret (`webhook.tls.secretName`, produced by whatever issues your
+certificates) and renders `webhook.tls.caBundle` into the
+MutatingWebhookConfiguration and, when enabled, the
+ValidatingWebhookConfiguration. The reconciler then makes no API call at all —
+it never creates the Secret nor patches a caBundle — and the chart drops the
+webhook's Secret `Role` and its write access to the webhook configurations.
+Rotation needs no reloader or restart: the webhook reloads the mounted
+cert/key into its live TLS context (`webhook.tls.reloadIntervalSeconds`,
+default 30) and refuses a pair that does not load. The render fails on a
+missing Secret name or caBundle, a caBundle that is not a base64 PEM, an
+unknown mode, or existingSecret-only values set in `self` mode.
+
+**Limit policy (`config.limitPolicy`, per resource).**
+`compute` (default, unchanged), `raiseLimitsIfNeeded` and `keepLimits`, set
+globally, per resource (`cpuLimitPolicy`, `memoryLimitPolicy`) or per
+namespace / workload by annotation. `raiseLimitsIfNeeded` starts from the
+pod-template limit (not the live CR, so switching from `compute` returns
+limits to the template values) and raises it to the request x
+`limitRaiseRatio` (1.0-10.0, default 1.0) only while the request exceeds it. `keepLimits` never emits a limit and clamps the request to the
+template limit. For runtimes that size themselves from the container limit
+(a JVM heap taken from the memory limit) and for admission policies requiring
+limits >= requests. A kept limit is pinned in the CR whenever another limit is
+emitted, because the webhook replaces the whole `limits` sub-tree; otherwise
+the CR carries no `limits` and the pod keeps its own. OOM bumps still raise
+the memory limit (and persist as the sticky floor), `emitCpuLimits: false`
+wins over a CPU policy, and the request clamp wins over request floors. The
+final clamp order is documented in `docs/reference.md`.
+
 ### Changed
 
 **The chart renders `config.cpuPercentile` / `memPercentile` as
@@ -119,6 +177,10 @@ CRs are still applied at admission (documented).
 intentional). Removing a namespace from the selection deleting its CRs on the next sync,
 and the empty-selection asymmetry, are now documented in "Namespace selection" and
 `values.yaml`.
+
+**`limit >= request` is now enforced on every emitted container**
+under every policy, as the last step before write-back (a pod whose request
+exceeds its limit is rejected after the webhook has mutated it).
 
 ### Fixed
 

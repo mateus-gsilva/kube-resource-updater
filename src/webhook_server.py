@@ -307,6 +307,20 @@ def _make_metrics_handler(metrics: _Metrics):
 # Entrypoint                                                                   #
 # --------------------------------------------------------------------------- #
 
+def _build_ssl_context(cert_file: str, key_file: str, cert_reloader=None) -> ssl.SSLContext:
+    """Server TLS context for the admission endpoint.
+
+    With a `cert_reloader` (existingSecret TLS mode) the live context is handed
+    to it, so a rotated mounted cert is reloaded into this very context by the
+    cert watcher instead of restarting the pod.
+    """
+    ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    ssl_ctx.load_cert_chain(cert_file, key_file)
+    if cert_reloader is not None:
+        cert_reloader.attach_ssl_context(ssl_ctx)
+    return ssl_ctx
+
+
 def run(
     port: int,
     cert_dir: str,
@@ -322,6 +336,7 @@ def run(
     auto_rollout_timeout_seconds: int = 600,
     namespace_policy: NamespacePolicy | None = None,
     dry_run: bool = False,
+    cert_reloader=None,
 ) -> None:
     """Start the webhook server. Blocks until SIGTERM/SIGINT.
 
@@ -418,8 +433,7 @@ def run(
     ops_app.router.add_get("/readyz", _make_readyz_handler(cr_cache, ns_cache))
     ops_app.router.add_get("/metrics", _make_metrics_handler(metrics))
 
-    ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-    ssl_ctx.load_cert_chain(cert_file, key_file)
+    ssl_ctx = _build_ssl_context(cert_file, key_file, cert_reloader)
 
     _log.info("webhook listening on :%d (TLS) and ops on :%d", port, metrics_port)
 
