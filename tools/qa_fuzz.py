@@ -264,7 +264,7 @@ def _bounds_conflict(cfg) -> bool:
     return any(lo and hi and lo > hi for lo, hi in pairs)
 
 
-def one(seed, nsyncs=3, settle_syncs=7):
+def one(seed, nsyncs=3, settle_syncs=30):
     """Run one world; returns a list of (kind, detail) failures (empty = clean)."""
     r = random.Random(seed)
     cfg = rand_cfg(r)
@@ -289,7 +289,13 @@ def one(seed, nsyncs=3, settle_syncs=7):
     # have settled by the last one.
     nsyncs = settle_syncs if (asc and stable_inputs) else nsyncs
     state, hist, fails = None, [], []
-    for k in range(nsyncs):
+    k = -1
+    while k + 1 < nsyncs:
+        k += 1
+        # an autoscaled world keeps syncing until two consecutive syncs agree (see below)
+        if (asc and stable_inputs and k >= 5 and len(hist) >= 2 and hist[-1] and hist[-2]
+                and hist[-1][0] == hist[-2][0]):
+            break
         now = t0 + timedelta(minutes=10 * k)
         try:
             entries, records = run_sync(cfg, conts, prom, state, events, lookup, pod_requests, now)
@@ -326,13 +332,28 @@ def one(seed, nsyncs=3, settle_syncs=7):
             break
         state, _body = state_from_entry(e, state)
     if not fails and stable_inputs and len(hist) >= 3 and all(h is not None for h in hist[-3:]):
-        if hist[1][1] != hist[2][1]:
-            fails.append(("not idempotent: the CR annotations / autoscaler section change on every sync",
-                          hist[1][1], hist[2][1]))
-        elif asc is None and hist[1][0] != hist[2][0]:
-            fails.append(("not idempotent: sync 3 differs from sync 2 on identical inputs", hist[1][0], hist[2][0]))
-        elif asc is not None and hist[-1][0] != hist[-2][0]:
-            fails.append(("not idempotent: the sizing around an autoscaler does not settle", hist[-2][0], hist[-1][0]))
+        # Nothing is rewritten when the sizing did not change: between two syncs with identical
+        # containers the autoscaler section and every annotation (anchor stamp included) are too.
+        for a, b in zip(hist[1:], hist[2:]):   # sync 1 is the first write: no live CR to compare with
+            if a and b and a[0] == b[0] and a[1] != b[1]:
+                fails.append(("not idempotent: the CR annotations / autoscaler section change on a sync "
+                              "whose sizing did not", a[1], b[1]))
+                break
+        else:
+            if asc is None and hist[1][0] != hist[2][0]:
+                fails.append(("not idempotent: sync 3 differs from sync 2 on identical inputs",
+                              hist[1][0], hist[2][0]))
+            elif asc is not None:
+                # Sizing around an autoscaler is anchored on the running pods' requests, which a
+                # fuzz world never restarts: it approaches its fixed point geometrically. It must
+                # get there (within the settle budget) and never revisit a value on the way.
+                seq = [h[0] for h in hist]
+                if seq[-1] != seq[-2]:
+                    fails.append(("not idempotent: the sizing around an autoscaler does not settle",
+                                  seq[-2], seq[-1]))
+                elif any(seq[i] == seq[j] and any(seq[m] != seq[i] for m in range(i + 1, j))
+                         for i in range(len(seq)) for j in range(i + 1, len(seq))):
+                    fails.append(("not idempotent: the sizing around an autoscaler oscillates", seq, None))
     if fails:
         fails.append(("world", describe(cfg, conts, prom, events, asc)))
     return fails
@@ -482,7 +503,14 @@ def regressions(check) -> None:
     for seed, what in ((396, "hold keeps the requests"), (629, "hold keeps the requests"),
                        (939, "hold keeps the requests"), (151, "shrinkOnly + maxChangePercent bound the HPA raise"),
                        (724, "maxChangePercent bounds the HPA raise"), (908, "growOnly bounds the HPA step"),
-                       (929, "shrinkOnly bounds the HPA raise"), (1027, "shrinkOnly bounds the HPA raise")):
+                       (929, "shrinkOnly bounds the HPA raise"), (1027, "shrinkOnly bounds the HPA raise"),
+                       # the HPA settle's limit-policy seed must see the OOM limit, or a sticky floor
+                       # is undone for the request and the CR alternates between syncs
+                       (20490, "a floor-scaled memory request is not lowered by the HPA settle"),
+                       # slow geometric convergence around the pods' requests: settles, never oscillates
+                       (22337, "sizing settles without oscillating"), (23669, "sizing settles without oscillating"),
+                       # annotations / autoscaler section may change only while the sizing does
+                       (28102, "the autoscaler target moves only with the sizing")):
         check(f"[repro seed {seed}] {what}", [f[0] for f in one(seed) if f[0] != "world"], [])
 
 

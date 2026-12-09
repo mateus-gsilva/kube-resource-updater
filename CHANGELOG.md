@@ -411,6 +411,8 @@ exporter (pinned in `requirements.lock`).
     now kept, as in direct mode;
   - with `emitCpuLimits: false` the CPU limit, dropped anyway, could lower a request that `growOnly`
     kept above it.
+  - a sticky OOM floor's memory request could be lowered again by the HPA step's limit-policy seed
+    (it did not see the OOM limit), so the CR alternated between syncs.
 
 ---
 

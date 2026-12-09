@@ -802,9 +802,12 @@ def _hpa_settle_container(entry: dict, bounds: ResourceBounds, *, rc, template: 
         # Seed the limits from the pod template first (step 1b), as the main pipeline does:
         # the entry carries no limit a policy only passes through, and without one the
         # ceilings would not see the limit a raised request has to fit under.
+        mem_now = (res.get("limits") or {}).get("memory")
+        seed_oom = oom_limit if (mem_now and _parse_memory_bytes(mem_now) >= oom_limit) else 0
         res, _pt, _n = apply_limit_policy(
             res, cpu_policy=cpu_lp, memory_policy=mem_lp, raise_ratio=rc.limit_raise_ratio,
-            live=live, template=template or {}, bounds=bounds, emit_cpu_limits=rc.emit_cpu_limits)
+            live=live, template=template or {}, bounds=bounds, emit_cpu_limits=rc.emit_cpu_limits,
+            oom_limit_bytes=seed_oom)
     res, _pre, passthrough, _notes = _finalize_resources(
         res, bounds=bounds, rc=rc, cpu_lp=cpu_lp, mem_lp=mem_lp,
         lp_live=live, lp_template=template or {}, oom_limit_bytes=oom_limit)
