@@ -3157,6 +3157,10 @@ class GitPushError(RuntimeError):
     """A push the remote rejected for good. The message is operator-facing
     and already redacted — callers log it and exit non-zero, no traceback."""
 
+    # Redacted by construction, so telemetry may record the message (see
+    # `SpanHandle.error`); every other exception is recorded by type only.
+    telemetry_safe = True
+
 
 # git's wording for "the remote moved on": `(fetch first)` / `non-fast-forward`.
 _NON_FAST_FORWARD_RE = re.compile(r"fetch first|non-fast-forward|tip of your current branch is behind")
@@ -3228,14 +3232,43 @@ def _run(cmd: list[str], allow_nonzero: bool = False,
         return g.result(_run_unobserved(cmd, allow_nonzero, timeout))
 
 
+def _scrub_text(value):
+    """`_redact_auth` for str or bytes (subprocess output is either), None passes through."""
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        return _redact_auth(value.decode("utf-8", "replace")).encode("utf-8")
+    return _redact_auth(value)
+
+
+def _scrub_subprocess_error(exc: subprocess.SubprocessError) -> None:
+    """Strip credentials from a TimeoutExpired / CalledProcessError in place.
+
+    The exception outlives this module: it is printed in tracebacks and, via
+    str(exc), could be copied into a span or log line by any caller. Its argv
+    carries the auth URL and its captured output echoes the clone URL.
+    """
+    cmd = getattr(exc, "cmd", None)
+    if cmd:
+        exc.cmd = [_redact_auth(c) if isinstance(c, str) else c
+                   for c in (cmd if isinstance(cmd, (list, tuple)) else [cmd])]
+    for attr in ("output", "stdout", "stderr"):
+        if hasattr(exc, attr):
+            try:
+                setattr(exc, attr, _scrub_text(getattr(exc, attr)))
+            except AttributeError:   # a read-only alias (stdout -> output)
+                pass
+
+
 def _run_unobserved(cmd: list[str], allow_nonzero: bool = False,
                     timeout: float = _GIT_SUBPROCESS_TIMEOUT_S) -> subprocess.CompletedProcess:
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         sanitized_cmd = [c if "@" not in c or "://" not in c else _strip_auth(c) for c in cmd]
         _log.error("git command timed out after %ss: %s",
                    timeout, " ".join(sanitized_cmd))
+        _scrub_subprocess_error(exc)
         raise
     if result.returncode != 0 and not allow_nonzero:
         sanitized_cmd = [c if "@" not in c or "://" not in c else _strip_auth(c) for c in cmd]
@@ -3248,11 +3281,10 @@ def _run_unobserved(cmd: list[str], allow_nonzero: bool = False,
             result.check_returncode()
         except subprocess.CalledProcessError as exc:
             # check_returncode() sets exc.cmd = the original argv, which carries
-            # the auth URL (token). Python prints exc.cmd in the default
-            # traceback, so an unhandled exception would leak the token even
-            # though the log above is scrubbed. Strip it before re-raising.
-            exc.cmd = [c if "@" not in c or "://" not in c else _strip_auth(c)
-                       for c in (exc.cmd or [])]
+            # the auth URL (token), and exc.stderr/stdout echo it. Python prints
+            # exc.cmd in the default traceback, so an unhandled exception would
+            # leak the token even though the log above is scrubbed.
+            _scrub_subprocess_error(exc)
             raise
     return result
 

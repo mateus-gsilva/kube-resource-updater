@@ -352,13 +352,27 @@ class SpanHandle:
         return self.set(**{k.replace(".", "__"): v for k, v in attributes.items()})
 
     def error(self, exc: BaseException | str) -> None:
+        """Mark the span errored with the exception TYPE only.
+
+        `str(exc)` of an arbitrary exception can carry a credential (a failed
+        subprocess echoes its argv; an HTTP error echoes a URL), and a span
+        outlives the process in someone else's backend. Only exception classes
+        that declare `telemetry_safe = True` (redacted by construction) keep
+        their message. A plain string is taken to be written by us.
+        """
         if self._span is None:
             return
         try:
-            if isinstance(exc, BaseException):
-                self._span.record_exception(exc)
             from opentelemetry.trace import Status, StatusCode
-            self._span.set_status(Status(StatusCode.ERROR, str(exc)[:200]))
+            if isinstance(exc, BaseException):
+                kind = type(exc).__qualname__
+                safe = getattr(exc, "telemetry_safe", False)
+                text = f"{kind}: {str(exc)[:200]}" if safe else kind
+                self._span.add_event("exception", {"exception.type": kind,
+                                                   **({"exception.message": str(exc)[:200]} if safe else {})})
+            else:
+                text = str(exc)[:200]
+            self._span.set_status(Status(StatusCode.ERROR, text))
         except Exception as inner:   # noqa: BLE001
             _swallow("span-error", inner)
 

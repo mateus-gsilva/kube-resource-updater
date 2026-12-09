@@ -1670,6 +1670,93 @@ def section_docs_cover_the_surface() -> None:
            "## Unreleased" in open(os.path.join(_REPO, "CHANGELOG.md")).read(), True)
 
 
+# --------------------------------------------------------------------------- #
+# Review fixes                                                                 #
+# --------------------------------------------------------------------------- #
+
+def _span_blob(exporter) -> str:
+    """Everything a backend would see of the finished spans, as one string."""
+    out = []
+    for sp in exporter.get_finished_spans():
+        out.append(sp.name)
+        out.append(json.dumps(dict(sp.attributes), default=str))
+        out.append(str(sp.status.description))
+        for ev in sp.events:
+            out.append(ev.name)
+            out.append(json.dumps(dict(ev.attributes or {}), default=str))
+    return "\n".join(out)
+
+
+def section_fix_token_never_reaches_telemetry() -> None:
+    _section("fix — a git credential never reaches a span, a log line or a re-raised exception")
+    from src import runstats, telemetry
+    from src.writeback_webhook import GitPushError, _run
+
+    TOKEN = "ghp_SECRETTOKEN123"
+    url = f"https://x-access-token:{TOKEN}@github.com/acme/gitops.git"
+
+    for label, make in (
+        ("timeout", lambda: subprocess.TimeoutExpired(
+            ["git", "clone", url, "d"], 1, output=f"fatal: {url}".encode(), stderr=f"fatal: {url}".encode())),
+        ("nonzero exit", lambda: None),
+    ):
+        m, exporter = _fresh_sync()
+        buf, restore = _capture_json_logs()
+        caught = []
+
+        def body() -> int:
+            if label == "timeout":
+                with patch("src.writeback_webhook.subprocess.run", side_effect=make()):
+                    _run(["git", "clone", url, "d"], timeout=1)
+            else:
+                done = subprocess.CompletedProcess(["git", "clone", url, "d"], 128, stdout="",
+                                                   stderr=f"fatal: unable to access '{url}'")
+                with patch("src.writeback_webhook.subprocess.run", return_value=done):
+                    _run(["git", "clone", url, "d"])
+            return 0
+
+        try:
+            runstats.observed_sync(lambda: _with_catch(body, caught))
+        except BaseException:   # noqa: BLE001 — the point: it propagates, scrubbed
+            pass
+        finally:
+            restore()
+        exc = caught[0] if caught else None
+        _check(f"[token/{label}] the git failure still propagates", exc is not None, True)
+        exc_text = " ".join([str(exc), repr(exc), str(getattr(exc, "cmd", "")), str(getattr(exc, "output", "")),
+                             str(getattr(exc, "stderr", "")), str(getattr(exc, "stdout", ""))])
+        _check(f"[token/{label}] the re-raised exception carries no token (cmd, output, stderr)",
+               TOKEN in exc_text, False)
+        _check(f"[token/{label}] no span attribute, event or status carries the token",
+               TOKEN in _span_blob(exporter), False)
+        _check(f"[token/{label}] no log line carries the token", TOKEN in buf.getvalue(), False)
+        telemetry.shutdown()
+        _reset_telemetry()
+
+    # Span errors record the exception TYPE, never str(exc) of an arbitrary exception.
+    m, exporter = _fresh_sync()
+    with telemetry.span("kru.x") as sp:
+        sp.error(RuntimeError("password=hunter2 in the message"))
+    with telemetry.span("kru.y") as sp:
+        sp.error(GitPushError("push rejected: non-fast-forward"))
+    blob = _span_blob(exporter)
+    _check("[token/span] an arbitrary exception's message is not recorded", "hunter2" in blob, False)
+    _check("[token/span] ...but its type is", "RuntimeError" in blob, True)
+    _check("[token/span] our own redacted exception classes keep their message",
+           "push rejected: non-fast-forward" in blob, True)
+    telemetry.shutdown()
+    _reset_telemetry()
+
+
+def _with_catch(fn, caught: list) -> int:
+    """Run `fn`; remember an exception and re-raise it (so observed_sync sees it)."""
+    try:
+        return fn()
+    except BaseException as exc:
+        caught.append(exc)
+        raise
+
+
 def run() -> int:
     """Run every observability section; returns the failure count."""
     section_telemetry_settings()
@@ -1689,6 +1776,7 @@ def run() -> int:
     section_chart_observability()
     section_dashboard()
     section_docs_cover_the_surface()
+    section_fix_token_never_reaches_telemetry()
     return _failures
 
 
