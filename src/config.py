@@ -242,7 +242,29 @@ def _merge_prometheus_headers(cm_headers, env_json: str) -> "tuple[dict[str, str
     return merged, errors
 
 
-def _prometheus_access_kwargs(cm_headers, sanity_query) -> dict:
+def scrape_interval_problem(value: str) -> str:
+    """What is wrong with a configured `scrapeInterval` ("" when it is fine or unset).
+
+    Same grammar and the same band as the detected value (`prometheus.py`): a
+    Prometheus duration, 5s to 2m. Anything outside it is almost certainly a typo
+    (`10` without a unit, `10m` for `10s`), and a wrong subquery step silently
+    misaligns every CPU limit estimate, so it is refused instead of clamped.
+    """
+    value = (value or "").strip()
+    if not value:
+        return ""
+    from .prometheus import _DURATION_RE, _SCRAPE_INTERVAL_MAX_S, _SCRAPE_INTERVAL_MIN_S, _parse_duration_seconds
+    if not _DURATION_RE.match(value):
+        return (f"config.scrapeInterval = {value!r} is not a duration "
+                "(a number and a unit, e.g. \"10s\" or \"1m30s\")")
+    secs = _parse_duration_seconds(value)
+    if not _SCRAPE_INTERVAL_MIN_S <= secs <= _SCRAPE_INTERVAL_MAX_S:
+        return (f"config.scrapeInterval = {value!r} is outside the supported "
+                f"{_SCRAPE_INTERVAL_MIN_S}s to {_SCRAPE_INTERVAL_MAX_S}s range")
+    return ""
+
+
+def _prometheus_access_kwargs(cm_headers, sanity_query, scrape_interval=None) -> dict:
     """`Config` kwargs for the Prometheus access block (ConfigMap + env)."""
     headers, errors = _merge_prometheus_headers(cm_headers, os.environ.get("PROMETHEUS_HEADERS", ""))
     return dict(
@@ -254,6 +276,7 @@ def _prometheus_access_kwargs(cm_headers, sanity_query) -> dict:
         prometheus_basic_password=os.environ.get("PROMETHEUS_BASIC_AUTH_PASSWORD", "").strip(),
         # None (key absent) keeps the default; an explicit "" disables the guard.
         prometheus_sanity_query=(DEFAULT_SANITY_QUERY if sanity_query is None else str(sanity_query).strip()),
+        prometheus_scrape_interval=("" if scrape_interval is None else str(scrape_interval).strip()),
         prometheus_auth_errors=errors,
     )
 
@@ -705,6 +728,11 @@ class Config:
     prometheus_basic_username: str = ""
     prometheus_basic_password: str = ""
     prometheus_sanity_query: str = DEFAULT_SANITY_QUERY
+    # Fixed cAdvisor scrape interval (`config.scrapeInterval`, e.g. "10s"). Empty
+    # = detect it from /api/v1/targets, then /api/v1/status/config. Set it on
+    # backends that expose neither (multi-tenant long-term stores): no detection
+    # call is made and nothing is warned about.
+    prometheus_scrape_interval: str = ""
     prometheus_auth_errors: list = field(default_factory=list)
     # HPA-aware: the chart's `webhook.hpa.enabled`. Only changes the wording
     # of logs / MR text (a target change is "applied at admission" vs "must
@@ -768,11 +796,14 @@ class Config:
             sys.exit(2)
 
     def prometheus_access_errors(self) -> list[str]:
-        """Problems with the Prometheus headers / credentials (empty = fine).
+        """Problems with the Prometheus headers / credentials / scrape interval (empty = fine).
 
         Messages name the offending header or credential, never its value.
         """
         errors: list[str] = list(self.prometheus_auth_errors)
+        problem = scrape_interval_problem(self.prometheus_scrape_interval)
+        if problem:
+            errors.append(problem)
         for name, value in self.prometheus_headers.items():
             if not _HEADER_NAME_RE.match(name):
                 errors.append(f"config.prometheusHeaders: {name!r} is not a valid HTTP header name")
@@ -1333,7 +1364,8 @@ class Config:
             exclude_namespaces=_parse_csv(cfg.get("excludeNamespaces")),
             default_enabled=_bool(cfg.get("defaultEnabled", False)),
             release_namespace=str(cfg.get("releaseNamespace", "") or "").strip(),
-            **_prometheus_access_kwargs(cfg.get("prometheusHeaders"), cfg.get("prometheusSanityQuery")),
+            **_prometheus_access_kwargs(cfg.get("prometheusHeaders"), cfg.get("prometheusSanityQuery"),
+                                        cfg.get("scrapeInterval")),
             hpa_webhook_enabled=_bool(cfg.get("hpaWebhookEnabled", False)),
             hpa_adapters=[a.lower() for a in _parse_csv(cfg.get("hpaAdapters", ""))],
         )
@@ -1410,7 +1442,8 @@ class Config:
             exclude_namespaces=_parse_csv(os.environ.get("EXCLUDE_NAMESPACES", "")),
             default_enabled=os.environ.get("DEFAULT_ENABLED", "false").lower() in ("1", "true", "yes"),
             release_namespace=os.environ.get("POD_NAMESPACE", "").strip(),
-            **_prometheus_access_kwargs(None, os.environ.get("PROMETHEUS_SANITY_QUERY")),
+            **_prometheus_access_kwargs(None, os.environ.get("PROMETHEUS_SANITY_QUERY"),
+                                        os.environ.get("PROMETHEUS_SCRAPE_INTERVAL")),
             hpa_webhook_enabled=os.environ.get("HPA_WEBHOOK_ENABLED", "false").lower() in ("1", "true", "yes"),
             hpa_adapters=[a.lower() for a in _parse_csv(os.environ.get("HPA_ADAPTERS", ""))],
         )

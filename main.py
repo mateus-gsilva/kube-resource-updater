@@ -43,7 +43,9 @@ from src.discovery import list_enabled_namespaces
 from src.k8s import load_config
 from src.namespaces import NamespacePolicy
 from src.overrides import is_workload_skipped, resolve_for_workload, resolve_skip_containers
-from src.prometheus import _safe_exc, check_connectivity, configure_request_auth, probe_data_access
+from src.prometheus import (
+    _safe_exc, check_connectivity, configure_request_auth, configure_scrape_interval, probe_data_access,
+)
 from src.workload import WorkloadRecommendation, list_workloads
 from src.writeback import log_git_credentials_state
 from src.writeback_webhook import GitPushError, write_back_webhook_all
@@ -118,6 +120,10 @@ def _configure_prometheus_access(cfg: Config) -> None:
     if cfg.prometheus_headers or auth != "none":
         _log.info("[prometheus] request headers: %s; auth: %s",
                   ", ".join(sorted(cfg.prometheus_headers)) or "none", auth)
+    configure_scrape_interval(cfg.prometheus_scrape_interval)
+    if cfg.prometheus_scrape_interval:
+        _log.info("[prometheus] scrape interval fixed at %s (config.scrapeInterval); "
+                  "detection skipped", cfg.prometheus_scrape_interval)
 
 
 # Pauses before each retry of the preflight: 1 attempt + 3 retries, so a blip

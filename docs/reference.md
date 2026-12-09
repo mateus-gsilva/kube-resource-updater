@@ -574,6 +574,29 @@ with 2s/5s/10s backoff first, so a blip at CronJob start does not fail the run;
 reports `NO DATA: ...`. Set `prometheusSanityQuery: ""` only for a backend
 that lacks that series.
 
+### Scrape interval
+
+The CPU-limit query samples at the cAdvisor scrape interval (the subquery step, see
+[CPU limit](#cpu-limit)). By default the tool detects it once per run: the smallest
+`scrapeInterval` of the active `/cadvisor` targets (`/api/v1/targets`), else
+`global.scrape_interval` (`/api/v1/status/config`), else **15s** with a `WARNING`.
+
+Prometheus-compatible backends that serve neither endpoint (multi-tenant long-term
+stores, for example) fall to that warning on every run while the real interval may
+differ. Set it instead:
+
+```yaml
+config:
+  scrapeInterval: "10s"         # PROMETHEUS_SCRAPE_INTERVAL; empty = detect
+```
+
+A set `scrapeInterval` skips detection entirely: no `/api/v1/targets` or
+`/api/v1/status/config` call is made and nothing is warned about. The value is a
+duration between `5s` and `2m` (`"10s"`, `"1m30s"`); anything else, including a bare
+number without a unit, is rejected at startup (`Config.validate` exits 2; the chart
+schema rejects it at render time). It is global only: there is no per-namespace or
+per-workload annotation, because one Prometheus has one scrape cadence for cAdvisor.
+
 ### Fallback when no data
 
 When the URL is reachable but a query returns no data or errors, a
@@ -661,7 +684,8 @@ max_over_time(
 )
 ```
 
-`irate[5m]` with a 15-second subquery step catches short startup bursts that `rate[1m]`
+`irate[5m]` with a 15-second subquery step (the detected or configured
+[scrape interval](#scrape-interval); 15s is the fallback) catches short startup bursts that `rate[1m]`
 would smooth away. `max_over_time` ensures the limit accommodates the historical maximum.
 
 **Default:** `CPU_LIMIT_WINDOW=7d`
@@ -1194,6 +1218,7 @@ See [Namespace selection](#namespace-selection) for the precise rule.
 | — | `PROMETHEUS_BEARER_TOKEN` | unset | Bearer token (from a Secret via `prometheus.bearerTokenKey`). Exclusive with basic auth. |
 | — | `PROMETHEUS_BASIC_AUTH_USERNAME` / `_PASSWORD` | unset | Basic auth (from a Secret via `prometheus.basicAuth*Key`). |
 | `prometheusSanityQuery` | `PROMETHEUS_SANITY_QUERY` | `count(container_memory_working_set_bytes)` | Must return at least one series before a sync runs, else the sync aborts (empty-tenant guard). `""` disables. |
+| `scrapeInterval` | `PROMETHEUS_SCRAPE_INTERVAL` | `""` | cAdvisor scrape interval (5s-2m, e.g. `10s`). Set = detection skipped, no warning; empty = detect. See [Scrape interval](#scrape-interval). |
 | `resourceSource` | `RESOURCE_SOURCE` | `prometheus` | Resource source. Only `prometheus` is supported. |
 
 ### Query parameters
