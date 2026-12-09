@@ -6,6 +6,29 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ## Unreleased
 
+### Upgrade note — `crds.install` now defaults to `true`
+
+Until now the `ResourceOverride` CRD rendered only with `webhook.enabled: true`. It now
+renders whenever `crds.install` is true (the default), including CronJob-only installs.
+If you applied the CRD by hand (or from another release) and the release has the webhook
+off, the upgrade fails with "exists and cannot be imported into the current release".
+Pick one before upgrading:
+
+- keep owning it yourself: set `crds.install: false`; or
+- let the release adopt it (replace `kube-resource-updater` with your release name and
+  namespace):
+
+```bash
+kubectl annotate crd resourceoverrides.kube-resource-updater.io \
+  meta.helm.sh/release-name=kube-resource-updater \
+  meta.helm.sh/release-namespace=kube-resource-updater --overwrite
+kubectl label crd resourceoverrides.kube-resource-updater.io \
+  app.kubernetes.io/managed-by=Helm --overwrite
+```
+
+Installs with the webhook on already had the CRD from the chart and need nothing. The CRD
+keeps `helm.sh/resource-policy: keep`, so `helm uninstall` still never deletes it.
+
 **Added — namespace selection by config.** `config.includeNamespaces` (exact
 names or `*` / `?` globs) opts namespaces in without a Namespace annotation, and
 `config.excludeNamespaces` takes namespaces out; the exclude list always wins.

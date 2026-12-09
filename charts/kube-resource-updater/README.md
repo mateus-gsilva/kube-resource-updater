@@ -300,6 +300,11 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | ---- | ----------- | ----- |
 | `crds.install` | Render the `ResourceOverride` CRD. Independent of `webhook.enabled`: the sync CronJob reads `resourceoverrides` in every mode (including dry run), so a CronJob-only install needs the CRD too. Kept on `helm uninstall` (`helm.sh/resource-policy: keep`). Set `false` when another release or `kubectl apply` owns it. | `true` |
 
+> **Upgrading a CronJob-only install that applied the CRD by hand:** either set `crds.install: false`, or let the release adopt it first:
+> `kubectl annotate crd resourceoverrides.kube-resource-updater.io meta.helm.sh/release-name=<release> meta.helm.sh/release-namespace=<namespace> --overwrite` and
+> `kubectl label crd resourceoverrides.kube-resource-updater.io app.kubernetes.io/managed-by=Helm --overwrite`.
+> Without one of the two the upgrade fails with "exists and cannot be imported into the current release".
+
 ### Mutation Webhook
 
 | Name | Description | Value |

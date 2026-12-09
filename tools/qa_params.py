@@ -127,6 +127,7 @@ Run:
 #   section_webhook_dry_run_rollout                dryRun — the webhook never restarts workloads
 #   section_webhook_wiring_uses_policy             webhook wiring — the policy reaches the cache, the rollout trigger and admission
 #   section_empty_selection_warning                namespace selection — empty selection warns; removal documented
+#   section_release_docs_consistency               docs — release tag in the Git examples; crds.install upgrade note
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13813,6 +13814,37 @@ def section_empty_selection_warning() -> None:
            "Removing a namespace from the selection" in vals, True)
 
 
+def section_release_docs_consistency() -> None:
+    """The Install-from-Git examples pin the release that has the new keys, and the
+    CHANGELOG carries a prominent upgrade note for the crds.install default."""
+    _section("docs — release tag in the Git examples; crds.install upgrade note")
+
+    import re
+    root = os.path.join(os.path.dirname(__file__), "..")
+    readme = open(os.path.join(root, "README.md"), encoding="utf-8").read()
+    m = re.search(r"^## Install from Git\n(.*?)(?=^## )", readme, re.S | re.M)
+    sec = m.group(1) if m else ""
+    tags = set(re.findall(r"v\d+\.\d+\.\d+", sec))
+    _check("[tag] every example pins the same tag, v0.3.0 (0.2.0 has no includeNamespaces)", tags, {"v0.3.0"})
+    _check("[tag] the section says the keys need >= 0.3.0", ">= 0.3.0" in sec, True)
+
+    cl = open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8").read()
+    unreleased = cl.split("## 0.2.0")[0]
+    _check("[upgrade] Unreleased opens with an Upgrade note",
+           "Upgrade note" in unreleased[:1500], True)
+    _check("[upgrade] names the opt-out (crds.install: false)", "crds.install: false" in unreleased, True)
+    _check("[upgrade] gives the adoption commands (annotate + label, Helm ownership)",
+           all(t in unreleased for t in (
+               "kubectl annotate crd resourceoverrides.kube-resource-updater.io",
+               "meta.helm.sh/release-name=", "meta.helm.sh/release-namespace=",
+               "kubectl label crd resourceoverrides.kube-resource-updater.io",
+               "app.kubernetes.io/managed-by=Helm")), True)
+    chart_readme = open(os.path.join(root, "charts", "kube-resource-updater", "README.md"),
+                        encoding="utf-8").read()
+    _check("[upgrade] the chart README repeats it next to crds.install",
+           "meta.helm.sh/release-name" in chart_readme, True)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -14198,6 +14230,7 @@ def main() -> int:
     section_webhook_dry_run_rollout()
     section_webhook_wiring_uses_policy()
     section_empty_selection_warning()
+    section_release_docs_consistency()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 
