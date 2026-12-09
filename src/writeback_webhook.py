@@ -3258,6 +3258,11 @@ def _scrub_subprocess_error(exc: subprocess.SubprocessError) -> None:
                 setattr(exc, attr, _scrub_text(getattr(exc, attr)))
             except AttributeError:   # a read-only alias (stdout -> output)
                 pass
+    # BaseException.args is what repr(exc) prints, and it still holds the originals.
+    exc.args = tuple(
+        [_redact_auth(c) if isinstance(c, str) else c for c in a] if isinstance(a, (list, tuple))
+        else _scrub_text(a) if isinstance(a, (str, bytes)) else a
+        for a in exc.args)
 
 
 def _run_unobserved(cmd: list[str], allow_nonzero: bool = False,
