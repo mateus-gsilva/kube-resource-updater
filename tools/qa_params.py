@@ -120,6 +120,7 @@ Run:
 #   section_install_from_git                       install from git — vendored subchart + README paths
 #   section_chart_bool_strings                     chart — string booleans branch like the Python side
 #   section_webhook_rolls_on_config_change         webhook — Deployment rolls when the ConfigMap changes
+#   section_namespace_policy_edges                 namespace policy — empty annotation is unset
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13453,6 +13454,25 @@ def section_webhook_rolls_on_config_change() -> None:
            "checksum/config" in doc, True)
 
 
+def section_namespace_policy_edges() -> None:
+    """An empty / unparseable `enabled` annotation is "not set", never an opt-out."""
+    _section("namespace policy — empty annotation is unset")
+
+    from src.namespaces import NamespacePolicy
+
+    KEY = "kube-resource-updater.enabled"
+    dflt = NamespacePolicy(default_enabled=True)
+    for raw in ("", "  ", "maybe"):
+        _check(f"[unset] enabled={raw!r} under defaultEnabled stays enabled (not an opt-out)",
+               dflt.is_enabled("apps", {KEY: raw}), True)
+        _check(f"[unset] enabled={raw!r} with includeNamespaces stays enabled",
+               NamespacePolicy(include=("apps",)).is_enabled("apps", {KEY: raw}), True)
+        _check(f"[unset] enabled={raw!r} without any config selects nothing",
+               NamespacePolicy().is_enabled("apps", {KEY: raw}), False)
+    _check("[unset] an explicit false still opts out under defaultEnabled",
+           dflt.is_enabled("apps", {KEY: "false"}), False)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -13831,6 +13851,7 @@ def main() -> int:
     section_install_from_git()
     section_chart_bool_strings()
     section_webhook_rolls_on_config_change()
+    section_namespace_policy_edges()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

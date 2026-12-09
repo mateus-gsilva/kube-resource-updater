@@ -40,8 +40,8 @@ def _annotation_state(annotations: Mapping[str, str] | None) -> bool | None:
     if not annotations:
         return None
     raw = annotations.get(ANNOTATION_PREFIX + OPT_IN_KEY)
-    if raw is None:
-        return None
+    if raw is None or not str(raw).strip():
+        return None  # absent or empty: not set (an empty value is not an opt-out)
     try:
         return _parse_bool(raw)
     except ValueError:

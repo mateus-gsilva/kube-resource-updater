@@ -51,6 +51,10 @@ false` was rendered as `OOM_FLOOR_ENABLED=true` (a `default true` swallowed the 
 start, and nothing restarted it when the ConfigMap changed. The webhook pod template
 now carries a `checksum/config` annotation (sha256 of the rendered ConfigMap).
 
+**Fixed — an empty `enabled` annotation is "not set".** `kube-resource-updater.enabled: ""`
+was read as an explicit opt-out, so it switched a namespace off under `defaultEnabled` or
+`includeNamespaces`. Only an explicit false (`false` / `no` / `0`) opts out now.
+
 **Docs — install from Git.** README section "Install from Git": Argo CD
 (multi-source `Application` with a `$values` file ref), Flux (`GitRepository` +
 `HelmRelease`) and plain `helm install` from a checkout, all pinned to a release
