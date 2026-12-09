@@ -122,7 +122,7 @@ def _log_global_config(cfg: Config) -> None:
     if cfg.grow_only:     flags.append("growOnly=true")
     if cfg.shrink_only:   flags.append("shrinkOnly=true")
     if cfg.dry_run:       flags.append("dryRun=true")
-    if rc.hpa_mode != "adjust": flags.append(f"hpaMode={rc.hpa_mode}")
+    if rc.hpa_mode != "ignore": flags.append(f"hpaMode={rc.hpa_mode}")
     if cfg.is_direct:     flags.append("writebackMode=direct")
     elif not cfg.create_mr: flags.append("createMr=false")
     if rc.round_values:   flags.append("roundValues=true")

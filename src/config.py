@@ -59,7 +59,7 @@ def _hpa_mode(val) -> str:
     reject it with the allowed list instead of the loader guessing.
     """
     from src.hpa import normalize_mode
-    return normalize_mode(str(val if val is not None else "adjust")) or str(val)
+    return normalize_mode(str(val if val is not None else "ignore")) or str(val)
 
 
 def _int_bound(val, default: int = 0, *, field: str = "") -> int:
@@ -171,11 +171,11 @@ class ResourceConfig:
     # ── HPA-aware rightsizing (see src/hpa.py) ───────────────────────────
     # How to treat an autoscaler (HPA) that scales the workload on a
     # `Utilization` target (a percentage of the pod's request): `adjust`
-    # (default) moves the target so the scale point request x target stays
+    # moves the target so the scale point request x target stays
     # put; `preserve` clamps the request instead; `preserveUnlessUnder-
     # Provisioned` is `preserve` except it lets requests grow when the HPA is
     # saturated at maxReplicas; `ignore` rightsizes as if no HPA existed.
-    hpa_mode: str = "adjust"
+    hpa_mode: str = "ignore"
     # Bounds (percent) for a target the tool is willing to write.
     hpa_target_min: int = 50
     hpa_target_max: int = 90
@@ -257,7 +257,7 @@ class ResourceConfig:
             max_change_percent=float(d.get("maxChangePercent", 0) or 0),
             cooldown_hours=float(d.get("cooldownHours", 0) or 0),
             # HPA-aware (grouped; see src/hpa.py)
-            hpa_mode=_hpa_mode(d.get("hpaMode", "adjust")),
+            hpa_mode=_hpa_mode(d.get("hpaMode", "ignore")),
             hpa_target_min=_int_bound(d.get("hpaTargetMin", 50), default=50, field="hpaTargetMin"),
             hpa_target_max=_int_bound(d.get("hpaTargetMax", 90), default=90, field="hpaTargetMax"),
             hpa_skip_scaled_resources=_bool(d.get("hpaSkipScaledResources", False)),
@@ -301,7 +301,7 @@ class ResourceConfig:
             max_change_percent=float(os.environ.get("MAX_CHANGE_PERCENT", "0") or 0),
             cooldown_hours=float(os.environ.get("COOLDOWN_HOURS", "0") or 0),
             # HPA-aware (grouped; see src/hpa.py)
-            hpa_mode=_hpa_mode(os.environ.get("HPA_MODE", "adjust")),
+            hpa_mode=_hpa_mode(os.environ.get("HPA_MODE", "ignore")),
             hpa_target_min=int(os.environ.get("HPA_TARGET_MIN", "50")),
             hpa_target_max=int(os.environ.get("HPA_TARGET_MAX", "90")),
             hpa_skip_scaled_resources=os.environ.get("HPA_SKIP_SCALED_RESOURCES", "false").lower() in ("1", "true", "yes"),

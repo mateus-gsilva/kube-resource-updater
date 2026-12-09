@@ -59,9 +59,11 @@ rules:
   - apiGroups: ["kube-resource-updater.io"]
     resources: ["resourceoverrides"]
     verbs: ["get", "list"]
-  {{- if ne (.Values.config.hpaMode | default "adjust") "ignore" }}
+  {{- if or (ne (.Values.config.hpaMode | default "ignore") "ignore") .Values.rbac.autoscalerRead }}
   # HPA-aware rightsizing reads the autoscalers that target each workload
   # (read-only; the sync never patches one — the webhook does, if enabled).
+  # Rendered when config.hpaMode is not "ignore", or with rbac.autoscalerRead
+  # for per-workload opt-in (hpaMode annotation) under a global ignore.
   - apiGroups: ["autoscaling"]
     resources: ["horizontalpodautoscalers"]
     verbs: ["get", "list", "watch"]

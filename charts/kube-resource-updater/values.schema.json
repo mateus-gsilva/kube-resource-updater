@@ -179,7 +179,8 @@
     "rbac": {
       "type": "object",
       "properties": {
-        "create": { "type": "boolean" }
+        "create": { "type": "boolean" },
+        "autoscalerRead": { "type": "boolean" }
       }
     },
 

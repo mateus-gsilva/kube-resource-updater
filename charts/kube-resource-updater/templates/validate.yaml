@@ -322,11 +322,25 @@ it for hand-edited ConfigMap drift.
 {{- fail "webhook.hpa.enabled=true needs webhook.enabled=true — the autoscaler target mutation is served by the webhook Deployment." }}
 {{- end }}
 {{- $hpaTable := include "kube-resource-updater.hpa.adapters" . | fromYaml }}
-{{- range ((.Values.config).hpaAdapters | default list) }}
-{{- if not (hasKey $hpaTable (. | toString | lower)) }}
-{{- fail (printf "config.hpaAdapters contains %q, which is not a known scaler adapter. Known: %s." (. | toString) (keys $hpaTable | sortAlpha | join ", ")) }}
+{{- range (include "kube-resource-updater.hpa.adapterIds" . | fromYamlArray) }}
+{{- if not (hasKey $hpaTable .) }}
+{{- fail (printf "config.hpaAdapters contains %q, which is not a known scaler adapter. Known: %s." . (keys $hpaTable | sortAlpha | join ", ")) }}
 {{- end }}
 {{- end }}
-{{- if gt (.Values.config.hpaTargetMin | default 50 | int) (.Values.config.hpaTargetMax | default 90 | int) }}
+{{- /* Bounds are only checked when HPA handling is on — same rule as Config.validate. */}}
+{{- if ne (.Values.config.hpaMode | default "ignore") "ignore" }}
+{{- $hmin := .Values.config.hpaTargetMin | default 50 | int }}
+{{- $hmax := .Values.config.hpaTargetMax | default 90 | int }}
+{{- if or (lt $hmin 1) (gt $hmin 100) }}
+{{- fail (printf "config.hpaTargetMin = %v is out of range [1, 100]" .Values.config.hpaTargetMin) }}
+{{- end }}
+{{- if or (lt $hmax 1) (gt $hmax 100) }}
+{{- fail (printf "config.hpaTargetMax = %v is out of range [1, 100]" .Values.config.hpaTargetMax) }}
+{{- end }}
+{{- if gt $hmin $hmax }}
 {{- fail (printf "config.hpaTargetMin (%v) > config.hpaTargetMax (%v) — no autoscaler target would ever be in bounds." .Values.config.hpaTargetMin .Values.config.hpaTargetMax) }}
+{{- end }}
+{{- if lt ((.Values.config.hpaScalePointHeadroom | default 0.2) | float64) 0.0 }}
+{{- fail (printf "config.hpaScalePointHeadroom = %v is negative — use 0 for no headroom." .Values.config.hpaScalePointHeadroom) }}
+{{- end }}
 {{- end }}

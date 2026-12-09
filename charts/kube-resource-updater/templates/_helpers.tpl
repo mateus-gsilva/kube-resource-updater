@@ -286,16 +286,34 @@ keda:
 {{- end }}
 
 {{/*
+`config.hpaAdapters` as a YAML list of lower-cased ids. Accepts a list or a
+comma-separated string, like the runtime (`config.py` parses both).
+*/}}
+{{- define "kube-resource-updater.hpa.adapterIds" -}}
+{{- $raw := (.Values.config).hpaAdapters | default list -}}
+{{- $ids := list -}}
+{{- if kindIs "string" $raw -}}
+{{- $raw = splitList "," $raw -}}
+{{- end -}}
+{{- range $raw -}}
+{{- $id := . | toString | trim | lower -}}
+{{- if $id -}}
+{{- $ids = append $ids $id -}}
+{{- end -}}
+{{- end -}}
+{{- $ids | toYaml -}}
+{{- end }}
+
+{{/*
 The enabled adapters as a YAML list of {id, group, version, resource}.
 */}}
 {{- define "kube-resource-updater.hpa.enabledAdapters" -}}
 {{- $table := include "kube-resource-updater.hpa.adapters" . | fromYaml -}}
 {{- $out := list -}}
-{{- range ((.Values.config).hpaAdapters | default list) -}}
-{{- $id := . | toString | lower -}}
-{{- $spec := get $table $id -}}
+{{- range (include "kube-resource-updater.hpa.adapterIds" . | fromYamlArray) -}}
+{{- $spec := get $table . -}}
 {{- if $spec -}}
-{{- $out = append $out (merge (dict "id" $id) $spec) -}}
+{{- $out = append $out (merge (dict "id" .) $spec) -}}
 {{- end -}}
 {{- end -}}
 {{- $out | toYaml -}}

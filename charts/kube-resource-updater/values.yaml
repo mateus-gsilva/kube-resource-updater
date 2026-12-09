@@ -246,7 +246,7 @@ config:
   ## that target each workload (autoscaling/v2 HPAs; other scalers through
   ## the optional adapters below) and keeps the scale point in place.
   ##
-  ##   adjust (default)  recompute the target; when the needed target is out
+  ##   adjust            recompute the target; when the needed target is out
   ##                     of [hpaTargetMin, hpaTargetMax] keep it at the nearest
   ##                     bound and accept the lower scale point only while it
   ##                     stays hpaScalePointHeadroom above observed usage,
@@ -256,7 +256,12 @@ config:
   ##   preserveUnlessUnderProvisioned
   ##                     preserve, but let requests grow when the HPA is
   ##                     saturated at maxReplicas
-  ##   ignore            size as if no autoscaler existed
+  ##   ignore (default)  size as if no autoscaler existed; no autoscaler is read
+  ##                     and no RBAC for it is rendered. To turn the feature on
+  ##                     set `hpaMode: adjust` (or `preserve`), or leave this at
+  ##                     `ignore` and set `rbac.autoscalerRead: true` so the
+  ##                     per-workload / per-namespace `kube-resource-updater.hpaMode`
+  ##                     annotation can opt workloads in
   ##
   ## Targets reach the autoscaler through the ResourceOverride's `spec.hpa`
   ## and the webhook (`webhook.hpa.enabled`, off by default); without it the
@@ -265,7 +270,7 @@ config:
   ## `hpaTargetMin`, `hpaTargetMax`, `hpaSkipScaledResources`,
   ## `hpaScalePointHeadroom`.
   ## @param config.hpaMode How to treat an autoscaler on a Utilization target: adjust, preserve, preserveUnlessUnderProvisioned or ignore
-  hpaMode: adjust
+  hpaMode: ignore
   ## @param config.hpaTargetMin Lowest target (percent) the tool will write to an autoscaler
   hpaTargetMin: "50"
   ## @param config.hpaTargetMax Highest target (percent) the tool will write to an autoscaler
@@ -542,6 +547,12 @@ serviceAccount:
 rbac:
   ## @param rbac.create Create the ClusterRole/Role + bindings the tool needs
   create: true
+  ## Read access to HorizontalPodAutoscalers (and enabled scaler adapters'
+  ## objects) for the sync even when `config.hpaMode` is `ignore`, so the
+  ## `kube-resource-updater.hpaMode` annotation can opt single namespaces or
+  ## workloads in. Rendered automatically when `config.hpaMode` is not `ignore`.
+  ## @param rbac.autoscalerRead Grant the sync read access to autoscalers under a global hpaMode ignore
+  autoscalerRead: false
 
 ## @section Pod Disruption Budget
 pdb:

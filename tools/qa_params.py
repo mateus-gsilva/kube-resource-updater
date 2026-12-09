@@ -13158,7 +13158,11 @@ def section_hpa_config() -> None:
     from src.overrides import KNOWN_KEYS, parse_annotations
     P = "kube-resource-updater."
     rc = ResourceConfig()
-    _check("[default] hpaMode = adjust", rc.hpa_mode, "adjust")
+    _check("[default] hpaMode = ignore (no behaviour change on upgrade)", rc.hpa_mode, "ignore")
+    _check("[default] ConfigMap without hpaMode is ignore too", ResourceConfig.from_dict({}).hpa_mode, "ignore")
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("HPA_MODE", None)
+        _check("[default] env without HPA_MODE is ignore too", ResourceConfig.from_env().hpa_mode, "ignore")
     _check("[default] hpaTargetMin = 50", rc.hpa_target_min, 50)
     _check("[default] hpaTargetMax = 90", rc.hpa_target_max, 90)
     _check("[default] hpaSkipScaledResources = false", rc.hpa_skip_scaled_resources, False)
@@ -13235,13 +13239,13 @@ def section_hpa_config() -> None:
     _check("[validate] defaults pass", _rejected(), False)
     _check("[validate] unknown hpaMode rejected", _rejected(hpa_mode="sideways"), True)
     _check("[validate] hpaTargetMin > hpaTargetMax rejected",
-           _rejected(hpa_target_min=95, hpa_target_max=60), True)
-    _check("[validate] hpaTargetMin < 1 rejected", _rejected(hpa_target_min=0), True)
-    _check("[validate] hpaTargetMax > 100 rejected", _rejected(hpa_target_max=150), True)
+           _rejected(hpa_mode="adjust", hpa_target_min=95, hpa_target_max=60), True)
+    _check("[validate] hpaTargetMin < 1 rejected", _rejected(hpa_mode="adjust", hpa_target_min=0), True)
+    _check("[validate] hpaTargetMax > 100 rejected", _rejected(hpa_mode="adjust", hpa_target_max=150), True)
     _check("[validate] negative hpaScalePointHeadroom rejected",
-           _rejected(hpa_scale_point_headroom=-0.5), True)
+           _rejected(hpa_mode="adjust", hpa_scale_point_headroom=-0.5), True)
     _check("[validate] hpaMode ignore with odd bounds is fine (bounds unused)",
-           _rejected(hpa_mode="ignore"), False)
+           _rejected(hpa_mode="ignore", hpa_target_min=95, hpa_target_max=60), False)
 
     # Optional scaler adapters: none by default, named by id, validated.
     _check("[adapters] none by default (HPAs only)", _base_config().hpa_adapters, [])
@@ -14074,6 +14078,7 @@ def section_hpa_writeback() -> None:
     cfg2 = _base_config()
     cfg2.prometheus_url = "http://prom:9090"
     cfg2.dry_run = True
+    cfg2.resource.hpa_mode = "adjust"
     with _no_health_gate(), patch("src.writeback_webhook._query_prom_values",
                                   return_value=__import__("types").SimpleNamespace(
                                       **_hpa_prom(800, 500, 1600))), \
@@ -14451,7 +14456,7 @@ def section_hpa_chart() -> None:
         print(f"  [{_SKIP}] helm render failed (likely missing `common` dep): {err.splitlines()[:1]}")
         return
     cfg = _yaml.safe_load(_yaml.safe_load(out)["data"]["config.yaml"])["config"]
-    _check("[values] hpaMode defaults to adjust", cfg.get("hpaMode"), "adjust")
+    _check("[values] hpaMode defaults to ignore", cfg.get("hpaMode"), "ignore")
     _check("[values] bounds default to 50 / 90",
            (str(cfg.get("hpaTargetMin")), str(cfg.get("hpaTargetMax"))), ("50", "90"))
     _check("[values] hpaScalePointHeadroom defaults to 0.2", str(cfg.get("hpaScalePointHeadroom")), "0.2")
@@ -14474,27 +14479,33 @@ def section_hpa_chart() -> None:
     cfg_on = _yaml.safe_load(docs[0]["data"]["config.yaml"])["config"]
     _check("[values] webhook.hpa.enabled reaches the sync's ConfigMap",
            str(cfg_on.get("hpaWebhookEnabled")).lower(), "true")
-    docs = _docs("webhook.hpa.enabled=true,webhook.enabled=false", "templates/configmap.yaml")
-    _check("[values] ...but only when the webhook is deployed (webhook.enabled=false -> false)",
-           docs is None or str(_yaml.safe_load(docs[0]["data"]["config.yaml"])["config"]
-                               .get("hpaWebhookEnabled")).lower(), True if docs is None else "false")
+    rc_bad, _o, err_bad = _render("webhook.hpa.enabled=true,webhook.enabled=false", "templates/configmap.yaml")
+    _check("[values] webhook.hpa.enabled without the webhook is refused at render time (not silently false)",
+           (rc_bad != 0, "webhook.hpa.enabled" in err_bad), (True, True))
 
     # RBAC
     docs = _docs("", "templates/clusterrole.yaml")
+    _check("[rbac] defaults add no autoscaler grant (upgrade is a no-op for RBAC)",
+           [r for r in docs[0]["rules"] if "autoscaling" in r["apiGroups"] or "keda.sh" in r["apiGroups"]],
+           [])
+    docs = _docs("config.hpaMode=ignore,rbac.autoscalerRead=true", "templates/clusterrole.yaml")
+    _check("[rbac] rbac.autoscalerRead grants the read under a global ignore (per-workload opt-in)",
+           [r["apiGroups"][0] for r in docs[0]["rules"] if "autoscaling" in r["apiGroups"]], ["autoscaling"])
+    docs = _docs("config.hpaMode=adjust", "templates/clusterrole.yaml")
     rules = [r for r in docs[0]["rules"] if "autoscaling" in r["apiGroups"] or "keda.sh" in r["apiGroups"]]
     by_group = {r["apiGroups"][0]: r for r in rules}
     _check("[rbac] sync reads autoscaling HPAs (get/list/watch)",
            (by_group["autoscaling"]["resources"], sorted(by_group["autoscaling"]["verbs"])),
            (["horizontalpodautoscalers"], ["get", "list", "watch"]))
     _check("[rbac] nothing vendor-specific is granted by default", sorted(by_group), ["autoscaling"])
-    docs = _docs("config.hpaAdapters={keda}", "templates/clusterrole.yaml")
+    docs = _docs("config.hpaMode=adjust,config.hpaAdapters={keda}", "templates/clusterrole.yaml")
     rules = {r["apiGroups"][0]: r for r in docs[0]["rules"]
              if "autoscaling" in r["apiGroups"] or "keda.sh" in r["apiGroups"]}
     _check("[rbac] an enabled adapter adds its own read grant (get/list/watch)",
            (rules["keda.sh"]["resources"], sorted(rules["keda.sh"]["verbs"])),
            (["scaledobjects"], ["get", "list", "watch"]))
-    docs = _docs("config.hpaMode=ignore,config.hpaAdapters={keda}", "templates/clusterrole.yaml")
-    _check("[rbac] hpaMode ignore: no autoscaler grants are rendered",
+    docs = _docs("config.hpaAdapters={keda}", "templates/clusterrole.yaml")
+    _check("[rbac] hpaMode ignore (default): no autoscaler grants, adapters included",
            [r for r in docs[0]["rules"] if "autoscaling" in r["apiGroups"] or "keda.sh" in r["apiGroups"]], [])
     rc, out, err = _render("", "templates/webhook/rbac.yaml")
     _check("[rbac] the webhook gets no autoscaling grants (the object arrives in the request)",
@@ -14554,6 +14565,15 @@ def section_hpa_chart() -> None:
     _check("[mwc] the autoscaler webhook stays Ignore even when the pod webhook is set to Fail",
            [w["failurePolicy"] for w in docs[0]["webhooks"]], ["Fail", "Ignore"])
 
+    docs = _docs("config.hpaMode=adjust,config.hpaAdapters=keda", "templates/clusterrole.yaml")
+    _check("[adapters] hpaAdapters given as a string (--set / CSV) is accepted like a list",
+           sorted(r["apiGroups"][0] for r in docs[0]["rules"]
+                  if "autoscaling" in r["apiGroups"] or "keda.sh" in r["apiGroups"]),
+           ["autoscaling", "keda.sh"])
+    docs = _docs("webhook.hpa.enabled=true,config.hpaAdapters=keda", "templates/webhook/mutatingwebhookconfiguration.yaml")
+    _check("[adapters] ...and in the webhook rules",
+           sorted(r["apiGroups"][0] for r in docs[0]["webhooks"][1]["rules"]), ["autoscaling", "keda.sh"])
+
     # Deployment env
     def _env(extra):
         docs = _docs(extra, "templates/webhook/deployment.yaml")
@@ -14571,8 +14591,14 @@ def section_hpa_chart() -> None:
            _fails("webhook.hpa.enabled=true,webhook.enabled=false", "webhook.hpa.enabled"), True)
     _check("[validate] unknown config.hpaMode fails the render",
            _fails("config.hpaMode=sideways", "hpaMode"), True)
-    _check("[validate] hpaTargetMin > hpaTargetMax fails the render",
-           _fails("config.hpaTargetMin=95,config.hpaTargetMax=60", "hpaTargetMin"), True)
+    _check("[validate] hpaTargetMin > hpaTargetMax fails the render when HPA handling is on",
+           _fails("config.hpaMode=adjust,config.hpaTargetMin=95,config.hpaTargetMax=60", "hpaTargetMin"), True)
+    rc_ok, _o, _e = _render("config.hpaTargetMin=95,config.hpaTargetMax=60", "templates/configmap.yaml")
+    _check("[validate] ...but not under hpaMode ignore (bounds unused; same as the runtime check)", rc_ok, 0)
+    _check("[validate] hpaTargetMax > 100 fails the render when on",
+           _fails("config.hpaMode=adjust,config.hpaTargetMax=150", "hpaTargetMax"), True)
+    _check("[validate] negative hpaScalePointHeadroom fails the render when on",
+           _fails("config.hpaMode=adjust,config.hpaScalePointHeadroom=-1", "hpaScalePointHeadroom"), True)
     _check("[validate] an unknown adapter id fails the render",
            _fails("config.hpaAdapters={nope}", "hpaAdapters"), True)
     rc, out, err = _render("config.hpaMode=preserveUnlessUnderProvisioned", "templates/configmap.yaml")
