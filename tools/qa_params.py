@@ -148,6 +148,8 @@ Run:
 #   section_chart_createmr_bool_forms              chart — createMr credential gate parses booleans like the sync
 #   section_observability                          Observability (tools/qa_observability.py — bridged)
 #   section_integration_hpa_pipeline               integration — HPA step x thresholds x limit policy x ceilings x isolation x namespaces x RBAC
+#   section_release_review_fixes                   release review — HPA webhook caBundle, existingSecret cert expiry, gitops keeps a skipped CR
+#   section_pipeline_fuzz                          Seeded pipeline fuzz + regressions (tools/qa_fuzz.py — bridged)
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -16738,6 +16740,166 @@ def section_integration_hpa_pipeline() -> None:
                                      capture_output=True, text=True).stdout, "resourceoverrides"), ["get", "list"])
 
 
+def section_release_review_fixes() -> None:
+    """Cross-feature review findings: webhook caBundle for the autoscaler entry, cert expiry
+    in existingSecret mode, and a gitops CR that survives a sync that computed nothing."""
+    _section("release review — HPA webhook caBundle, existingSecret cert expiry, gitops keeps a skipped CR")
+
+    import shutil
+    import subprocess
+    import tempfile
+    import yaml as _yaml
+
+    # (3) the /mutate-hpa entry carries the same caBundle as the pod entry --------------
+    helm = shutil.which("helm")
+    if helm and os.path.isdir(_chart_dir()):
+        pem_b64 = base64.b64encode(b"-----BEGIN CERTIFICATE-----\nMIIBqa\n-----END CERTIFICATE-----\n").decode()
+
+        def _mwc(*sets):
+            cmd = [helm, "template", "kru", _chart_dir(), "--set", "config.prometheusUrl=http://p:9090",
+                   "--set", "config.writebackMode=direct", "--set", "webhook.enabled=true",
+                   "--set", "webhook.hpa.enabled=true", "--show-only",
+                   "templates/webhook/mutatingwebhookconfiguration.yaml"]
+            for kv in sets:
+                cmd += ["--set", kv]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            return r.returncode, ([d for d in _yaml.safe_load_all(r.stdout) if d] or [{}])[0]
+        rc, doc = _mwc("webhook.tls.mode=existingSecret", "webhook.tls.secretName=s",
+                       f"webhook.tls.caBundle={pem_b64}")
+        hooks = {h["name"]: h["clientConfig"].get("caBundle") for h in doc.get("webhooks", [])}
+        _check("[hpa-ca] existingSecret: every webhook entry, the autoscaler one included, carries the caBundle",
+               (rc, len(hooks), set(hooks.values())), (0, 2, {pem_b64}))
+        rc, doc = _mwc()
+        _check("[hpa-ca] self mode: no caBundle on any entry (the reconciler owns it)",
+               (rc, [h["clientConfig"].get("caBundle") for h in doc.get("webhooks", [])]), (0, [None, None]))
+        rc, doc = _mwc(f"webhook.caBundle={pem_b64}")
+        _check("[hpa-ca] the legacy webhook.caBundle still reaches both entries in self mode",
+               {h["clientConfig"].get("caBundle") for h in doc.get("webhooks", [])}, {pem_b64})
+
+    # (5) the cert-expiry gauge exists where nothing renews the cert ---------------------
+    try:
+        from src.webhook_cert import CertReconciler, _generate_cert
+    except ModuleNotFoundError:
+        print(f"  [{_SKIP}] cryptography not installed locally — cert asserts skipped")
+    else:
+        svc, ns = "kube-resource-updater-webhook", "kube-resource-updater"
+        for label, mat in (("first", _generate_cert(svc, ns)), ("rotated", _generate_cert(svc, ns))):
+            with tempfile.TemporaryDirectory() as d:
+                for name, data in (("tls.crt", mat.cert_pem), ("tls.key", mat.key_pem), ("ca.crt", mat.ca_pem)):
+                    with open(os.path.join(d, name), "wb") as fh:
+                        fh.write(data)
+                rec = CertReconciler(secret_name="s", namespace=ns, service_name=svc,
+                                     webhook_configuration_name="mwc", validating_webhook_configuration_name="vwc",
+                                     cert_dir=d, core_v1=MagicMock(), admission_v1=MagicMock(),
+                                     mode="existingSecret", reload_interval_seconds=0.05)
+                rec.run_once_blocking()
+                remaining = rec.expiry_seconds()
+                _check(f"[cert-expiry] existingSecret ({label} cert): the expiry is known after bootstrap",
+                       remaining is not None and remaining > 0, True)
+        # a rotation updates it: mount a second cert, run a check with a live context
+        import ssl as _ssl
+        with tempfile.TemporaryDirectory() as d:
+            m1, m2 = _generate_cert(svc, ns), _generate_cert(svc, ns)
+            for m, tag in ((m1, "1"),):
+                for name, data in (("tls.crt", m.cert_pem), ("tls.key", m.key_pem), ("ca.crt", m.ca_pem)):
+                    with open(os.path.join(d, name), "wb") as fh:
+                        fh.write(data)
+            rec = CertReconciler(secret_name="s", namespace=ns, service_name=svc,
+                                 webhook_configuration_name="mwc", validating_webhook_configuration_name="vwc",
+                                 cert_dir=d, core_v1=MagicMock(), admission_v1=MagicMock(),
+                                 mode="existingSecret", reload_interval_seconds=0.05)
+            rec.run_once_blocking()
+            first = rec.cert_expires_at
+            ctx = _ssl.create_default_context(_ssl.Purpose.CLIENT_AUTH)
+            rec.attach_ssl_context(ctx)
+            for name, data in (("tls.crt", m2.cert_pem), ("tls.key", m2.key_pem)):
+                with open(os.path.join(d, name), "wb") as fh:
+                    fh.write(data)
+            rec._check_external()
+            _check("[cert-expiry] a rotated mounted cert refreshes the expiry",
+                   rec.cert_expires_at is not None and rec.cert_expires_at >= first, True)
+
+    # (8) gitops: a workload that produced nothing keeps its committed CR ------------------
+    import subprocess as _sp
+    from src.config import CrWritebackConfig as _CRW
+    from src.git_provider import GitLabProvider as _GLP
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback_webhook import write_back_webhook_all
+
+    prior = (
+        "---\napiVersion: kube-resource-updater.io/v1\nkind: ResourceOverride\n"
+        "metadata:\n  name: web\n  namespace: ns\n  labels:\n"
+        "    app.kubernetes.io/managed-by: kube-resource-updater\n"
+        "spec:\n  selector:\n    matchLabels:\n      app: \"web\"\n  containers:\n"
+        "    - name: app\n      requests:\n        cpu: 300m\n"
+        "---\napiVersion: kube-resource-updater.io/v1\nkind: ResourceOverride\n"
+        "metadata:\n  name: api\n  namespace: ns\n  labels:\n"
+        "    app.kubernetes.io/managed-by: kube-resource-updater\n"
+        "spec:\n  selector:\n    matchLabels:\n      app: \"api\"\n  containers:\n"
+        "    - name: app\n      requests:\n        cpu: 100m\n"
+    )
+    cases = {
+        "no Prometheus data": lambda cfg: None,
+        "bounds conflict": lambda cfg: (setattr(cfg.resource, "min_cpu_request_m", 500),
+                                        setattr(cfg.resource, "max_cpu_request_m", 100)),
+    }
+    for label, tweak in cases.items():
+        written: dict = {}
+
+        def _run(cmd, allow_nonzero=False, timeout=None):
+            if cmd[:2] == ["git", "clone"]:
+                d = os.path.join(cmd[-1], "overrides")
+                os.makedirs(d, exist_ok=True)
+                with open(os.path.join(d, "ns.resource-override.yaml"), "w") as fh:
+                    fh.write(prior)
+            if "add" in cmd:
+                with open(os.path.join(cmd[2], cmd[-1])) as fh:
+                    written["content"] = fh.read()
+            if "rm" in cmd:
+                written["removed"] = cmd[-1]
+            return _sp.CompletedProcess(cmd, 1 if "--quiet" in cmd else 0, "", "")
+        cfg = _base_config()
+        cfg.prometheus_url = "http://prom:9090"
+        cfg.create_mr = False
+        tweak(cfg)
+        web = _WRec(name="web", namespace="ns", target_kind="Deployment", target_name="web",
+                    containers=[_CRec(container_name="app")])
+        api = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                    containers=[_CRec(container_name="app")])
+
+        def _prom(c, rec, url, rc):
+            if rec.target_name == "web":
+                return None            # no data for web: nothing computed for it
+            return type("P", (), {"cpu_request_m": 200, "memory_request_bytes": 64 << 20,
+                                  "cpu_limit_m": 400, "memory_limit_bytes": 128 << 20, "raw": {},
+                                  "observed_cpu_m": None, "observed_memory_bytes": None})()
+        with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", side_effect=_prom), \
+             patch("src.writeback_webhook._run", side_effect=_run):
+            write_back_webhook_all(
+                workloads_with_configs=[(web, cfg), (api, cfg)],
+                cr_writeback=_CRW(repo_url="https://git.example/r.git", path="overrides"),
+                provider=_GLP(gitlab_url="https://git.example", token="t", username=""),
+                git_author_name="k", git_author_email="k@e")
+        content = written.get("content", "")
+        if label == "bounds conflict":
+            _check("[gitops-keep] bounds conflict (both skipped): the namespace file is neither pruned nor emptied",
+                   (written.get("removed"), (not content) or ("name: web" in content and "name: api" in content)),
+                   (None, True))
+        else:
+            _check("[gitops-keep] a workload with no Prometheus data keeps its committed doc, verbatim",
+                   ("name: web" in content, "cpu: 300m" in content), (True, True))
+            _check("[gitops-keep] ...while its sibling is updated and the namespace file is not pruned",
+                   ("cpu: 200m" in content, written.get("removed")), (True, None))
+
+
+def section_pipeline_fuzz() -> None:
+    """Bridges tools/qa_fuzz.py: a seeded fuzz of the per-workload pipeline across three syncs
+    plus the regressions of the cross-feature review. Its PASS/FAIL lines print inline."""
+    import qa_fuzz as _qf
+    n = _qf.run()
+    _check("[fuzz] tools/qa_fuzz.py suite green", n, 0)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -19379,6 +19541,8 @@ def main() -> int:
     section_hpa_webhook()
     section_hpa_chart()
     section_integration_hpa_pipeline()
+    section_release_review_fixes()
+    section_pipeline_fuzz()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

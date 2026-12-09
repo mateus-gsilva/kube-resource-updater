@@ -392,6 +392,25 @@ exporter (pinned in `requirements.lock`).
   removed wherever they were formatted, not only in the exceptions the query
   code logs itself. The instrumented query path goes through the same
   header / credential / no-redirect request function as every other call.
+- **Cross-feature review.** A seeded fuzz of the per-workload pipeline across three syncs (now a QA
+  section) found and fixed:
+  - the HPA anchor's `seen` stamp was rewritten every run, so every autoscaled workload's CR changed on
+    every sync (a commit / MR per run in gitops, an apply and an Event in direct mode); it is now
+    refreshed only when the anchor changes or is a quarter of the retention window old;
+  - with `raiseLimitsIfNeeded` the HPA step treated the limit the CR already carried as an OOM limit,
+    inflating it and, with the apply thresholds, flip-flopping the CR on alternate syncs;
+  - the `/mutate-hpa` webhook entry got no `caBundle` with `webhook.tls.mode: existingSecret`, so it
+    never applied a target;
+  - a workload the apply thresholds held could still get a request change from the HPA re-run, and the
+    HPA probe could overwrite the value the change cap wants, holding a workload forever;
+  - a request the HPA step raised ignored `growOnly`, `shrinkOnly` and `maxChangePercent`;
+  - `webhook.tls.mode: existingSecret` never set the certificate-expiry metric, exactly where nothing
+    renews the certificate here;
+  - in gitops mode a workload that produced nothing (no Prometheus data, a bounds conflict, every
+    container skipped) dropped its CR from the namespace file and GitOps pruned it; the committed CR is
+    now kept, as in direct mode;
+  - with `emitCpuLimits: false` the CPU limit, dropped anyway, could lower a request that `growOnly`
+    kept above it.
 
 ---
 

@@ -467,15 +467,27 @@ class HpaPlan:
     # `metric_key` -> {"sp", "src"} for the anchor annotation.
     anchors: dict = field(default_factory=dict)
 
-    def anchor_annotation(self, now: "int | None" = None) -> "str | None":
+    def anchor_annotation(self, now: "int | None" = None, prior: "dict | None" = None,
+                          refresh_after: "int | None" = None) -> "str | None":
         """Value of the CR's `kube-resource-updater.io/hpa-anchor` annotation.
-        `now` (epoch seconds) stamps when the autoscaler was last seen."""
+
+        `now` (epoch seconds) stamps when the autoscaler was last seen. The stamp is
+        only refreshed when it matters: with the same content as the stored anchor
+        (`prior`, as `parse_anchor` returns it) the stored stamp is kept until it is
+        `refresh_after` seconds old. Stamping every run would make every autoscaled
+        workload's CR change on every sync (a commit / MR / apply each time)."""
         import json
         if not self.anchors:
             return None
         body = {"ref": f"{self.autoscaler.kind}/{self.autoscaler.name}", "m": self.anchors}
         if now is not None:
-            body["seen"] = int(now)
+            seen = int(now)
+            if (prior and prior.get("seen") is not None and refresh_after is not None
+                    and prior.get("ref") == body["ref"]
+                    and {k: _anchor_entry(v) for k, v in (prior.get("m") or {}).items()} == self.anchors
+                    and 0 <= seen - prior["seen"] <= refresh_after):
+                seen = prior["seen"]
+            body["seen"] = seen
         return json.dumps(body, separators=(",", ":"), sort_keys=True)
 
     def section(self) -> dict | None:

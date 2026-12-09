@@ -1,0 +1,543 @@
+"""Seeded, deterministic fuzz of the per-workload pipeline across three consecutive syncs.
+
+`run()` drives `_build_entries` for ~3000 random worlds (config, workload template,
+Prometheus values, OOM events, an autoscaler, live state carried from one sync to the
+next through the real direct-apply body and `fetch_oom_state`) and asserts invariants
+that must hold for EVERY world, whichever features are on:
+
+  * no exception, no isolated workload error, no placeholder;
+  * limit >= request, ceilings and floors, template limits present in the CR;
+  * growOnly / shrinkOnly / freeze / maxChangePercent respected, the HPA step included;
+  * a workload the apply thresholds hold keeps its live requests;
+  * identical inputs produce an identical CR on sync 3 as on sync 2 (nothing is
+    rewritten on every run) when no change cap, cooldown or OOM event is in play.
+
+Bounded to a few seconds. A failing seed is printed with its description so it can be
+replayed: `python3 tools/qa_fuzz.py <seed>`.
+"""
+from __future__ import annotations
+
+import collections
+import copy
+import json
+import logging
+import os
+import random
+import sys
+import traceback
+from datetime import datetime, timedelta, timezone
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from src import decisions as _decisions  # noqa: E402
+from src import hpa as H  # noqa: E402
+import src.writeback_webhook as W  # noqa: E402
+from src.config import Config, CrWritebackConfig, ResourceConfig  # noqa: E402
+from src.health import NOT_HELD  # noqa: E402
+from src.workload import ContainerRecommendation, WorkloadRecommendation  # noqa: E402
+from src.writeback import PromValues, _parse_cpu_m, _parse_memory_bytes  # noqa: E402
+
+M = 1 << 20
+SEEDS = 3000
+_PASS = "\033[32mPASS\033[0m"
+_FAIL = "\033[31mFAIL\033[0m"
+
+def base_cfg():
+    return Config(gitlab_url="", gitlab_token="", gitlab_username="", git_author_name="k",
+                  git_author_email="k@x", dry_run=False, create_mr=True, min_cpu_limit_m=0,
+                  min_memory_limit_mi=0, prometheus_url="http://prom", resource=ResourceConfig(),
+                  cr_writeback=CrWritebackConfig(repo_url="https://x", path="o"))
+
+def rand_cfg(r):
+    cfg = base_cfg()
+    rc = cfg.resource
+    ch = r.choice
+    rc.margin_fraction = ch([0, 0.1, 0.3])
+    rc.round_values = ch([False, False, True])
+    rc.cpu_limit_multiplier = ch([1.0, 2.0, 4.0])
+    rc.memory_limit_multiplier = ch([1.0, 1.5, 3.0])
+    if r.random() < .4: rc.min_cpu_request_m = ch([10, 50, 200])
+    if r.random() < .4: rc.min_memory_request_mi = ch([32, 128, 512])
+    if r.random() < .3: rc.max_cpu_request_m = ch([300, 1000, 4000])
+    if r.random() < .3: rc.max_memory_request_mi = ch([256, 1024, 4096])
+    if r.random() < .3: rc.max_cpu_limit_m = ch([500, 2000, 8000])
+    if r.random() < .3: rc.max_memory_limit_mi = ch([512, 2048, 8192])
+    if r.random() < .2: cfg.min_cpu_limit_m = ch([100, 500])
+    if r.random() < .2: cfg.min_memory_limit_mi = ch([64, 256])
+    rc.emit_cpu_limits = ch([True, True, False])
+    rc.limit_policy = ch(["compute", "compute", "keepLimits", "raiseLimitsIfNeeded"])
+    if r.random() < .3: rc.cpu_limit_policy = ch(["compute", "keepLimits", "raiseLimitsIfNeeded"])
+    if r.random() < .3: rc.memory_limit_policy = ch(["compute", "keepLimits", "raiseLimitsIfNeeded"])
+    rc.limit_raise_ratio = ch([1.0, 1.5, 2.0])
+    _mc = r.random() < .3; _mcv = ch([10, 25, 50])
+    if _mc: rc.max_change_percent = _mcv
+    if r.random() < .25: rc.cooldown_hours = ch([1, 6])
+    if r.random() < .5:
+        rc.min_cpu_change_m = ch([0, 20, 100]); rc.min_cpu_change_percent = ch([0, 10, 25])
+        rc.min_memory_change_mi = ch([0, 32, 128]); rc.min_memory_change_percent = ch([0, 10, 25])
+    rc.oom_bump_factor = ch([1.25, 1.5, 2.0])
+    rc.oom_floor_enabled = ch([True, True, False])
+    cfg.grow_only = r.random() < .15
+    cfg.shrink_only = r.random() < .15
+    rc.hpa_mode = ch(["ignore", "adjust", "adjust", "preserve", "preserveUnlessUnderProvisioned"])
+    rc.hpa_skip_scaled_resources = r.random() < .15
+    cfg.hpa_webhook_enabled = r.random() < .5
+    rc.hpa_target_deadband = ch([0, 2, 5])
+    return cfg
+
+def rand_world(r, nc):
+    conts = []; prom = {}
+    for i in range(nc):
+        name = f"c{i}"
+        tmpl = {}
+        if r.random() < .8:
+            tmpl["requests"] = {"cpu": f"{r.choice([50,100,500,1000])}m", "memory": f"{r.choice([64,256,1024])}Mi"}
+        if r.random() < .7:
+            tmpl["limits"] = {"memory": f"{r.choice([128,512,2048])}Mi"}
+            if r.random() < .6: tmpl["limits"]["cpu"] = f"{r.choice([200,1000,2000])}m"
+        c = ContainerRecommendation(container_name=name, template_resources=tmpl)
+        conts.append(c)
+        if r.random() < .93:
+            cpu_req = r.randint(5, 3000)
+            mem_req = r.randint(20, 3000) * M
+            prom[name] = dict(cpu_request_m=cpu_req, memory_request_bytes=mem_req,
+                              cpu_limit_m=int(cpu_req * r.uniform(1, 5)) if r.random() < .9 else None,
+                              memory_limit_bytes=int(mem_req * r.uniform(1, 4)) if r.random() < .9 else None,
+                              observed_cpu_m=int(cpu_req / 1.1), observed_memory_bytes=int(mem_req / 1.1))
+        else:
+            prom[name] = None
+    return conts, prom
+
+def mk_autoscaler(r):
+    ms = []
+    if r.random() < .8: ms.append(H.HpaMetric("cpu", "Utilization", r.choice([50, 60, 70, 80, 90])))
+    if r.random() < .3: ms.append(H.HpaMetric("memory", "Utilization", r.choice([60, 70, 80])))
+    mn = r.choice([1, 2]); mx = r.choice([4, 10])
+    return H.Autoscaler(kind="HorizontalPodAutoscaler", name="web", namespace="ns", target_kind="Deployment",
+                        target_name="web", metrics=ms, min_replicas=mn, max_replicas=mx,
+                        current_replicas=r.choice([mn, 3, 3]), api_version="autoscaling/v2")
+
+def run_sync(cfg, conts, prom, state, events, autoscalers, pod_requests, now, failed=()):
+    rec = WorkloadRecommendation(name="web", namespace="ns", target_kind="Deployment", target_name="web",
+                                 containers=copy.deepcopy(conts), annotations={})
+    rec.skip_containers = []
+
+    def _prom(c, _rec, _url, _rc):
+        v = prom[c.container_name]
+        return PromValues(**v) if v else None
+    with patch("src.writeback_webhook.assess_container", return_value=NOT_HELD), \
+         patch("src.writeback_webhook._query_prom_values", side_effect=_prom), \
+         patch("src.writeback_webhook._hpa_query_usage", return_value=None), \
+         patch("src.writeback_webhook._utcnow", return_value=now), \
+         _decisions.capture() as sink:
+        W.reset_workload_build_errors()
+        entries, _held = W._build_entries(
+            [(rec, cfg)],
+            oom_state_lookup={("ns", "web"): state} if state else None,
+            oom_events_lookup={("ns", "web", k): v for k, v in events.items()} or None,
+            hpa_lookup=autoscalers, hpa_failed_namespaces=set(failed),
+            pod_requests_lookup=pod_requests, hpa_unreadable_namespaces=set())
+    return entries, list(sink)
+
+
+def norm(e):
+    """Everything an apply or a git commit would write for the entry, in two parts:
+    the containers, and the rest (autoscaler section, anchor annotation, OOM annotations)."""
+    return (json.dumps(e.containers, sort_keys=True),
+            json.dumps({"hpa": e.hpa, "hpa_ann": e.hpa_annotations, "ann": e.oom_annotations}, sort_keys=True))
+
+
+def _viol(cfg, conts, entry):
+    out = []
+    rc = cfg.resource
+    cl = {c.container_name: c for c in conts}
+    parse = {"cpu": _parse_cpu_m, "memory": _parse_memory_bytes}
+    for c in entry.containers:
+        req = c.get("requests") or {}
+        lim = c.get("limits") or {}
+        t = cl[c["name"]].template_resources or {}
+        tlim = t.get("limits") or {}
+        pol = {"cpu": rc.effective_cpu_limit_policy, "memory": rc.effective_memory_limit_policy}
+        for k in ("cpu", "memory"):
+            if req.get(k) and lim.get(k) and parse[k](lim[k]) < parse[k](req[k]):
+                out.append(("limit < request", k, c))
+
+        def kept(k):   # the limit is the template's own under keep / raise
+            return (pol[k] != "compute" and tlim.get(k) and lim.get(k)
+                    and parse[k](lim[k]) <= parse[k](tlim[k]))
+        if rc.max_cpu_request_m and req.get("cpu") and _parse_cpu_m(req["cpu"]) > rc.max_cpu_request_m:
+            out.append(("request cpu above its ceiling", c))
+        if (rc.max_memory_request_mi and req.get("memory")
+                and _parse_memory_bytes(req["memory"]) > rc.max_memory_request_mi * M):
+            out.append(("request memory above its ceiling", c))
+        if rc.max_cpu_limit_m and lim.get("cpu") and _parse_cpu_m(lim["cpu"]) > rc.max_cpu_limit_m and not kept("cpu"):
+            out.append(("limit cpu above its ceiling", c))
+        if (rc.max_memory_limit_mi and lim.get("memory")
+                and _parse_memory_bytes(lim["memory"]) > rc.max_memory_limit_mi * M and not kept("memory")):
+            out.append(("limit memory above its ceiling", c))
+        if (rc.min_cpu_request_m and req.get("cpu") and _parse_cpu_m(req["cpu"]) < rc.min_cpu_request_m
+                and not (pol["cpu"] == "keepLimits" and lim.get("cpu") and _parse_cpu_m(lim["cpu"]) < rc.min_cpu_request_m)):
+            out.append(("request cpu below its floor", c))
+        if (rc.min_memory_request_mi and req.get("memory")
+                and _parse_memory_bytes(req["memory"]) < rc.min_memory_request_mi * M
+                and not (pol["memory"] == "keepLimits" and (lim.get("memory") or tlim.get("memory"))
+                         and _parse_memory_bytes(lim.get("memory") or tlim["memory"]) < rc.min_memory_request_mi * M)):
+            out.append(("request memory below its floor", c))
+        # Under keepLimits / raiseLimitsIfNeeded the policy decides the limit (it wins over the
+        # min*Limit floors, documented in the limit-policy section of docs/reference.md).
+        if (cfg.min_cpu_limit_m and lim.get("cpu") and _parse_cpu_m(lim["cpu"]) < cfg.min_cpu_limit_m
+                and pol["cpu"] == "compute"):
+            out.append(("limit cpu below its floor", c))
+        if (cfg.min_memory_limit_mi and lim.get("memory")
+                and _parse_memory_bytes(lim["memory"]) < cfg.min_memory_limit_mi * M
+                and pol["memory"] == "compute"):
+            out.append(("limit memory below its floor", c))
+        if "limits" in c and lim:
+            for k in tlim:
+                if k == "cpu" and not rc.emit_cpu_limits:
+                    continue
+                if k not in lim:
+                    out.append(("a template limit is dropped from the CR", k, c, tlim))
+        if "limits" in c and not lim and rc.emit_cpu_limits and tlim:
+            out.append(("empty limits although the template has limits", c, tlim))
+    return out
+
+
+def _viol_vs_live(cfg, entry, live, events):
+    """growOnly / shrinkOnly / freeze / maxChangePercent against the live CR."""
+    out = []
+    if events:
+        return out          # an OOM bump is exempt (and raises the limit) by design
+    rc = cfg.resource
+    parse = {"cpu": _parse_cpu_m, "memory": _parse_memory_bytes}
+    pol = {"cpu": rc.effective_cpu_limit_policy, "memory": rc.effective_memory_limit_policy}
+    for c in entry.containers:
+        lv = live.get(c["name"])
+        if not lv:
+            continue
+        for sec in ("requests", "limits"):
+            for k in ("cpu", "memory"):
+                nv, ov = (c.get(sec) or {}).get(k), (lv.get(sec) or {}).get(k)
+                if not nv or not ov:
+                    continue
+                if sec == "limits" and pol[k] != "compute":
+                    continue    # the limit policy decides these limits (documented)
+                a, b = parse[k](nv), parse[k](ov)
+                if cfg.shrink_only and not cfg.grow_only and a > b:
+                    out.append(("shrinkOnly violated", c["name"], sec, k, ov, nv))
+                if cfg.grow_only and not cfg.shrink_only and a < b:
+                    out.append(("growOnly violated", c["name"], sec, k, ov, nv))
+                if cfg.shrink_only and cfg.grow_only and a != b:
+                    out.append(("freeze violated", c["name"], sec, k, ov, nv))
+                pc = rc.max_change_percent
+                if pc and abs(a - b) > b * pc / 100.0 * 1.02 + (1 if k == "cpu" else M):
+                    out.append(("maxChangePercent violated", c["name"], sec, k, ov, nv, pc))
+    return out
+
+
+def state_from_entry(e, prev_state):
+    body = W._direct_apply_body(e, prev_state)
+    item = {"metadata": {"name": e.cr_name, "annotations": body["metadata"]["annotations"],
+                         "labels": body["metadata"]["labels"]},
+            "spec": body["spec"]}
+    api = MagicMock()
+    api.list_namespaced_custom_object.return_value = {"items": [item]}
+    return W.fetch_oom_state(api, ["ns"])[("ns", e.cr_name)], body
+
+
+def describe(cfg, conts, prom, events, asc):
+    rc = cfg.resource
+    return {"rc": {k: v for k, v in vars(rc).items() if v not in (0, None, "", False, {}, 0.0)},
+            "grow_only": cfg.grow_only, "shrink_only": cfg.shrink_only,
+            "min_cpu_limit_m": cfg.min_cpu_limit_m, "min_memory_limit_mi": cfg.min_memory_limit_mi,
+            "template": {c.container_name: c.template_resources for c in conts}, "prom": prom,
+            "events": {k: (v.finished_at, v.trap_limit_bytes // M) for k, v in events.items()},
+            "hpa": asc and (asc.metrics, asc.min_replicas, asc.max_replicas)}
+
+
+def _bounds_conflict(cfg) -> bool:
+    """A min* above its max* of the same dimension: the workload is skipped (bounds_conflict)."""
+    rc = cfg.resource
+    pairs = ((rc.min_cpu_request_m, rc.max_cpu_request_m), (rc.min_memory_request_mi, rc.max_memory_request_mi),
+             (cfg.min_cpu_limit_m, rc.max_cpu_limit_m), (cfg.min_memory_limit_mi, rc.max_memory_limit_mi))
+    return any(lo and hi and lo > hi for lo, hi in pairs)
+
+
+def one(seed, nsyncs=3, settle_syncs=7):
+    """Run one world; returns a list of (kind, detail) failures (empty = clean)."""
+    r = random.Random(seed)
+    cfg = rand_cfg(r)
+    conts, prom = rand_world(r, r.choice([1, 1, 2, 3]))
+    asc = mk_autoscaler(r) if cfg.resource.hpa_mode != "ignore" and r.random() < .8 else None
+    lookup = {("ns", "Deployment", "web"): [asc]} if asc else {}
+    pod_requests = None
+    if asc and r.random() < .5:
+        pod_requests = {("ns", "web"): {c.container_name: {"cpu": r.randint(50, 2000),
+                                                           "memory": r.randint(64, 2048) * M} for c in conts}}
+    events = {}
+    if r.random() < .3:
+        for c in conts:
+            if r.random() < .6:
+                events[c.container_name] = W.OomEvent("ns", "web", c.container_name, "2026-12-01T00:00:00Z",
+                                                      r.choice([128, 256, 512, 1024]) * M)
+    t0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+    rc = cfg.resource
+    stable_inputs = not (rc.max_change_percent or rc.cooldown_hours or events)
+    # With an autoscaler the sizing is anchored on the running pods' requests, which a fuzz
+    # world never restarts: it settles over a few syncs, so those worlds run longer and must
+    # have settled by the last one.
+    nsyncs = settle_syncs if (asc and stable_inputs) else nsyncs
+    state, hist, fails = None, [], []
+    for k in range(nsyncs):
+        now = t0 + timedelta(minutes=10 * k)
+        try:
+            entries, records = run_sync(cfg, conts, prom, state, events, lookup, pod_requests, now)
+        except Exception:
+            return [("exception", traceback.format_exc()[-600:])]
+        if W.workload_build_errors():
+            return [("isolated workload error", W.workload_build_errors())]
+        if not entries:
+            hist.append(None)
+            continue
+        e = entries[0]
+        if e.dry_run and not e.containers:
+            # A workload that produced nothing keeps its committed CR through a placeholder: only
+            # legitimate when no container had Prometheus data to size from.
+            # (or when hpaSkipScaledResources left nothing to write for an autoscaled workload)
+            if (any(prom.values()) and not events and not _bounds_conflict(cfg)
+                    and not (asc is not None and rc.hpa_skip_scaled_resources)):
+                return [("placeholder entry", None)]
+            hist.append(None)
+            continue
+        hist.append(norm(e))
+        v = _viol(cfg, conts, e)
+        if state:
+            v += _viol_vs_live(cfg, e, state["containers"], events)
+            # a workload the deadband holds keeps its live requests
+            held = {x["container"] for x in records if x["outcome"] == "held" and x["reason"] == "apply_threshold"}
+            for c in e.containers:
+                lv = state["containers"].get(c["name"])
+                if c["name"] in held and lv and (c.get("requests") or {}) != (lv.get("requests") or {}):
+                    v.append(("held by the thresholds but the requests changed", c["name"],
+                              lv.get("requests"), c.get("requests")))
+        if v:
+            fails.append(("invariant", k, v[:3], e.containers, state and state["containers"]))
+            break
+        state, _body = state_from_entry(e, state)
+    if not fails and stable_inputs and len(hist) >= 3 and all(h is not None for h in hist[-3:]):
+        if hist[1][1] != hist[2][1]:
+            fails.append(("not idempotent: the CR annotations / autoscaler section change on every sync",
+                          hist[1][1], hist[2][1]))
+        elif asc is None and hist[1][0] != hist[2][0]:
+            fails.append(("not idempotent: sync 3 differs from sync 2 on identical inputs", hist[1][0], hist[2][0]))
+        elif asc is not None and hist[-1][0] != hist[-2][0]:
+            fails.append(("not idempotent: the sizing around an autoscaler does not settle", hist[-2][0], hist[-1][0]))
+    if fails:
+        fails.append(("world", describe(cfg, conts, prom, events, asc)))
+    return fails
+
+
+_CLASSES = (
+    ("exception", "no exception"),
+    ("isolated workload error", "no workload failed to compute"),
+    ("placeholder entry", "no workload fell back to a placeholder"),
+    ("limit < request", "limit >= request on every container"),
+    ("ceiling", "max* ceilings respected (requests; emitted limits)"),
+    ("floor", "min* floors respected"),
+    ("template limit", "template limits stay in the CR"),
+    ("growOnly", "growOnly respected, the HPA step included"),
+    ("shrinkOnly", "shrinkOnly respected, the HPA step included"),
+    ("freeze", "growOnly + shrinkOnly freeze respected"),
+    ("maxChangePercent", "maxChangePercent respected, the HPA step included"),
+    ("held by the thresholds", "a workload the deadband holds keeps its live requests"),
+    ("not idempotent", "identical inputs give an identical CR on sync 3 as on sync 2"),
+)
+
+
+def _classify(label: str) -> str:
+    low = label.lower()
+    for key, _title in _CLASSES:
+        if key.lower() in low:
+            return key
+    if "empty limits" in low or "dropped" in low:
+        return "template limit"
+    return label
+
+
+def _live_state(containers, annotations=None, hpa=None):
+    return {"floor": {}, "last_event": {}, "history": {}, "investigation": {}, "annotations": annotations or {},
+            "labels": {}, "selector": {}, "containers": containers, "hpa": hpa or {}}
+
+
+def _hpa_world(template, prom, metrics=None):
+    c = ContainerRecommendation(container_name="c0", template_resources=template)
+    asc = H.Autoscaler(kind="HorizontalPodAutoscaler", name="web", namespace="ns", target_kind="Deployment",
+                       target_name="web", metrics=metrics or [H.HpaMetric("cpu", "Utilization", 70)],
+                       min_replicas=2, max_replicas=10, current_replicas=3, api_version="autoscaling/v2")
+    return [c], {"c0": prom}, {("ns", "Deployment", "web"): [asc]}
+
+
+def _series(cfg, conts, prom, lookup, pods, n, step=timedelta(hours=6), state=None, events=None):
+    t0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+    out = []
+    for k in range(n):
+        entries, _recs = run_sync(cfg, conts, prom, state, events or {}, lookup, pods, t0 + step * k)
+        e = entries[0]
+        with patch("src.writeback_webhook._utcnow", return_value=t0 + step * k):
+            state, body = state_from_entry(e, state)
+        out.append((e, state, body))
+    return out
+
+
+def regressions(check) -> None:
+    """Targeted reproductions of the findings of the cross-feature review (each failed first)."""
+    import yaml
+    M_ = M
+    pods = {("ns", "web"): {"c0": {"cpu": 500, "memory": 256 * M_}}}
+
+    # 1. the anchor's `seen` stamp is not rewritten every run
+    cfg = base_cfg()
+    cfg.resource.hpa_mode = "adjust"
+    tmpl = {"requests": {"cpu": "500m", "memory": "256Mi"}, "limits": {"cpu": "1000m", "memory": "2048Mi"}}
+    prom = dict(cpu_request_m=800, memory_request_bytes=300 * M_, cpu_limit_m=1600,
+                memory_limit_bytes=600 * M_, observed_cpu_m=700, observed_memory_bytes=280 * M_)
+    conts, proms, lookup = _hpa_world(tmpl, prom)
+    t0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+    series = _series(cfg, conts, proms, lookup, pods, 3)
+    anns = [e.hpa_annotations for e, _s, _b in series]
+    check("[seen] identical inputs: the anchor annotation is byte-identical on every sync", anns[0] == anns[1] == anns[2], True)
+    unchanged = []
+    for k in (1, 2):
+        e, st, body = series[k]
+        with patch("src.writeback_webhook._utcnow", return_value=t0 + timedelta(hours=6 * k)):
+            unchanged.append(W._direct_unchanged(body, series[k - 1][1]))
+    check("[seen] direct mode: sync 2 and 3 are 'unchanged' (no apply, no Event)", unchanged, [True, True])
+    docs, prev = [], None
+    for k in range(3):
+        e = series[k][0]
+        with patch("src.writeback_webhook._utcnow", return_value=t0 + timedelta(hours=6 * k)):
+            txt = W._render_namespace_file([e], prev_docs=prev)
+        docs.append(txt)
+        prev = {e.cr_name: yaml.safe_load(txt)}
+    check("[seen] gitops: the namespace file is byte-identical on sync 2 and 3", docs[1] == docs[2], True)
+    # the stamp still refreshes, once the stored one is a quarter of the retention window old
+    far = _series(cfg, conts, proms, lookup, pods, 2, step=timedelta(hours=43))
+    check("[seen] a stamp older than retention/4 (42h) is refreshed",
+          far[0][0].hpa_annotations != far[1][0].hpa_annotations, True)
+    changed = _series(cfg, conts, dict(proms, c0=dict(prom, cpu_request_m=400)), lookup, pods, 1)
+    check("[seen] a changed anchor is stamped immediately", bool(changed[0][0].hpa_annotations), True)
+
+    # 2. raiseLimitsIfNeeded + HPA + thresholds: the limit does not flip-flop or inflate
+    for thr, skip, mode in ((True, True, "adjust"), (True, False, "preserve"), (False, False, "adjust")):
+        c2 = base_cfg()
+        rc = c2.resource
+        rc.limit_policy, rc.limit_raise_ratio, rc.hpa_mode = "raiseLimitsIfNeeded", 2.0, mode
+        rc.hpa_skip_scaled_resources = skip
+        if thr:
+            rc.min_cpu_change_m, rc.min_cpu_change_percent = 100, 10.0
+            rc.min_memory_change_mi, rc.min_memory_change_percent = 32, 25.0
+        t2 = {"requests": {"cpu": "500m", "memory": "256Mi"}, "limits": {"cpu": "1000m", "memory": "2048Mi"}}
+        p2 = dict(cpu_request_m=2968, memory_request_bytes=2248 * M_, cpu_limit_m=5000,
+                  memory_limit_bytes=3000 * M_, observed_cpu_m=2700, observed_memory_bytes=2000 * M_)
+        cs, ps, lk = _hpa_world(t2, p2, [H.HpaMetric("cpu", "Utilization", 70), H.HpaMetric("memory", "Utilization", 70)])
+        ser = _series(c2, cs, ps, lk, pods, 4, step=timedelta(minutes=10))
+        cont = [json.dumps(e.containers, sort_keys=True) for e, _s, _b in ser]
+        check(f"[oom-limit] raiseLimitsIfNeeded + HPA {mode}{' + thresholds' if thr else ''}"
+              f"{' + skip' if skip else ''}: the CR is the same on all four syncs", len(set(cont)), 1)
+    # a limit the policy raised for a big request returns to the template once the request fits
+    c3 = base_cfg()
+    c3.resource.limit_policy, c3.resource.limit_raise_ratio = "raiseLimitsIfNeeded", 2.0
+    c3.resource.hpa_mode = "adjust"
+    t3 = {"requests": {"cpu": "500m", "memory": "256Mi"}, "limits": {"cpu": "1000m", "memory": "512Mi"}}
+    big = dict(cpu_request_m=800, memory_request_bytes=900 * M_, cpu_limit_m=1600, memory_limit_bytes=1800 * M_)
+    small = dict(cpu_request_m=800, memory_request_bytes=200 * M_, cpu_limit_m=1600, memory_limit_bytes=400 * M_)
+    cs, _p, lk = _hpa_world(t3, big)
+    first = _series(c3, cs, {"c0": big}, lk, pods, 1)[0]
+    after = _series(c3, cs, {"c0": small}, lk, pods, 1, state=first[1])[0][0]
+    check("[oom-limit] ...and goes back to the template limit (no limit emitted) once the request fits",
+          "limits" not in after.containers[0] or after.containers[0]["limits"].get("memory") in (None, "512Mi"), True)
+
+    # 6. a change cap below the deadband still converges with the HPA step in play
+    c6 = base_cfg()
+    r6 = c6.resource
+    r6.max_change_percent = 5
+    r6.min_memory_change_percent, r6.min_memory_change_mi = 10.0, 1
+    r6.min_cpu_change_m, r6.min_cpu_change_percent = 100000, 100.0
+    r6.hpa_mode, r6.hpa_skip_scaled_resources = "adjust", True
+    t6 = {"requests": {"cpu": "1000m", "memory": "1000Mi"}, "limits": {"cpu": "4000m", "memory": "3000Mi"}}
+    p6 = dict(cpu_request_m=500, memory_request_bytes=2000 * M_, cpu_limit_m=2000, memory_limit_bytes=6000 * M_,
+              observed_cpu_m=450, observed_memory_bytes=1800 * M_)
+    cs, ps, lk = _hpa_world(t6, p6)
+    live = _live_state({"c0": {"requests": {"cpu": "1000m", "memory": "1000Mi"},
+                               "limits": {"cpu": "4000m", "memory": "3000Mi"}}})
+    ser = _series(c6, cs, ps, lk, {("ns", "web"): {"c0": {"cpu": 1000, "memory": 1000 * M_}}}, 6, state=live)
+    mem = [_parse_memory_bytes(e.containers[0]["requests"]["memory"]) for e, _s, _b in ser]
+    check("[cap+hpa] the memory request keeps stepping toward the recommendation (never held forever)",
+          all(b > a for a, b in zip(mem, mem[1:])), True)
+
+    # 4 / 7. seeds that reproduced the review's findings: a hold must not move requests (the HPA
+    # re-run only derives targets), and a request the HPA step raises respects growOnly /
+    # shrinkOnly / maxChangePercent
+    for seed, what in ((396, "hold keeps the requests"), (629, "hold keeps the requests"),
+                       (939, "hold keeps the requests"), (151, "shrinkOnly + maxChangePercent bound the HPA raise"),
+                       (724, "maxChangePercent bounds the HPA raise"), (908, "growOnly bounds the HPA step"),
+                       (929, "shrinkOnly bounds the HPA raise"), (1027, "shrinkOnly bounds the HPA raise")):
+        check(f"[repro seed {seed}] {what}", [f[0] for f in one(seed) if f[0] != "world"], [])
+
+
+def run(seeds: int = SEEDS) -> int:
+    """Run the seeded fuzz; prints one PASS/FAIL line per invariant; returns the failure count."""
+    logging.disable(logging.CRITICAL)
+    bad: dict[str, list] = collections.defaultdict(list)
+    try:
+        for seed in range(seeds):
+            for f in one(seed):
+                if f[0] == "world":
+                    continue
+                if f[0] == "invariant":
+                    for v in f[2]:
+                        bad[_classify(v[0])].append((seed, v))
+                else:
+                    bad[_classify(f[0])].append((seed, f[1:]))
+    finally:
+        logging.disable(logging.NOTSET)
+    failures = 0
+    print()
+    print("=" * 80)
+    print(f"seeded pipeline fuzz — {seeds} worlds x 3 syncs".center(80))
+    print("=" * 80)
+    for key, title in _CLASSES:
+        found = bad.pop(key, [])
+        ok = not found
+        failures += 0 if ok else 1
+        print(f"  [{_PASS if ok else _FAIL}] [fuzz] {title}")
+        if not ok:
+            print(f"      {len(found)} case(s); first seeds: {[s for s, _ in found[:5]]}; "
+                  f"replay with `python3 tools/qa_fuzz.py <seed>`")
+            print(f"      e.g. {str(found[0][1])[:400]}")
+    for key, found in bad.items():   # a violation class not named above is still a failure
+        failures += 1
+        print(f"  [{_FAIL}] [fuzz] {key}: {len(found)} case(s); first seeds {[s for s, _ in found[:5]]}")
+
+    def check(label, got, expected):
+        nonlocal failures
+        ok = got == expected
+        failures += 0 if ok else 1
+        print(f"  [{_PASS if ok else _FAIL}] {label}")
+        if not ok:
+            print(f"      expected: {expected!r}\n      got:      {got!r}")
+    logging.disable(logging.CRITICAL)
+    try:
+        regressions(check)
+    finally:
+        logging.disable(logging.NOTSET)
+    return failures
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 2:
+        logging.disable(logging.CRITICAL)
+        print(json.dumps(one(int(sys.argv[1])), indent=1, default=str)[:6000])
+    else:
+        sys.exit(1 if run() else 0)

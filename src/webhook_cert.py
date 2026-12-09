@@ -460,6 +460,8 @@ class CertReconciler:
                 f"certificate and key"
             )
         self._cert_fingerprint = hashlib.sha256(cert_pem + b"\0" + key_pem).digest()
+        # The expiry gauge must exist exactly where nothing renews the cert here.
+        self.cert_expires_at = expires
         self._warn_expiry(expires)
         self._warn_san(cert_pem)
         _log.info(
@@ -549,6 +551,8 @@ class CertReconciler:
                        "keeping the previous cert", exc)
             return False
         self._cert_fingerprint = fingerprint
+        if expires is not None:
+            self.cert_expires_at = expires
         self._warn_san(cert_pem)
         _log.info("[webhook-cert] mounted cert rotated; loaded into the live TLS context "
                   "(expires=%s)", expires)

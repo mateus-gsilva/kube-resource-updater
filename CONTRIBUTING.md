@@ -12,7 +12,7 @@ cd kube-resource-updater
 pip install -r requirements.txt
 pip install -r requirements-dev.txt   # pytest + ruff (dev tooling only)
 
-# QA suite — must be green before any PR (~3,100 asserts).
+# QA suite — must be green before any PR (~3,200 asserts).
 python3 tools/qa_params.py
 # Equivalent thin alias (CI runs this): pytest
 pytest
@@ -67,7 +67,7 @@ DRY_RUN=true python3 main.py sync
 
 Every code change should produce a corresponding QA assert. We grade PRs
 on "would the QA catch this regression on the next bisect?" — the answer
-must be yes. `tools/qa_params.py` currently runs ~3,100 asserts across ~130
+must be yes. `tools/qa_params.py` currently runs ~3,200 asserts across ~130
 sections (see the SECTION INDEX at the top of the file; the observability sections live in
 `tools/qa_observability.py`, which `qa_params.py` runs); per-feature sections are the model to follow when adding new functionality.
 
