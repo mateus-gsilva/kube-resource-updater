@@ -189,6 +189,31 @@ def cmd_check_prometheus(_args: argparse.Namespace) -> int:
     return 0 if status.startswith("OK") else 1
 
 
+def _warn_if_managed_crs_remain() -> None:
+    """An empty namespace selection prunes nothing, on purpose: a mistyped list or
+    a transient API failure must not wipe every CR in one run. Say so when tool-owned
+    CRs are still in the cluster, so a deselection that was meant to clean up does
+    not look like it worked."""
+    from kubernetes.client.rest import ApiException
+    from src.writeback_webhook import MANAGED_BY_LABEL, MANAGED_BY_VALUE
+    try:
+        items = (client.CustomObjectsApi().list_cluster_custom_object(
+            "kube-resource-updater.io", "v1", "resourceoverrides",
+            label_selector=f"{MANAGED_BY_LABEL}={MANAGED_BY_VALUE}") or {}).get("items") or []
+    except ApiException as exc:
+        _log.debug("[discovery] could not list managed ResourceOverrides: %s", exc)
+        return
+    if not items:
+        return
+    namespaces = {(i.get("metadata") or {}).get("namespace") for i in items}
+    _log.warning(
+        "[discovery] no namespace is selected, but %d managed ResourceOverride(s) remain in %d "
+        "namespace(s). An empty selection prunes nothing (intentional: a mistyped list or an API "
+        "blip must not wipe every CR). If you meant to deselect everything, delete them yourself; "
+        "otherwise check config.includeNamespaces / defaultEnabled and the namespace annotations.",
+        len(items), len(namespaces))
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     cfg = Config.load()
     _log_module.setup(level=cfg.log_level, fmt=cfg.log_format, color=cfg.log_color)
@@ -254,6 +279,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
             _log.info("Opt a Namespace in with:")
             _log.info("  metadata.annotations: kube-resource-updater.enabled: \"true\"")
             _log.info("or list it in config.includeNamespaces.")
+            _warn_if_managed_crs_remain()
             return 0
 
         # 2. List workloads in each opted-in namespace.

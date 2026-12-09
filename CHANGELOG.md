@@ -77,6 +77,12 @@ checks the same policy as admission.
 performs autoRollout restarts; it logs `[rollout] DRY RUN: would restart ...`. Existing
 CRs are still applied at admission (documented).
 
+**Changed — empty selection warns.** When no namespace is selected but tool-owned
+`ResourceOverride`s remain, the sync logs one WARNING (still pruning nothing, which is
+intentional). Removing a namespace from the selection deleting its CRs on the next sync,
+and the empty-selection asymmetry, are now documented in "Namespace selection" and
+`values.yaml`.
+
 **Docs — install from Git.** README section "Install from Git": Argo CD
 (multi-source `Application` with a `$values` file ref), Flux (`GitRepository` +
 `HelmRelease`) and plain `helm install` from a checkout, all pinned to a release

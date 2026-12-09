@@ -126,6 +126,7 @@ Run:
 #   section_rollout_respects_namespace_policy      autoRollout — gated on the shared namespace policy
 #   section_webhook_dry_run_rollout                dryRun — the webhook never restarts workloads
 #   section_webhook_wiring_uses_policy             webhook wiring — the policy reaches the cache, the rollout trigger and admission
+#   section_empty_selection_warning                namespace selection — empty selection warns; removal documented
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -13758,6 +13759,60 @@ def section_webhook_wiring_uses_policy() -> None:
            _admit("apps", None), (1, False))
 
 
+def section_empty_selection_warning() -> None:
+    """An empty namespace selection prunes nothing (intentional) but must say so
+    loudly when managed CRs remain; removing a namespace from the selection is
+    documented as deleting its CRs on the next sync."""
+    _section("namespace selection — empty selection warns; removal semantics documented")
+
+    import argparse as _argparse
+    from kubernetes.client.rest import ApiException
+    import main as _main
+
+    def _sync(items=None, error=None):
+        cfg = _base_config()
+        cfg.writeback_mode = "direct"
+        cfg.prometheus_url = "http://prom:9090"
+        co = MagicMock()
+        if error:
+            co.list_cluster_custom_object.side_effect = error
+        else:
+            co.list_cluster_custom_object.return_value = {"items": items or []}
+        with patch("main.Config") as mcfg, patch("main._log_module.setup"), patch("main.load_config"), \
+             patch("main._log") as mlog, patch("main.list_enabled_namespaces", return_value=[]), \
+             patch("main.client") as mclient:
+            mclient.CustomObjectsApi.return_value = co
+            mcfg.load.return_value = cfg
+            rc = _main.cmd_sync(_argparse.Namespace(mr=None))
+        warns = [c.args[0] % c.args[1:] for c in mlog.warning.call_args_list]
+        return rc, warns, co
+
+    def _cr(ns, name):
+        return {"metadata": {"namespace": ns, "name": name}}
+    rc, warns, co = _sync([_cr("a", "x"), _cr("a", "y"), _cr("b", "z")])
+    _check("[empty] still exits 0 and prunes nothing", (rc, co.delete_namespaced_custom_object.called), (0, False))
+    _check("[empty] one WARNING with the CR and namespace counts",
+           len(warns) == 1 and "3" in warns[0] and "2 namespace" in warns[0], True)
+    _check("[empty] the WARNING says nothing is pruned (intentional)",
+           "prunes nothing" in (warns[0] if warns else ""), True)
+    _check("[empty] the listing is limited to tool-owned CRs",
+           "managed-by=kube-resource-updater" in str(co.list_cluster_custom_object.call_args), True)
+    rc, warns, _co = _sync([])
+    _check("[empty] no managed CRs left: no warning", (rc, warns), (0, []))
+    rc, warns, _co = _sync(error=ApiException(status=404))
+    _check("[empty] listing failure (e.g. no CRD) is not a warning", (rc, warns), (0, []))
+
+    root = os.path.join(os.path.dirname(__file__), "..")
+    ref = open(os.path.join(root, "docs", "reference.md"), encoding="utf-8").read()
+    vals = open(os.path.join(root, "charts", "kube-resource-updater", "values.yaml"), encoding="utf-8").read()
+    _check("[docs] reference: removing a namespace deletes its CRs on the next sync",
+           "Removing a namespace from the selection" in ref, True)
+    _check("[docs] reference: empty selection prunes nothing, on purpose",
+           "empty selection" in ref and "prunes nothing" in ref, True)
+    _check("[docs] values.yaml carries the same warning",
+           "Removing a namespace from the selection" in vals, True)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -14142,6 +14197,7 @@ def main() -> int:
     section_rollout_respects_namespace_policy()
     section_webhook_dry_run_rollout()
     section_webhook_wiring_uses_policy()
+    section_empty_selection_warning()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 

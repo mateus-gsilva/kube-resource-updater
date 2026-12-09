@@ -373,6 +373,13 @@ config:
   ## (`*` = any characters, `?` = one character; no character classes).
   ## Per-namespace annotation overrides keep working for included namespaces.
   ##
+  ## Removing a namespace from the selection (dropped from includeNamespaces, added to
+  ## excludeNamespaces, or annotated `enabled: "false"`) deletes its ResourceOverrides on
+  ## the next sync (direct mode: deleted; gitops mode: file removed, the GitOps engine
+  ## deletes the CRs). Pods keep their resources until restarted, then revert to the
+  ## workload manifest. An EMPTY selection prunes nothing, on purpose, and the sync warns
+  ## when managed CRs remain.
+  ##
   ## @param config.includeNamespaces Namespaces managed without a Namespace annotation (exact names or `*`/`?` globs)
   includeNamespaces: []
   ## @param config.excludeNamespaces Namespaces never managed, even when annotated or included (exact names or globs)
