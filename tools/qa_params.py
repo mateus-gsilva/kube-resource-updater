@@ -14869,11 +14869,11 @@ def section_release_docs_consistency() -> None:
     m = re.search(r"^## Install from Git\n(.*?)(?=^## )", readme, re.S | re.M)
     sec = m.group(1) if m else ""
     tags = set(re.findall(r"v\d+\.\d+\.\d+", sec))
-    _check("[tag] every example pins the same tag, v0.3.0 (0.2.0 has no includeNamespaces)", tags, {"v0.3.0"})
+    _check("[tag] every example pins the same tag, v0.3.1 (0.2.0 has no includeNamespaces)", tags, {"v0.3.1"})
     _check("[tag] the section says the keys need >= 0.3.0", ">= 0.3.0" in sec, True)
 
     cl = open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8").read()
-    unreleased = cl.split("## 0.2.0")[0]
+    unreleased = cl.split("## 0.3.0")[1].split("## 0.2.0")[0]
     _check("[upgrade] the 0.3.0 entry opens with an Upgrade note",
            "Upgrade note" in unreleased[:1500], True)
     _check("[upgrade] names the opt-out (crds.install: false)", "crds.install: false" in unreleased, True)
