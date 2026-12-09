@@ -177,10 +177,23 @@ config:
   ## GitLab Job logs, xterm-light). Set "never" to drop the escape sequences entirely (e.g. when
   ## piping through a non-ANSI-aware aggregator). JSON format already strips ANSI regardless.
   logColor: "auto"
-  ## @param config.cpuPercentile Percentile for CPU request estimation (prometheus source)
-  cpuPercentile: "0.90"
-  ## @param config.memPercentile Percentile for memory request estimation (prometheus source)
-  memPercentile: "0.90"
+  ## Recommendation goal per resource: "savings", "balanced" or "reliability"
+  ## (empty = no preset). A goal sets the request percentile and the per-type
+  ## request margin (cpuRequestMargin / memRequestMargin) of its resource:
+  ##   cpu:    savings p80 +5%   balanced p90 +10%   reliability p95 +20%
+  ##   memory: savings p85 +5%   balanced p90 +10%   reliability p99 +20%
+  ## An explicit cpuPercentile / cpuRequestMargin (or mem*) wins over the goal
+  ## at the same layer; a more specific layer (workload > namespace > helm)
+  ## wins whichever of the two it sets. Limits are not affected.
+  ## Per-workload override: `kube-resource-updater.cpuGoal: "reliability"`.
+  ## @param config.cpuGoal CPU recommendation goal preset (savings | balanced | reliability; empty = none)
+  cpuGoal: ""
+  ## @param config.memGoal Memory recommendation goal preset (savings | balanced | reliability; empty = none)
+  memGoal: ""
+  ## @param config.cpuPercentile Percentile for CPU request estimation (empty = cpuGoal preset, else 0.90)
+  cpuPercentile: ""
+  ## @param config.memPercentile Percentile for memory request estimation (empty = memGoal preset, else 0.90)
+  memPercentile: ""
   ## @param config.cpuRequestWindow Lookback window for CPU request percentile
   cpuRequestWindow: "3d"
   ## @param config.memRequestWindow Lookback window for memory request percentile
@@ -238,6 +251,25 @@ config:
   ## override: `kube-resource-updater.cooldownHours: "24"`.
   ## @param config.cooldownHours Minimum hours between non-OOM changes of one workload (0 = disabled)
   cooldownHours: "0"
+  ## Apply thresholds (a deadband against noisy changes). A workload's
+  ## ResourceOverride changes only when, for at least one container, a CPU
+  ## request/limit moves by at least minCpuChangeM AND minCpuChangePercent,
+  ## or a memory request/limit moves by at least minMemoryChangeMi AND
+  ## minMemoryChangePercent (inclusive). Otherwise every container keeps its
+  ## current values. Always written: the first CR of a workload, a container
+  ## or field added/removed, OOM-driven memory growth. Measured on the value
+  ## the sync wants before maxChangePercent, so a smaller cap still moves in
+  ## capped steps. A resource whose two thresholds are 0 is not gated; all
+  ## four 0 = disabled. Suggested start: 10m / 10% and 64Mi / 10%.
+  ## Per-workload override: `kube-resource-updater.minCpuChangeM: "20"`.
+  ## @param config.minCpuChangeM Minimum CPU change in millicores worth writing (0 = no unit threshold)
+  minCpuChangeM: "0"
+  ## @param config.minCpuChangePercent Minimum CPU change in percent of the current value worth writing (0 = no percent threshold)
+  minCpuChangePercent: "0"
+  ## @param config.minMemoryChangeMi Minimum memory change in MiB worth writing (0 = no unit threshold)
+  minMemoryChangeMi: "0"
+  ## @param config.minMemoryChangePercent Minimum memory change in percent of the current value worth writing (0 = no percent threshold)
+  minMemoryChangePercent: "0"
 
   ## OOM-aware. Detects `OOMKilled` events on opted-in
   ## workloads at sync time (slow-path only — 's webhook

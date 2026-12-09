@@ -10,7 +10,9 @@ reference: [docs/reference.md](docs/reference.md).
 
 ## Confirmed bugs
 
-None open.
+| | Item |
+|---|---|
+| 🟢 | **`max*` ceilings are not re-applied after growOnly / cooldown / sample-quality holds.** Step 5 of the payload builder (`_enforce_floors`) only raises values to the `min*` floors; a value carried over from the live CR (growOnly keeping an old limit, a cooldown or health hold preserving the CR) stays above a `max*` ceiling lowered since. Repro: live `limits.cpu: 400m`, `maxCpuLimitM: 300`, `growOnly: true` → `400m` is written. The apply-threshold hold path already clamps to ceilings; the general step 5 should too. |
 
 ## Known gaps (0.x series)
 

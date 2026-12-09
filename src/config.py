@@ -80,6 +80,47 @@ def _int_bound(val, default: int = 0, *, field: str = "") -> int:
     return int(val)
 
 
+# Recommendation goal presets: (request percentile, request margin) per
+# resource. "balanced" equals the built-in defaults, so choosing it is a
+# no-op. CPU is compressible (a short peak above the request is throttled,
+# not killed), so "savings" can sit lower than memory's; memory is not, so
+# "reliability" goes to p99. Limits are untouched — they come from
+# max_over_time, the limit margins and the OOM path.
+GOAL_PRESETS: dict[str, dict[str, tuple[float, float]]] = {
+    "cpu": {"savings": (0.80, 0.05), "balanced": (0.90, 0.10), "reliability": (0.95, 0.20)},
+    "mem": {"savings": (0.85, 0.05), "balanced": (0.90, 0.10), "reliability": (0.99, 0.20)},
+}
+GOALS: tuple[str, ...] = ("savings", "balanced", "reliability")
+
+
+def _goal(val) -> str:
+    """Normalise a goal value: trimmed, lower-case, "" when unset."""
+    if val is None:
+        return ""
+    return str(val).strip().lower()
+
+
+def _float_or(val, default: float) -> float:
+    """float(val); an absent key or empty string means `default`."""
+    if val is None or val == "":
+        return default
+    return float(val)
+
+
+def _apply_goal(goal: str, resource: str, percentile: "float | None",
+                margin: "float | None", default_percentile: float) -> "tuple[float, float | None]":
+    """Fill the percentile / request margin a goal implies when not set explicitly.
+
+    An explicit value (not None) always wins over the goal; an unknown goal
+    is left for `Config.validate` to reject and changes nothing here.
+    """
+    preset = GOAL_PRESETS[resource].get(goal)
+    if preset is None:
+        return (default_percentile if percentile is None else percentile), margin
+    return (preset[0] if percentile is None else percentile,
+            preset[1] if margin is None else margin)
+
+
 @dataclass
 class ResourceConfig:
     """Parameters for resource recommendations (Prometheus source) and global bounds.
@@ -158,6 +199,25 @@ class ResourceConfig:
     # Minimum hours between two non-OOM changes of one workload's CR,
     # measured from the CR's `last-changed` annotation. 0 disables.
     cooldown_hours: float = 0.0
+    # Recommendation goal per resource ("" | savings | balanced |
+    # reliability). Resolved into the percentile / request margin at load
+    # time (see GOAL_PRESETS); kept here for logging and validation.
+    cpu_goal: str = ""
+    mem_goal: str = ""
+    # Apply thresholds — a deadband. A workload's CR changes only when some
+    # container's CPU change is >= BOTH min_cpu_change_m AND
+    # min_cpu_change_percent, or its memory change is >= BOTH memory
+    # thresholds. All 0 = disabled; a resource whose two thresholds are 0 is
+    # not gated.
+    min_cpu_change_m: int = 0
+    min_cpu_change_percent: float = 0.0
+    min_memory_change_mi: int = 0
+    min_memory_change_percent: float = 0.0
+
+    @property
+    def apply_thresholds_enabled(self) -> bool:
+        return bool(self.min_cpu_change_m or self.min_cpu_change_percent
+                    or self.min_memory_change_mi or self.min_memory_change_percent)
 
     @property
     def effective_cpu_request_margin(self) -> float:
@@ -188,16 +248,26 @@ class ResourceConfig:
 
     @classmethod
     def from_dict(cls, d: dict) -> "ResourceConfig":
+        cpu_goal = _goal(d.get("cpuGoal"))
+        mem_goal = _goal(d.get("memGoal"))
+        cpu_raw = d.get("cpuPercentile")
+        mem_raw = d.get("memPercentile")
+        cpu_percentile, cpu_request_margin = _apply_goal(
+            cpu_goal, "cpu", None if cpu_raw in (None, "") else float(cpu_raw),
+            _opt_float(d.get("cpuRequestMargin")), 0.90)
+        mem_percentile, mem_request_margin = _apply_goal(
+            mem_goal, "mem", None if mem_raw in (None, "") else float(mem_raw),
+            _opt_float(d.get("memRequestMargin")), 0.90)
         return cls(
-            cpu_percentile=float(d.get("cpuPercentile", "0.90")),
-            mem_percentile=float(d.get("memPercentile", "0.90")),
+            cpu_percentile=cpu_percentile,
+            mem_percentile=mem_percentile,
             cpu_request_window=str(d.get("cpuRequestWindow", "3d")),
             mem_request_window=str(d.get("memRequestWindow", "8d")),
             cpu_limit_window=str(d.get("cpuLimitWindow", "7d")),
             mem_limit_window=str(d.get("memLimitWindow", "7d")),
-            margin_fraction=float(d.get("marginFraction", "0.10")),
-            cpu_request_margin=_opt_float(d.get("cpuRequestMargin")),
-            mem_request_margin=_opt_float(d.get("memRequestMargin")),
+            margin_fraction=_float_or(d.get("marginFraction"), 0.10),
+            cpu_request_margin=cpu_request_margin,
+            mem_request_margin=mem_request_margin,
             cpu_limit_margin=_opt_float(d.get("cpuLimitMargin")),
             mem_limit_margin=_opt_float(d.get("memLimitMargin")),
             round_values=_bool(d.get("roundValues", False)),
@@ -230,20 +300,38 @@ class ResourceConfig:
             emit_cpu_limits=_bool(d.get("emitCpuLimits", True), default=True),
             max_change_percent=float(d.get("maxChangePercent", 0) or 0),
             cooldown_hours=float(d.get("cooldownHours", 0) or 0),
+            cpu_goal=cpu_goal,
+            mem_goal=mem_goal,
+            min_cpu_change_m=_int_bound(d.get("minCpuChangeM", 0) or 0, field="minCpuChangeM"),
+            min_cpu_change_percent=float(d.get("minCpuChangePercent", 0) or 0),
+            min_memory_change_mi=_int_bound(
+                d.get("minMemoryChangeMi", 0) or 0, field="minMemoryChangeMi"),
+            min_memory_change_percent=float(d.get("minMemoryChangePercent", 0) or 0),
         )
 
     @classmethod
     def from_env(cls) -> "ResourceConfig":
+        env = os.environ
+        cpu_goal = _goal(env.get("CPU_GOAL"))
+        mem_goal = _goal(env.get("MEM_GOAL"))
+        cpu_percentile, cpu_request_margin = _apply_goal(
+            cpu_goal, "cpu",
+            float(env["CPU_PERCENTILE"]) if env.get("CPU_PERCENTILE") else None,
+            float(env["CPU_REQUEST_MARGIN"]) if env.get("CPU_REQUEST_MARGIN") else None, 0.90)
+        mem_percentile, mem_request_margin = _apply_goal(
+            mem_goal, "mem",
+            float(env["MEM_PERCENTILE"]) if env.get("MEM_PERCENTILE") else None,
+            float(env["MEM_REQUEST_MARGIN"]) if env.get("MEM_REQUEST_MARGIN") else None, 0.90)
         return cls(
-            cpu_percentile=float(os.environ.get("CPU_PERCENTILE", "0.90")),
-            mem_percentile=float(os.environ.get("MEM_PERCENTILE", "0.90")),
+            cpu_percentile=cpu_percentile,
+            mem_percentile=mem_percentile,
             cpu_request_window=os.environ.get("CPU_REQUEST_WINDOW", "3d"),
             mem_request_window=os.environ.get("MEM_REQUEST_WINDOW", "8d"),
             cpu_limit_window=os.environ.get("CPU_LIMIT_WINDOW", "7d"),
             mem_limit_window=os.environ.get("MEM_LIMIT_WINDOW", "7d"),
             margin_fraction=float(os.environ.get("MARGIN_FRACTION", "0.10")),
-            cpu_request_margin=float(os.environ["CPU_REQUEST_MARGIN"]) if os.environ.get("CPU_REQUEST_MARGIN") else None,
-            mem_request_margin=float(os.environ["MEM_REQUEST_MARGIN"]) if os.environ.get("MEM_REQUEST_MARGIN") else None,
+            cpu_request_margin=cpu_request_margin,
+            mem_request_margin=mem_request_margin,
             cpu_limit_margin=float(os.environ["CPU_LIMIT_MARGIN"]) if os.environ.get("CPU_LIMIT_MARGIN") else None,
             mem_limit_margin=float(os.environ["MEM_LIMIT_MARGIN"]) if os.environ.get("MEM_LIMIT_MARGIN") else None,
             round_values=os.environ.get("ROUND_VALUES", "false").lower() in ("1", "true", "yes"),
@@ -268,6 +356,12 @@ class ResourceConfig:
             emit_cpu_limits=os.environ.get("EMIT_CPU_LIMITS", "true").lower() in ("1", "true", "yes"),
             max_change_percent=float(os.environ.get("MAX_CHANGE_PERCENT", "0") or 0),
             cooldown_hours=float(os.environ.get("COOLDOWN_HOURS", "0") or 0),
+            cpu_goal=cpu_goal,
+            mem_goal=mem_goal,
+            min_cpu_change_m=int(env.get("MIN_CPU_CHANGE_M", "0") or 0),
+            min_cpu_change_percent=float(env.get("MIN_CPU_CHANGE_PERCENT", "0") or 0),
+            min_memory_change_mi=int(env.get("MIN_MEMORY_CHANGE_MI", "0") or 0),
+            min_memory_change_percent=float(env.get("MIN_MEMORY_CHANGE_PERCENT", "0") or 0),
         )
 
 
@@ -481,6 +575,26 @@ class Config:
                 f"config.cooldownHours = {rc.cooldown_hours} is negative — "
                 f"use 0 to disable the cooldown"
             )
+
+        for attr, label in [
+            ("min_cpu_change_m",          "config.minCpuChangeM"),
+            ("min_cpu_change_percent",    "config.minCpuChangePercent"),
+            ("min_memory_change_mi",      "config.minMemoryChangeMi"),
+            ("min_memory_change_percent", "config.minMemoryChangePercent"),
+        ]:
+            if getattr(rc, attr) < 0:
+                errors.append(
+                    f"{label} = {getattr(rc, attr)} is negative — use 0 to disable "
+                    f"this apply threshold"
+                )
+
+        for attr, label in [("cpu_goal", "config.cpuGoal"), ("mem_goal", "config.memGoal")]:
+            goal = getattr(rc, attr)
+            if goal and goal not in GOALS:
+                errors.append(
+                    f"{label} = {goal!r} is not a valid goal. Allowed values: "
+                    f"{', '.join(GOALS)} (or empty for no preset)."
+                )
 
         # Per-type margins (optional fields; None = inherit marginFraction).
         for attr, label in [

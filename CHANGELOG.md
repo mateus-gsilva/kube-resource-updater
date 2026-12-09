@@ -4,6 +4,35 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## Unreleased
+
+**Added — apply thresholds (`config.minCpuChangeM`, `minCpuChangePercent`,
+`minMemoryChangeMi`, `minMemoryChangePercent`).** A deadband against noisy
+MRs: a workload's `ResourceOverride` changes only when, for at least one
+container, a CPU request/limit moves by at least the unit **and** the percent
+threshold, or a memory request/limit does (inclusive, either direction);
+otherwise every container keeps its live values. Always written: a workload's
+first CR, a container or field added or removed, OOM-driven memory growth.
+Measured on the value the sync wants before `maxChangePercent`, so a cap
+smaller than the threshold still converges in capped steps. Kept values still
+pass the sticky OOM floor, the `max*` ceilings and the `min*` floors. All `0`
+by default (disabled); per-namespace / per-workload annotations, where a
+negative or non-numeric value is ignored with a warning.
+
+**Added — goal presets (`config.cpuGoal`, `config.memGoal`).** `savings`,
+`balanced` or `reliability` set a resource's request percentile and request
+margin (CPU p80/+5%, p90/+10%, p95/+20%; memory p85/+5%, p90/+10%,
+p99/+20%; `balanced` equals the defaults). An explicit percentile / request
+margin wins over the goal at the same layer; a more specific layer wins
+whichever it sets. Unknown goals fail startup (and the chart schema) and are
+ignored with a warning in annotations.
+
+**Changed — the chart renders `config.cpuPercentile` / `memPercentile` as
+`""`.** Empty means "the goal's value, else `0.90`" — the effective default is
+unchanged; values files that set a percentile keep it.
+
+---
+
 ## 0.2.0 — Direct write-back and change guardrails (2026-10-15)
 
 **Added — `config.writebackMode: direct`.** The sync can server-side apply the

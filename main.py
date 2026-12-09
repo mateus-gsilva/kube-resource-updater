@@ -145,6 +145,8 @@ def _log_effective_overrides(rec: WorkloadRecommendation, eff: Config, base: Con
     rc, brc = eff.resource, base.resource
     parts: list[str] = []
     for name, val, dval, fmt in [
+        ("cpuGoal",          rc.cpu_goal,                 brc.cpu_goal,                str),
+        ("memGoal",          rc.mem_goal,                 brc.mem_goal,                str),
         ("cpuPercentile",    rc.cpu_percentile,           brc.cpu_percentile,          lambda v: f"{round(v*100)}%"),
         ("memPercentile",    rc.mem_percentile,           brc.mem_percentile,          lambda v: f"{round(v*100)}%"),
         ("cpuRequestWindow", rc.cpu_request_window,       brc.cpu_request_window,      str),

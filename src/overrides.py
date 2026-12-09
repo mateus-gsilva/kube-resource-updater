@@ -33,7 +33,7 @@ import logging
 from typing import Any
 from collections.abc import Mapping
 
-from src.config import Config
+from src.config import GOAL_PRESETS, GOALS, Config
 
 _log = logging.getLogger(__name__)
 
@@ -143,6 +143,52 @@ def _parse_str(s: str) -> str:
     return s
 
 
+def _parse_nonneg_int(s: str) -> int:
+    v = int(s)
+    if v < 0:
+        raise ValueError(f"must be >= 0 (0 disables), got {v}")
+    return v
+
+
+def _parse_nonneg_float(s: str) -> float:
+    v = float(s)
+    if v < 0:
+        raise ValueError(f"must be >= 0 (0 disables), got {v}")
+    return v
+
+
+def _parse_goal(s: str) -> str:
+    v = (s or "").strip().lower()
+    if v not in GOALS:
+        raise ValueError(f"expected one of {', '.join(GOALS)}, got {s!r}")
+    return v
+
+
+# Goal key → (preset table, percentile key, request-margin key) it expands to.
+_GOAL_KEYS: dict[str, tuple[str, str, str]] = {
+    "cpuGoal": ("cpu", "cpuPercentile", "cpuRequestMargin"),
+    "memGoal": ("mem", "memPercentile", "memRequestMargin"),
+}
+
+
+def _expand_goals(layer: Mapping[str, Any]) -> dict[str, Any]:
+    """Turn a layer's goal into the percentile / request margin it implies.
+
+    Runs per layer BEFORE the layers are merged, so an explicit value at the
+    same layer wins over the goal (`setdefault`), and a more specific layer
+    wins over a less specific one whichever of the two it sets.
+    """
+    out = dict(layer)
+    for goal_key, (table, pct_key, margin_key) in _GOAL_KEYS.items():
+        goal = layer.get(goal_key)
+        if not goal:
+            continue
+        percentile, margin = GOAL_PRESETS[table][goal]
+        out.setdefault(pct_key, percentile)
+        out.setdefault(margin_key, margin)
+    return out
+
+
 # (target, field, parser) per camelCase key. "target" is the dataclass that
 # owns the attribute; "field" is its Python attribute name (snake_case).
 _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
@@ -201,6 +247,16 @@ _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
     "maxChangePercent":      ("resource", "max_change_percent",      _parse_float),
     # Hours between non-OOM changes of one workload's CR (0 = off).
     "cooldownHours":         ("resource", "cooldown_hours",          _parse_float),
+    # Recommendation goal presets (savings | balanced | reliability). The
+    # resolver expands each into the percentile / request margin it implies
+    # (see `_expand_goals`); the field itself is kept for logging.
+    "cpuGoal":               ("resource", "cpu_goal",                _parse_goal),
+    "memGoal":               ("resource", "mem_goal",                _parse_goal),
+    # Apply thresholds (deadband). Negative values are rejected per key.
+    "minCpuChangeM":         ("resource", "min_cpu_change_m",        _parse_nonneg_int),
+    "minCpuChangePercent":   ("resource", "min_cpu_change_percent",  _parse_nonneg_float),
+    "minMemoryChangeMi":     ("resource", "min_memory_change_mi",    _parse_nonneg_int),
+    "minMemoryChangePercent": ("resource", "min_memory_change_percent", _parse_nonneg_float),
 }
 
 # Public set of key names callers can introspect (e.g. for a `--list-keys`
@@ -628,4 +684,4 @@ def resolve_for_workload(
         scope="workload",
         source=f"{namespace_name}/{workload_name}" if workload_name else "workload",
     )
-    return apply(base, merge(ns_overrides, wl_overrides))
+    return apply(base, merge(_expand_goals(ns_overrides), _expand_goals(wl_overrides)))

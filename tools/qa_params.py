@@ -114,6 +114,8 @@ Run:
 #   section_restart_query_retry                   restart-count query — retry once, distinguish query-error from no-series
 #   section_direct_delete_paths                   direct mode — every delete re-checks managed-by on the object
 #   section_gitops_unreadable_live_state          gitops — unreadable live CRs leave that namespace's file untouched
+#   section_apply_thresholds                      Apply thresholds — unit AND percent deadband per resource
+#   section_goal_presets                          Goal presets — cpuGoal / memGoal precedence
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
 from __future__ import annotations
@@ -12836,6 +12838,352 @@ def section_gitops_unreadable_live_state() -> None:
            "overrides/ns-gone.resource-override.yaml" in removed, True)
 
 
+def section_apply_thresholds() -> None:
+    """Apply thresholds — a deadband that keeps small moves out of the CR.
+
+    A workload's recommendation is written only when at least one container
+    has a CPU change passing BOTH `minCpuChangeM` AND `minCpuChangePercent`,
+    or a memory change passing BOTH `minMemoryChangeMi` AND
+    `minMemoryChangePercent` (each compared with ">="). Otherwise every
+    container keeps its live-CR values. Exempt: no live CR yet, structural
+    changes (a container or field added/removed), OOM-driven memory growth.
+    The comparison uses the pre-`maxChangePercent` target, so a cap smaller
+    than the threshold still lets the capped step through (no deadlock).
+    Held values still pass floors/ceilings — hard invariants always win.
+    """
+    _section("Apply thresholds — unit AND percent deadband per resource")
+
+    import unittest as _ut
+    from types import SimpleNamespace
+    from src.config import ResourceConfig as _RC
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback_webhook import OomEvent, _build_containers_payload
+
+    P = "kube-resource-updater."
+    M = 1024 * 1024
+
+    # ── Defaults, ConfigMap, env, hierarchy, validation ────────────────
+    rc0 = _RC()
+    _check("[default] all four thresholds 0 (disabled, current behaviour)",
+           (rc0.min_cpu_change_m, rc0.min_cpu_change_percent,
+            rc0.min_memory_change_mi, rc0.min_memory_change_percent), (0, 0.0, 0, 0.0))
+    rc1 = _RC.from_dict({"minCpuChangeM": "10", "minCpuChangePercent": "10",
+                         "minMemoryChangeMi": "64", "minMemoryChangePercent": "10"})
+    _check("[config] thresholds parsed from the ConfigMap",
+           (rc1.min_cpu_change_m, rc1.min_cpu_change_percent,
+            rc1.min_memory_change_mi, rc1.min_memory_change_percent), (10, 10.0, 64, 10.0))
+    with patch.dict(os.environ, {"MIN_CPU_CHANGE_M": "20", "MIN_CPU_CHANGE_PERCENT": "15",
+                                 "MIN_MEMORY_CHANGE_MI": "128",
+                                 "MIN_MEMORY_CHANGE_PERCENT": "5"}):
+        rc2 = _RC.from_env()
+    _check("[env] thresholds parsed from env",
+           (rc2.min_cpu_change_m, rc2.min_cpu_change_percent,
+            rc2.min_memory_change_mi, rc2.min_memory_change_percent), (20, 15.0, 128, 5.0))
+    eff = resolve_for_workload(
+        _base_config(),
+        {P + "minCpuChangeM": "50", P + "minMemoryChangePercent": "20"},
+        {P + "minCpuChangeM": "5"},
+    ).resource
+    _check("[hier] workload annotation beats namespace (minCpuChangeM)", eff.min_cpu_change_m, 5)
+    _check("[hier] namespace annotation applies when the workload is silent",
+           eff.min_memory_change_percent, 20.0)
+
+    tc = _ut.TestCase()
+    with tc.assertLogs("src.overrides", "WARNING") as cm:
+        eff = resolve_for_workload(_base_config(), {}, {
+            P + "minCpuChangeM": "10m",            # unit suffix: not an integer
+            P + "minMemoryChangeMi": "-64",        # negative
+            P + "minCpuChangePercent": "ten",      # not a number
+            P + "minMemoryChangePercent": "-1",    # negative
+        }).resource
+    _check("[parse-error] '10m' for minCpuChangeM ignored (stays 0)", eff.min_cpu_change_m, 0)
+    _check("[parse-error] negative minMemoryChangeMi ignored", eff.min_memory_change_mi, 0)
+    _check("[parse-error] non-numeric minCpuChangePercent ignored", eff.min_cpu_change_percent, 0.0)
+    _check("[parse-error] negative minMemoryChangePercent ignored",
+           eff.min_memory_change_percent, 0.0)
+    _check("[parse-error] each malformed annotation logs a warning",
+           sum(1 for m in cm.output if "minCpuChange" in m or "minMemoryChange" in m), 4)
+    for attr, label in (("min_cpu_change_m", "minCpuChangeM"),
+                        ("min_cpu_change_percent", "minCpuChangePercent"),
+                        ("min_memory_change_mi", "minMemoryChangeMi"),
+                        ("min_memory_change_percent", "minMemoryChangePercent")):
+        bad = _base_config()
+        setattr(bad.resource, attr, -1)
+        try:
+            bad.validate()
+            rejected = False
+        except SystemExit:
+            rejected = True
+        _check(f"[validate] negative {label} rejected at startup", rejected, True)
+
+    # ── Through the payload builder ────────────────────────────────────
+    cfg = _base_config()
+    cfg.prometheus_url = "http://prom:9090"
+
+    def _set(cpu_m=0, cpu_pct=0.0, mem_mi=0, mem_pct=0.0, max_change=0.0):
+        cfg.resource.min_cpu_change_m = cpu_m
+        cfg.resource.min_cpu_change_percent = cpu_pct
+        cfg.resource.min_memory_change_mi = mem_mi
+        cfg.resource.min_memory_change_percent = mem_pct
+        cfg.resource.max_change_percent = max_change
+
+    def _prom(cpu_req, mem_req_mi, cpu_lim, mem_lim_mi):
+        return SimpleNamespace(cpu_request_m=cpu_req, memory_request_bytes=mem_req_mi * M,
+                               cpu_limit_m=cpu_lim, memory_limit_bytes=mem_lim_mi * M)
+
+    def _live(**containers):
+        return {"containers": {n: {"requests": dict(r[0]), "limits": dict(r[1])}
+                               for n, r in containers.items()}}
+
+    def _build(prom_by_container, state=None, events=None):
+        names = list(prom_by_container)
+        rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                    containers=[_CRec(container_name=n) for n in names])
+
+        def _q(c, *_a, **_k):
+            return prom_by_container[c.container_name]
+        with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", side_effect=_q):
+            payload, _a, _h = _build_containers_payload(
+                rec, cfg, oom_state=state, oom_events=events or {},
+                oom_eligible=True, health_gate_enabled=False,
+            )
+        return {p["name"]: p for p in payload}
+
+    cur = ({"cpu": "100m", "memory": "1Gi"}, {"cpu": "400m", "memory": "2Gi"})
+    live = _live(app=cur)
+    _set(cpu_m=10, cpu_pct=10, mem_mi=64, mem_pct=10)
+
+    out = _build({"app": _prom(110, 1024, 400, 2048)}, state=live)
+    _check("[boundary] cpu +10m / +10% exactly at both thresholds → written",
+           out["app"]["requests"]["cpu"], "110m")
+    out = _build({"app": _prom(109, 1024, 400, 2048)}, state=live)
+    _check("[boundary] cpu +9m / +9% just under → live values kept",
+           out["app"]["requests"]["cpu"], "100m")
+    out = _build({"app": _prom(90, 1024, 400, 2048)}, state=live)
+    _check("[boundary] a decrease is measured the same way (-10m / -10% → written)",
+           out["app"]["requests"]["cpu"], "90m")
+
+    big = _live(app=({"cpu": "1000m", "memory": "1Gi"}, {"cpu": "4000m", "memory": "2Gi"}))
+    out = _build({"app": _prom(1050, 1024, 4000, 2048)}, state=big)
+    _check("[unit-pass/percent-fail] +50m passes 10m but +5% fails 10% → held",
+           out["app"]["requests"]["cpu"], "1000m")
+    small = _live(app=({"cpu": "20m", "memory": "1Gi"}, {"cpu": "400m", "memory": "2Gi"}))
+    out = _build({"app": _prom(25, 1024, 400, 2048)}, state=small)
+    _check("[percent-pass/unit-fail] +25% passes 10% but +5m fails 10m → held",
+           out["app"]["requests"]["cpu"], "20m")
+
+    out = _build({"app": _prom(103, 1280, 400, 2048)}, state=live)
+    _check("[memory-only] memory +256Mi / +25% passes → memory written",
+           out["app"]["requests"]["memory"], "1280Mi")
+    _check("[memory-only] the whole container is written (small cpu move rides along)",
+           out["app"]["requests"]["cpu"], "103m")
+    out = _build({"app": _prom(100, 1074, 400, 2048)}, state=live)
+    _check("[memory] +50Mi (under 64Mi) held", out["app"]["requests"]["memory"], "1Gi")
+    out = _build({"app": _prom(100, 1024, 400, 2560)}, state=live)
+    _check("[limits] a limit change counts too (memory limit +512Mi / +25%)",
+           out["app"]["limits"]["memory"], "2560Mi")
+
+    two = _live(app=cur, side=({"cpu": "100m", "memory": "256Mi"},
+                               {"cpu": "200m", "memory": "512Mi"}))
+    out = _build({"app": _prom(200, 1024, 400, 2048), "side": _prom(102, 256, 200, 512)},
+                 state=two)
+    _check("[workload] one container passing writes the workload — passing container",
+           out["app"]["requests"]["cpu"], "200m")
+    _check("[workload] one container passing writes the workload — sibling's small move too",
+           out["side"]["requests"]["cpu"], "102m")
+    out = _build({"app": _prom(101, 1024, 400, 2048), "side": _prom(102, 256, 200, 512)},
+                 state=two)
+    _check("[workload] no container passing → every container keeps live values",
+           (out["app"]["requests"]["cpu"], out["side"]["requests"]["cpu"]), ("100m", "100m"))
+
+    _set(cpu_m=10, cpu_pct=10)  # memory thresholds 0 → memory not gated
+    out = _build({"app": _prom(101, 1030, 400, 2048)}, state=live)
+    _check("[ungated] a resource with both thresholds 0 is not gated (tiny memory move written)",
+           out["app"]["requests"]["memory"], "1030Mi")
+    _set(cpu_m=10, cpu_pct=10, mem_mi=64, mem_pct=10)
+
+    out = _build({"app": _prom(101, 1024, 400, 2048)}, state=None)
+    _check("[no-cr] first sync (no live CR) is always written",
+           out["app"]["requests"]["cpu"], "101m")
+    out = _build({"app": _prom(101, 1024, 400, 2048), "new": _prom(50, 64, 100, 128)},
+                 state=live)
+    _check("[structural] a container new to the CR forces the write",
+           ("new" in out, out["app"]["requests"]["cpu"]), (True, "101m"))
+    cfg.resource.emit_cpu_limits = False
+    out = _build({"app": _prom(101, 1024, 400, 2048)}, state=live)
+    _check("[structural] a removed field (emitCpuLimits=false drops limits.cpu) is written",
+           ("cpu" in out["app"].get("limits", {}), out["app"]["requests"]["cpu"]),
+           (False, "101m"))
+    cfg.resource.emit_cpu_limits = True
+
+    # OOM: trap 2Gi × 1.5 = 3Gi; cpu move alone would be held.
+    ev = OomEvent(namespace="ns", workload_name="api", container="app",
+                  finished_at="2026-12-01T00:00:00Z", trap_limit_bytes=2048 * M)
+    out = _build({"app": _prom(101, 1024, 400, 2048)}, state=live, events={"app": ev})
+    _check("[oom] a fresh OOM bump is never held by the deadband",
+           out["app"]["limits"]["memory"], "3Gi")
+
+    # Ceilings still win on held values: a new 395m ceiling moves the limit
+    # only 5m / 1.25% (under the thresholds) — the workload is held, yet the
+    # kept live limit is still clamped to the ceiling.
+    cfg.resource.max_cpu_limit_m = 395
+    out = _build({"app": _prom(101, 1024, 400, 2048)}, state=live)
+    _check("[ceiling] held values still clamped by maxCpuLimitM (hard invariant)",
+           (out["app"]["requests"]["cpu"], out["app"]["limits"]["cpu"]), ("100m", "395m"))
+    # A ceiling change that itself reaches the thresholds is written.
+    cfg.resource.max_cpu_limit_m = 300
+    out = _build({"app": _prom(101, 1024, 400, 2048)}, state=live)
+    _check("[ceiling] a ceiling-driven move past the thresholds is written",
+           (out["app"]["requests"]["cpu"], out["app"]["limits"]["cpu"]), ("101m", "300m"))
+    cfg.resource.max_cpu_limit_m = 0
+
+    # maxChangePercent smaller than the threshold must not deadlock.
+    _set(cpu_m=10, cpu_pct=10, mem_mi=64, mem_pct=10, max_change=5)
+    out = _build({"app": _prom(150, 1024, 400, 2048)}, state=live)
+    _check("[max-change] target +50% passes; written step is the capped +5%",
+           out["app"]["requests"]["cpu"], "105m")
+    out = _build({"app": _prom(108, 1024, 400, 2048)}, state=live)
+    _check("[max-change] target under the threshold stays held even with a cap set",
+           out["app"]["requests"]["cpu"], "100m")
+    _set()
+
+    # Disabled (all 0) → byte-for-byte the pre-feature result.
+    out = _build({"app": _prom(101, 1024, 400, 2048)}, state=live)
+    _check("[disabled] thresholds 0 → a 1m move is written as before",
+           out["app"]["requests"]["cpu"], "101m")
+
+
+def section_goal_presets() -> None:
+    """`cpuGoal` / `memGoal` — savings | balanced | reliability presets.
+
+    A goal sets the request percentile and the per-type request margin of
+    its resource. Explicit `<res>Percentile` / `<res>RequestMargin` win over
+    the goal at the same layer; a more specific layer (workload > namespace >
+    helm) wins over a less specific one whether it sets a goal or an explicit
+    value. `marginFraction` stays the fallback for whatever neither sets.
+    """
+    _section("Goal presets — cpuGoal / memGoal precedence")
+
+    import unittest as _ut
+    from src.config import GOAL_PRESETS, ResourceConfig as _RC
+
+    P = "kube-resource-updater."
+    _check("[presets] cpu table",
+           GOAL_PRESETS["cpu"],
+           {"savings": (0.80, 0.05), "balanced": (0.90, 0.10), "reliability": (0.95, 0.20)})
+    _check("[presets] memory table",
+           GOAL_PRESETS["mem"],
+           {"savings": (0.85, 0.05), "balanced": (0.90, 0.10), "reliability": (0.99, 0.20)})
+    rc = _RC()
+    _check("[default] no goal; percentile/margins unchanged",
+           (rc.cpu_goal, rc.mem_goal, rc.cpu_percentile, rc.effective_cpu_request_margin),
+           ("", "", 0.90, 0.10))
+    b = _RC.from_dict({"cpuGoal": "balanced", "memGoal": "balanced"})
+    _check("[balanced] equals the built-in defaults (switching to it is a no-op)",
+           (b.cpu_percentile, b.effective_cpu_request_margin,
+            b.mem_percentile, b.effective_mem_request_margin), (0.90, 0.10, 0.90, 0.10))
+
+    r = _RC.from_dict({"cpuGoal": "reliability", "memGoal": "savings"})
+    _check("[helm] cpuGoal=reliability → cpu p95 / +20%",
+           (r.cpu_percentile, r.effective_cpu_request_margin), (0.95, 0.20))
+    _check("[helm] memGoal=savings → mem p85 / +5%",
+           (r.mem_percentile, r.effective_mem_request_margin), (0.85, 0.05))
+    _check("[helm] goal does not touch limit margins (marginFraction fallback)",
+           (r.effective_cpu_limit_margin, r.effective_mem_limit_margin), (0.10, 0.10))
+    _check("[helm] goal value is case-insensitive",
+           _RC.from_dict({"cpuGoal": " Reliability "}).cpu_goal, "reliability")
+    e = _RC.from_dict({"cpuGoal": "reliability", "cpuPercentile": "0.85",
+                       "cpuRequestMargin": "0.0"})
+    _check("[helm] explicit cpuPercentile beats the goal at the same layer", e.cpu_percentile, 0.85)
+    _check("[helm] explicit cpuRequestMargin (even 0) beats the goal",
+           e.effective_cpu_request_margin, 0.0)
+    _check("[helm] empty cpuPercentile means unset (goal applies)",
+           _RC.from_dict({"cpuGoal": "savings", "cpuPercentile": ""}).cpu_percentile, 0.80)
+    _check("[helm] empty cpuPercentile without a goal → built-in 0.90",
+           _RC.from_dict({"cpuPercentile": ""}).cpu_percentile, 0.90)
+    _check("[helm] goal beats marginFraction for the request margin",
+           _RC.from_dict({"cpuGoal": "savings", "marginFraction": "0.30"})
+           .effective_cpu_request_margin, 0.05)
+    with patch.dict(os.environ, {"CPU_GOAL": "reliability", "MEM_GOAL": "savings"}):
+        envr = _RC.from_env()
+    _check("[env] CPU_GOAL / MEM_GOAL apply the presets",
+           (envr.cpu_percentile, envr.mem_percentile), (0.95, 0.85))
+    with patch.dict(os.environ, {"CPU_GOAL": "reliability", "CPU_PERCENTILE": "0.70"}):
+        envr = _RC.from_env()
+    _check("[env] explicit CPU_PERCENTILE beats CPU_GOAL", envr.cpu_percentile, 0.70)
+
+    # ── Annotation layers ──────────────────────────────────────────────
+    base = _base_config()
+    eff = resolve_for_workload(base, {}, {P + "cpuGoal": "reliability"}).resource
+    _check("[wl] workload cpuGoal → percentile + request margin",
+           (eff.cpu_percentile, eff.effective_cpu_request_margin, eff.cpu_goal),
+           (0.95, 0.20, "reliability"))
+    eff = resolve_for_workload(base, {}, {P + "cpuGoal": "reliability",
+                                          P + "cpuPercentile": "0.99"}).resource
+    _check("[wl] explicit percentile beats the goal on the same workload",
+           (eff.cpu_percentile, eff.effective_cpu_request_margin), (0.99, 0.20))
+    eff = resolve_for_workload(base, {P + "cpuPercentile": "0.70"},
+                               {P + "cpuGoal": "savings"}).resource
+    _check("[layers] workload goal beats a namespace explicit percentile",
+           eff.cpu_percentile, 0.80)
+    eff = resolve_for_workload(base, {P + "cpuGoal": "reliability"},
+                               {P + "cpuPercentile": "0.85"}).resource
+    _check("[layers] workload explicit percentile beats a namespace goal (margin from the goal)",
+           (eff.cpu_percentile, eff.effective_cpu_request_margin), (0.85, 0.20))
+    helm_explicit = _base_config()
+    helm_explicit.resource = _RC.from_dict({"cpuPercentile": "0.70"})
+    eff = resolve_for_workload(helm_explicit, {P + "cpuGoal": "reliability"}, {}).resource
+    _check("[layers] namespace goal beats a helm explicit percentile", eff.cpu_percentile, 0.95)
+    helm_goal = _base_config()
+    helm_goal.resource = _RC.from_dict({"memGoal": "reliability"})
+    eff = resolve_for_workload(helm_goal, {P + "memPercentile": "0.80"}, {}).resource
+    _check("[layers] namespace explicit percentile beats a helm goal; helm goal margin stays",
+           (eff.mem_percentile, eff.effective_mem_request_margin), (0.80, 0.20))
+    eff = resolve_for_workload(base, {P + "memGoal": "savings"}, {P + "cpuGoal": "reliability"}).resource
+    _check("[per-resource] cpu and memory goals resolve independently",
+           (eff.cpu_percentile, eff.mem_percentile), (0.95, 0.85))
+
+    tc = _ut.TestCase()
+    with tc.assertLogs("src.overrides", "WARNING") as cm:
+        eff = resolve_for_workload(base, {P + "cpuGoal": "savings"},
+                                   {P + "cpuGoal": "aggressive"}).resource
+    _check("[parse-error] unknown goal on the workload is ignored (namespace goal applies)",
+           (eff.cpu_goal, eff.cpu_percentile), ("savings", 0.80))
+    _check("[parse-error] unknown goal logs a warning naming the key",
+           any("cpuGoal" in m and "aggressive" in m for m in cm.output), True)
+    bad = _base_config()
+    bad.resource.mem_goal = "cheap"
+    try:
+        bad.validate()
+        rejected = False
+    except SystemExit:
+        rejected = True
+    _check("[validate] unknown helm memGoal rejected at startup", rejected, True)
+
+    # ── Chart wiring ───────────────────────────────────────────────────
+    import json as _json
+    import yaml as _yaml
+    chart = _chart_dir()
+    with open(os.path.join(chart, "values.yaml")) as fh:
+        vals = (_yaml.safe_load(fh) or {}).get("config") or {}
+    with open(os.path.join(chart, "values.schema.json")) as fh:
+        props = (_json.load(fh)["properties"]["config"]["properties"])
+    _check("[chart] values.yaml leaves cpuPercentile/memPercentile empty (goal can apply)",
+           (vals.get("cpuPercentile"), vals.get("memPercentile")), ("", ""))
+    _check("[chart] values.yaml goals default empty",
+           (vals.get("cpuGoal"), vals.get("memGoal")), ("", ""))
+    _check("[chart] values.yaml thresholds default 0",
+           tuple(str(vals.get(k)) for k in ("minCpuChangeM", "minCpuChangePercent",
+                                            "minMemoryChangeMi", "minMemoryChangePercent")),
+           ("0", "0", "0", "0"))
+    _check("[chart] schema enumerates goal values",
+           (props.get("cpuGoal", {}).get("enum"), props.get("memGoal", {}).get("enum")),
+           (["", "savings", "balanced", "reliability"],) * 2)
+    _check("[chart] schema declares the four thresholds",
+           all(k in props for k in ("minCpuChangeM", "minCpuChangePercent",
+                                    "minMemoryChangeMi", "minMemoryChangePercent")), True)
+
+
 def section_overrides_unit_file() -> None:
     """Bridges tools/test_overrides.py (the overrides unit-test file) into the
     single canonical entrypoint. Its PASS/FAIL lines print inline above; one
@@ -13208,6 +13556,8 @@ def main() -> int:
     section_restart_query_retry()
     section_direct_delete_paths()
     section_gitops_unreadable_live_state()
+    section_apply_thresholds()
+    section_goal_presets()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
 
