@@ -22,9 +22,12 @@ shrinks back, and the next peak is an OOM. No upgrade steps; the new annotations
   decision record reports the coverage; no data means no floor, never a failed sync. Only for a
   computed limit (not under `keepLimits` / `raiseLimitsIfNeeded`); `maxMemoryLimitMi` and
   `shrinkOnly` still win.
-- **`memNearMissPercent`** (env `MEM_NEAR_MISS_PERCENT`, default `0` = off, e.g. `95`): a working
-  set that reached that share of the memory limit the pods ran with, inside `memRequestWindow`,
-  is a soft OOM and takes the OOM bump: the same `oomBumpFactor`, the same sticky `oom-floor`, an
+- **`memNearMissPercent`** (env `MEM_NEAR_MISS_PERCENT`, default `0` = off, e.g. `95`) and
+  **`memNearMissSignal`** (env `MEM_NEAR_MISS_SIGNAL`, `rss` (default) or `working_set`): memory
+  that reached that share of the memory limit the pods ran with, inside `memRequestWindow`,
+  is a soft OOM and takes the OOM bump. The default measure is `container_memory_rss`, not the
+  working set: page cache is reclaimable and never OOMs, and a cache-heavy container would
+  otherwise ratchet its own floor. The ratio is a subquery at the scrape interval x 4: the same `oomBumpFactor`, the same sticky `oom-floor`, an
   `oom-boost-history` line tagged `near-miss`, the same runaway-bump cap, no crash needed. The
   ratio is evaluated step by step against the limit in force at that step
   (`kube_pod_container_resource_limits`, else cAdvisor's `container_spec_memory_limit_bytes`).
@@ -37,7 +40,10 @@ shrinks back, and the next peak is an OOM. No upgrade steps; the new annotations
   many days without an OOM or near-miss the sticky `oom-floor` steps down by at most that
   percentage per sync, never below the long peak bound nor the value the sync computed (a step
   that would reach it removes the floor). Each new OOM or near-miss doubles the delay, stored as
-  `oom-decay-backoff.<container>` (2, 4, 8; capped at 8x).
+  `oom-decay-backoff.<container>` (2, 4, 8; capped at 8x). The decay is **time-based**:
+  **`oomFloorDecayStepIntervalHours`** (env `OOM_FLOOR_DECAY_STEP_INTERVAL_HOURS`, default `24`)
+  is the least time between two steps (stamp `oom-floor-decayed-at.<container>`), so a 6-hour
+  CronJob decays one step per day. A floor flagged `oom-investigation-required` never decays.
 - **`cpuThrottleThresholdPercent`** (env `CPU_THROTTLE_THRESHOLD_PERCENT`, default `0` = off, e.g.
   `10`), **`cpuThrottleBumpFactor`** (env `CPU_THROTTLE_BUMP_FACTOR`, default `1.25`) and
   **`cpuThrottleFloorDecayDays`** (env `CPU_THROTTLE_FLOOR_DECAY_DAYS`, default `0`): when the p95
@@ -45,7 +51,14 @@ shrinks back, and the next peak is an OOM. No upgrade steps; the new annotations
   rate(container_cpu_cfs_periods_total)` exceeds the threshold and a CPU limit is emitted, the CPU
   limit is raised by the factor from the limit the pods run with, as a sticky
   `throttle-floor.<container>` (with `throttle-last-event` and, when the decay is on,
-  `throttle-decay-backoff`). p95 rather than "time above the threshold" because they are the same
+  `throttle-decay-backoff`). The ratchet is bounded: **`cpuThrottleMaxBumps`** (env
+  `CPU_THROTTLE_MAX_BUMPS`, default `3`) bumps in a row without the throttling clearing
+  (`throttle-bumps.<container>`) stop the bumping and flag the container
+  `throttle-investigation-required` (WARNING `[cpu-throttle-capped]`, cleared by `oomFloorReset`);
+  and a bump needs the container to use at least 80% of its limit (p95 CPU usage over the same
+  steps): throttled while idle is a burst artifact a bigger quota does not cure (`low_usage`). A
+  bump is recorded only when it raised the limit this sync computes. A startup warning asks for
+  `maxCpuLimitM` (and `maxMemoryLimitMi` for the near-miss). p95 rather than "time above the threshold" because they are the same
   test, in the unit operators read (documented). Throttling seen under a lower limit than the
   floor is not counted again, so a bump the pods have not rolled to is not compounded. Not
   applicable (reported, nothing queried) when no CPU limit is emitted (`emitCpuLimits: false`, a
@@ -63,6 +76,21 @@ shrinks back, and the next peak is an OOM. No upgrade steps; the new annotations
   `[floor-decay]`, `[cpu-throttle]`, `[cpu-throttle-suppressed]`; the existing `[oom-bump]` line
   says `near-miss at N% of the limit` when it was one.
 
+- **Safety queries run in the worker pool, under a time budget.** Before the per-workload pass,
+  every safety query is issued four at a time and cached; **`safetyQueryBudgetSeconds`** (env
+  `SAFETY_QUERY_BUDGET_SECONDS`, default `600`, `0` = none, global only) bounds the whole phase:
+  the remaining containers get no signal, with one warning, and the sync carries on. A safety query
+  that fails or times out is never recorded as a Prometheus error of its namespace, so it cannot
+  hold back pruning. The cost per container is estimated in docs/reference.md.
+- **`oomFloorReset` stamps `oom-reset-at`** on the CR, and a near-miss (and throttle evidence)
+  older than it, or older than the CR's `creationTimestamp` for a container the CR has no record
+  of, is ignored: the 8-day window still holds the history that was just discarded.
+- **Annotation keys stay valid.** One function builds every per-container key; a container name that
+  does not fit after the prefix (`throttle-investigation-required.` is 32 characters) is cut and
+  followed by 8 hex digits of its SHA-1. A name that fits keeps its historical key, so existing CRs
+  read back unchanged. (A container name over 44 characters already produced an invalid
+  `oom-boost-history.<container>` key before.)
+
 ### Behaviour of the new safety increases
 
 - Placed in the one clamp order (docs/reference.md): near-miss before the OOM bump, decay before
@@ -73,7 +101,9 @@ shrinks back, and the next peak is an OOM. No upgrade steps; the new annotations
 - Never cut by `maxChangePercent`: a near-miss bump is exempt upward like an OOM bump; the peak
   and throttle floors are put back after the cap.
 - `shrinkOnly` takes a near-miss or throttle bump back (no floor, `[oom-bump-suppressed]` /
-  `[cpu-throttle-suppressed]`); the `max*` ceilings cap them.
+  `[cpu-throttle-suppressed]`, and the decision record's `cpu_throttle_bump` / `mem_near_miss`
+  stage is not FIRED, result `suppressed`); the `max*` ceilings cap them.
+- A real OOM event that was already handled no longer hides a newer near-miss.
 - The decay does not run in the sync of a new event, on cooldown / hold / cold-start values, with
   no event time on the CR, or under a `keepLimits` / `raiseLimitsIfNeeded` memory policy.
 

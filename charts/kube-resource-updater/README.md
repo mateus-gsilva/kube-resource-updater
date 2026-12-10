@@ -201,12 +201,16 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `config.oomFloorEnabled` | Make OOM bumps sticky via `oom-floor.<container>` annotation | `true` |
 | `config.memPeakWindow` | Long window whose memory working-set peak (+ `memPeakMargin`) is a floor for the memory limit ("" = off, e.g. `30d`) | `""` |
 | `config.memPeakMargin` | Headroom over the long-window peak (0.10 = +10%) | `0.10` |
-| `config.memNearMissPercent` | Percent of the memory limit the working set must reach to count as a near-miss, a soft OOM that takes the OOM bump (0 = off, e.g. 95) | `0` |
+| `config.memNearMissPercent` | Percent of the memory limit the measured memory must reach to count as a near-miss, a soft OOM that takes the OOM bump (0 = off, e.g. 95; set `maxMemoryLimitMi` too) | `0` |
+| `config.memNearMissSignal` | Memory the near-miss ratio is measured on: `rss` (page cache cannot OOM) or `working_set` | `rss` |
 | `config.oomFloorDecayDays` | Days without an OOM / near-miss before the sticky OOM floor may decay (0 = never); each new event doubles the delay, capped at 8x | `0` |
-| `config.oomFloorDecayStepPercent` | Largest step a floor takes down per sync, in percent (also used by `cpuThrottleFloorDecayDays`) | `10` |
+| `config.oomFloorDecayStepPercent` | Largest step a floor takes down per step, in percent (also used by `cpuThrottleFloorDecayDays`) | `10` |
+| `config.oomFloorDecayStepIntervalHours` | Hours between two decay steps of a floor, however often the CronJob runs (0 = every sync; also used by `cpuThrottleFloorDecayDays`) | `24` |
 | `config.cpuThrottleThresholdPercent` | Throttled share of CFS periods (p95) above which the CPU limit is raised (0 = off, e.g. 10) | `0` |
 | `config.cpuThrottleBumpFactor` | Multiplier on the running CPU limit when throttling is detected (1.25 = +25%) | `1.25` |
+| `config.cpuThrottleMaxBumps` | Bumps in a row, without the throttling clearing, before bumping stops and the container is flagged `throttle-investigation-required` (1-20) | `3` |
 | `config.cpuThrottleFloorDecayDays` | Days without a throttle bump before the throttle floor may decay (0 = never) | `0` |
+| `config.safetyQueryBudgetSeconds` | Seconds the safety queries (long peak, near-miss, throttle) of one sync may take in total; then the rest get no signal (0 = no limit) | `600` |
 | `config.healthGateEnabled` | Hold the recommendation when the sample window is untrustworthy | `true` |
 | `config.maxRestartsInWindow` | Restarts tolerated inside the widest request window before holding (0 = gate off) | `3` |
 | `config.minSampleCoverage` | Fraction of the window's evaluation points that must carry data before a percentile is trusted (0 = gate off) | `0.25` |
