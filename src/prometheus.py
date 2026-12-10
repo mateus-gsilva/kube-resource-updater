@@ -8,6 +8,7 @@ is the only thing that ever existed in practice.
 """
 
 import re
+import time
 from dataclasses import dataclass
 
 import requests
@@ -878,9 +879,70 @@ def _mem_limit_pod(metric: tuple[str, str], sel: str) -> str:
     return f"max by(namespace, pod, container)({name}{{{sel}{extra}}} > 0)"
 
 
-def _mem_ratio(metric: tuple[str, str], sel: str) -> str:
-    ws = f"max by(namespace, pod, container)(container_memory_working_set_bytes{{{sel}}})"
+# What the near-miss ratio is measured on. RSS is the memory that cannot be reclaimed; the
+# working set also holds page cache, which the kernel frees before it kills anything, so a
+# cache-heavy container reads "close to the limit" without being at risk.
+NEAR_MISS_SIGNALS = {"rss": "container_memory_rss", "working_set": "container_memory_working_set_bytes"}
+
+
+def _mem_ratio(metric: tuple[str, str], sel: str, signal: str = "rss") -> str:
+    ws = f"max by(namespace, pod, container)({NEAR_MISS_SIGNALS.get(signal, NEAR_MISS_SIGNALS['rss'])}{{{sel}}})"
     return f"{ws} / on(namespace, pod, container) {_mem_limit_pod(metric, sel)}"
+
+
+# ── time budget of the safety phase ──────────────────────────────────────────
+# The safety queries are optional by nature: a floor that cannot be computed in time is "no
+# signal", never a slow or failed sync. `begin_safety_phase` starts the clock at the top of a
+# sync; once it runs out every further safety query returns "no signal" without asking
+# Prometheus, with one warning for the run.
+_clock = time.monotonic
+_safety_deadline: float | None = None
+_safety_budget_s: int = 0
+_safety_warned = False
+
+
+def begin_safety_phase(budget_seconds: int = 0) -> None:
+    """Start (or, with 0, lift) the time budget of the safety queries."""
+    global _safety_deadline, _safety_budget_s, _safety_warned
+    _safety_budget_s = int(budget_seconds or 0)
+    _safety_deadline = _clock() + _safety_budget_s if _safety_budget_s > 0 else None
+    _safety_warned = False
+
+
+def end_safety_phase() -> None:
+    global _safety_deadline
+    _safety_deadline = None
+
+
+def safety_budget_exhausted() -> bool:
+    global _safety_warned
+    if _safety_deadline is None or _clock() < _safety_deadline:
+        return False
+    if not _safety_warned:
+        _safety_warned = True
+        _log.warning(
+            "[prometheus] the safety-query budget (safetyQueryBudgetSeconds = %ds) ran out: the "
+            "remaining containers get no memory-peak / near-miss / throttle signal this run (the "
+            "sync carries on; raise the budget or narrow the windows)", _safety_budget_s)
+    return True
+
+
+def prefetch_safety_parallel(calls: list, max_workers: int = 4) -> None:
+    """Run the safety queries of a sync in the worker pool (each call is a zero-argument callable
+    that fills the per-process cache the pipeline then reads), stopping at the time budget."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _run(fn):
+        if safety_budget_exhausted():
+            return
+        try:
+            fn()
+        except Exception as exc:   # noqa: BLE001 — a safety signal never fails the sync
+            _log.debug("[prometheus] safety prefetch failed: %s", _safe_exc(exc))
+    if not calls:
+        return
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        list(pool.map(_run, calls))
 
 
 def _max_value(results: list) -> float | None:
@@ -897,12 +959,15 @@ def _max_value(results: list) -> float | None:
 
 def _safety_query(prometheus_url: str, query: str, kind: str, namespace: str,
                   container: str) -> tuple[str, float | None]:
-    """`("ok", value)`, `("empty", None)` (no series) or `("error", None)`."""
+    """`("ok", value)`, `("empty", None)` (no series) or `("error", None)`.
+
+    A failure here is deliberately NOT recorded in `_query_error_namespaces`: that set tells the
+    direct-mode prune "a missing value says nothing about this namespace, hold back"; a safety
+    signal that could not be read must not block normal operation."""
     try:
         results = _instant_query(prometheus_url, query, kind, namespace, container)
     except Exception as exc:   # noqa: BLE001 — a safety signal never fails the sync
         _log.warning("Prometheus %s query failed (%s/%s): %s", kind, namespace, container, _safe_exc(exc))
-        _record_query_error(namespace)
         return "error", None
     value = _max_value(results)
     return ("ok", value) if value is not None else ("empty", None)
@@ -951,6 +1016,8 @@ def query_mem_peak(prometheus_url: str, namespace: str, container: str,
     key = ("mem_peak", prometheus_url, namespace, container, target_name, window)
     if key in _safety_cache:
         return _safety_cache[key]
+    if safety_budget_exhausted():
+        return None
     step = peak_step(prometheus_url)
     inner = (f"max by(namespace, container)(container_memory_working_set_bytes"
              f"{{{_pod_selector(namespace, container, target_name)}}})")
@@ -981,10 +1048,22 @@ class NearMiss:
     metric: str = ""                 # which limit series answered
 
 
+def near_miss_step(prometheus_url: str) -> str:
+    """Subquery step of the near-miss ratio: the scrape interval x 4 (60s at a 15s scrape). The
+    answer is a maximum compared with a threshold of 90% or more, which a coarser grid hardly
+    changes, and the cost of the 8-day subquery drops by the same factor."""
+    try:
+        secs = _parse_duration_seconds(detect_scrape_interval(prometheus_url))
+    except ValueError:
+        secs = 15
+    return f"{max(5, secs) * 4}s"
+
+
 def query_mem_near_miss(prometheus_url: str, namespace: str, container: str,
-                        target_name: str | None, window: str, threshold: float) -> NearMiss:
-    """Peak of working_set / limit over `window`, and, when it reached `threshold`
-    (a fraction, 0.95 = 95%), when it last did and which limit was in force then.
+                        target_name: str | None, window: str, threshold: float,
+                        signal: str = "rss") -> NearMiss:
+    """Peak of memory / limit over `window` (`signal`: `rss` or `working_set`), and, when it
+    reached `threshold` (a fraction, 0.95 = 95%), when it last did and which limit was in force then.
 
     The ratio is evaluated step by step against the limit the pod ran with AT that step
     (`kube_pod_container_resource_limits`, then cAdvisor's own
@@ -994,15 +1073,17 @@ def query_mem_near_miss(prometheus_url: str, namespace: str, container: str,
     """
     if not prometheus_url:
         return NearMiss("no_signal")
-    key = ("near_miss", prometheus_url, namespace, container, target_name, window, threshold)
+    key = ("near_miss", prometheus_url, namespace, container, target_name, window, threshold, signal)
     if key in _safety_cache:
         return _safety_cache[key]
-    step = detect_scrape_interval(prometheus_url)
+    if safety_budget_exhausted():
+        return NearMiss("no_signal")
+    step = near_miss_step(prometheus_url)
     sel = _pod_selector(namespace, container, target_name)
     out = NearMiss("no_signal")
     had_error = False
     for metric in MEM_LIMIT_METRICS:
-        ratio = _mem_ratio(metric, sel)
+        ratio = _mem_ratio(metric, sel, signal)
         status, peak = _safety_query(
             prometheus_url, f"max_over_time(max by(namespace, container)({ratio})[{window}:{step}])",
             "mem_near_miss", namespace, container)
@@ -1049,6 +1130,11 @@ CPU_LIMIT_VARIANTS = ("kube_pod_container_resource_limits", "container_spec_cpu_
 THROTTLE_MIN_PERIODS_PER_S = 0.1
 THROTTLE_MIN_SAMPLES = 12
 THROTTLE_STEP = "5m"
+# A throttled ratio only asks for a bigger limit when the container also USES close to the one
+# it has: p95 of its CPU usage over the same steps, as a share of the running limit. Throttling
+# with low usage is a quota / burst artifact (short bursts against a 100ms period), and a bigger
+# limit does not cure it.
+THROTTLE_MIN_USAGE_RATIO = 0.8
 
 
 @dataclass
@@ -1059,11 +1145,12 @@ class Throttle:
     samples: int | None = None           # 5m steps that carried a ratio (and passed the eligibility filter)
     running_limit_m: int | None = None   # CPU limit the pods run with (largest across pods), millicores
     metric: str = ""
+    usage_ratio: float | None = None     # p95 CPU usage over the same steps / the running limit
 
 
 def query_cpu_throttle(prometheus_url: str, namespace: str, container: str,
                        target_name: str | None, window: str,
-                       floor_m: int = 0) -> Throttle:
+                       floor_m: int = 0, min_ratio: float = 0.0) -> Throttle:
     """p95 of `rate(throttled_periods) / rate(periods)` (5m steps, max across pods) over
     `window`, plus the CPU limit the pods run with.
 
@@ -1071,12 +1158,17 @@ def query_cpu_throttle(prometheus_url: str, namespace: str, container: str,
     limit was at or above it count: throttling seen under a lower limit has been acted on, and
     would otherwise raise the limit again every sync until the new limit rolled out and the
     window forgot it. `no_limit` when no pod runs with a CPU limit (nothing to raise).
+
+    When the p95 is above `min_ratio` (a fraction) a last query reads the container's own CPU
+    usage over the same steps (`usage_ratio`).
     """
     if not prometheus_url:
         return Throttle("no_signal")
-    key = ("throttle", prometheus_url, namespace, container, target_name, window, floor_m)
+    key = ("throttle", prometheus_url, namespace, container, target_name, window, floor_m, min_ratio)
     if key in _safety_cache:
         return _safety_cache[key]
+    if safety_budget_exhausted():
+        return Throttle("no_signal")
     sel = _pod_selector(namespace, container, target_name)
     variant, limit_cores, had_error = 0, None, False
     for variant in (0, 1):
@@ -1107,6 +1199,16 @@ def query_cpu_throttle(prometheus_url: str, namespace: str, container: str,
                                   "cpu_throttle_samples", namespace, container)
         out = Throttle("ok", ratio_p95=p95, samples=round(count) if count is not None else 0,
                        running_limit_m=out.running_limit_m, metric=out.metric)
+        if p95 > min_ratio and limit_cores > 0:
+            usage = f"rate(container_cpu_usage_seconds_total{{{sel}}}[5m])"
+            if floor_m > 0:
+                usage = (f"({usage} and on(namespace, pod, container) "
+                         f"({_cpu_limit_pod(variant, sel)} >= {floor_m / 1000:g}))")
+            _s, u95 = _safety_query(
+                prometheus_url,
+                f"quantile_over_time(0.95, max by(namespace, container)({usage})[{window}:{THROTTLE_STEP}])",
+                "cpu_throttle_usage", namespace, container)
+            out.usage_ratio = None if u95 is None else u95 / limit_cores
     _safety_cache[key] = out
     return out
 
