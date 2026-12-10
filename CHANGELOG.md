@@ -4,7 +4,7 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
-## Unreleased
+## 0.4.1 — Auto-rollout opt-in visibility (2026-12-10)
 
 No behaviour change by default: with `webhook.autoRollout.defaultEnabled` unset, exactly the
 same workloads are restarted as before.

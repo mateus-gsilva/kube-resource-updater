@@ -14883,7 +14883,7 @@ def section_release_docs_consistency() -> None:
     m = re.search(r"^## Install from Git\n(.*?)(?=^## )", readme, re.S | re.M)
     sec = m.group(1) if m else ""
     tags = set(re.findall(r"v\d+\.\d+\.\d+", sec))
-    _check("[tag] every example pins the same tag, v0.4.0 (0.2.0 has no includeNamespaces)", tags, {"v0.4.0"})
+    _check("[tag] every example pins the same tag, v0.4.1 (0.2.0 has no includeNamespaces)", tags, {"v0.4.1"})
     _check("[tag] the section says the keys need >= 0.3.0", ">= 0.3.0" in sec, True)
 
     cl = open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8").read()
