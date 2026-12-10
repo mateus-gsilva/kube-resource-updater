@@ -127,6 +127,10 @@ CATALOG: tuple[Spec, ...] = (
     _c(PW + "rollout_deduplicated_total",
        "Workload restarts skipped because another webhook replica already issued them, by kind.",
        ("kind",), known=(("Deployment",), ("StatefulSet",), ("DaemonSet",))),
+    _c(PW + "rollout_skipped_not_opted_in_total",
+       "ResourceOverride changes that restarted nothing because the workload is not opted in to "
+       "autoRollout (annotation / defaultEnabled), once per CR generation, by workload kind.",
+       ("kind",), known=(("Deployment",), ("StatefulSet",), ("DaemonSet",))),
     _c(PW + "rollout_timeouts_total",
        "autoRollout restarts given up on after rolloutTimeoutSeconds.", ()),
     _c(PW + "rollout_errors_total",

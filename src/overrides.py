@@ -725,6 +725,21 @@ def is_auto_rollout_enabled(
     )
 
 
+def auto_rollout_decision(
+    helm_default: bool,
+    namespace_annotations: Mapping[str, str] | None,
+    workload_annotations: Mapping[str, str] | None,
+) -> tuple[bool, str]:
+    """`is_auto_rollout_enabled` plus the layer that decided it: "workload",
+    "namespace" or "default". For reporting (`explain`); the decision is
+    resolved by the same chain, one layer at a time."""
+    for layer, anns in (("workload", workload_annotations), ("namespace", namespace_annotations)):
+        value = _resolve_bool_chain(AUTO_ROLLOUT_KEY, None, None, anns)  # type: ignore[arg-type]
+        if value is not None:
+            return bool(value), layer
+    return bool(helm_default), "default"
+
+
 def is_oom_detection_enabled(
     helm_default: bool,
     namespace_annotations: Mapping[str, str] | None,

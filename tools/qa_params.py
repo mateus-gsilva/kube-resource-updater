@@ -157,6 +157,7 @@ Run:
 #   section_multi_release_docs                     docs — two releases in one cluster, owner-label upgrade note
 #   section_owner_identity_hardening               owner identity — unknown, renamed, adopted; label-only stamping
 #   section_rollout_marker_union                   autoRollout — marker is a per-CR generation map
+#   section_autorollout_opt_in_visibility          autoRollout — defaultEnabled, not-opted-in log once per generation + metric
 #   section_memory_safety_and_throttle             0.4.0 memory safety (peak window, near-miss, floor decay) + throttle-aware CPU
 #   section_safety_review_fixes                    0.4.0 review fixes: keys, throttle cap, near-miss, decay, reset, cost
 #   section_pipeline_fuzz                          Seeded pipeline fuzz + regressions (tools/qa_fuzz.py — bridged)
@@ -21811,6 +21812,279 @@ def section_safety_review_fixes() -> None:
     _fix_part_settle()
 
 
+def section_autorollout_opt_in_visibility() -> None:
+    """`webhook.autoRollout.enabled` is the machinery; the restart is opt-in per
+    workload / namespace, with `webhook.autoRollout.defaultEnabled` as the
+    release-wide default. A CR change that restarts nothing because the workload
+    is not opted in is said once per CR generation (INFO line + counter)."""
+    _section("autoRollout — opt-in default, not-opted-in visibility (log once per generation + metric)")
+
+    import shutil
+    import subprocess
+    import tempfile
+    from types import SimpleNamespace as _NS
+    from src import metrics as _metrics_mod
+    from src.overrides import ANNOTATION_PREFIX, auto_rollout_decision, is_auto_rollout_enabled
+    from src.webhook_cache import ContainerOverride, ResourceOverride
+    from src.webhook_rollout import RolloutTrigger
+
+    KEY = ANNOTATION_PREFIX + "autoRollout"
+    METRIC = "resource_updater_webhook_rollout_skipped_not_opted_in_total"
+
+    # ── hierarchy with the release default ───────────────────────────────
+    _check("[default] no annotation, defaultEnabled false -> not opted in",
+           is_auto_rollout_enabled(False, {}, {}), False)
+    _check("[default] no annotation, defaultEnabled true -> opted in",
+           is_auto_rollout_enabled(True, {}, {}), True)
+    _check("[default] namespace \"false\" overrides defaultEnabled true",
+           is_auto_rollout_enabled(True, {KEY: "false"}, {}), False)
+    _check("[default] workload \"true\" beats namespace \"false\"",
+           is_auto_rollout_enabled(False, {KEY: "false"}, {KEY: "true"}), True)
+    _check("[default] workload \"false\" beats namespace \"true\" and defaultEnabled true",
+           is_auto_rollout_enabled(True, {KEY: "true"}, {KEY: "false"}), False)
+    _check("[decision] reports the deciding layer",
+           (auto_rollout_decision(True, {}, {}), auto_rollout_decision(True, {KEY: "false"}, {}),
+            auto_rollout_decision(False, {KEY: "false"}, {KEY: "true"}),
+            auto_rollout_decision(False, {KEY: "nope"}, {KEY: "maybe"})),
+           ((True, "default"), (False, "namespace"), (True, "workload"), (False, "default")))
+
+    # ── trigger: default feeds the hierarchy, not-opted-in is reported ───
+    def _apps(wl_ann=None):
+        apps = MagicMock()
+        d = MagicMock()
+        d.metadata.name = "api"
+        d.metadata.annotations = dict(wl_ann or {})
+        d.spec.template.metadata.labels = {"app": "api"}
+        apps.list_namespaced_deployment.return_value = _NS(items=[d])
+        apps.list_namespaced_stateful_set.return_value = _NS(items=[])
+        apps.list_namespaced_daemon_set.return_value = _NS(items=[])
+        return apps
+
+    def _nsc(ns_ann=None):
+        n = MagicMock()
+        n.is_enabled.return_value = True
+        n.annotations.return_value = dict(ns_ann or {})
+        return n
+
+    def _cr(gen, cpu, uid="uid-acme"):
+        return ResourceOverride(namespace="acme", name="api", selector_match_labels={"app": "api"},
+                                containers=(ContainerOverride(name="api", requests={"cpu": cpu}, limits={}),),
+                                uid=uid, generation=gen)
+
+    def _trig(default, ns_ann=None, wl_ann=None):
+        t = RolloutTrigger(apps_api=_apps(wl_ann), ns_cache=_nsc(ns_ann),
+                           helm_default_enabled=default, debounce_seconds=999)
+        t.seed([_cr(1, "100m")])
+        return t
+
+    def _not_opted_lines(log_mock):
+        return [c for c in log_mock.info.call_args_list
+                if c.args and "not enabled for this workload" in str(c.args[0])]
+
+    saved = _metrics_mod._instance, _metrics_mod._component
+    m = _metrics_mod.configure("webhook", strict=True)
+    try:
+        def _count():
+            return m.registry.get_sample_value(METRIC, {"kind": "Deployment"}) or 0.0
+
+        _check("[metric] counter exported at 0 before any event", _count(), 0.0)
+
+        # default false: nothing scheduled, one INFO line, counter +1
+        t = _trig(False)
+        with patch("src.webhook_rollout._log") as lg:
+            t.handle_event("MODIFIED", _cr(2, "200m"), _cr(1, "100m"))
+            lines = _not_opted_lines(lg)
+        _check("[trigger] defaultEnabled false, no annotation -> no restart scheduled", len(t._pending), 0)
+        _check("[log] one INFO line for the change", len(lines), 1)
+        text = (lines[0].args[0] % lines[0].args[1:]) if lines else ""
+        _check("[log] exact text",
+               text,
+               "[auto-rollout] acme/Deployment/api: override changed but auto-rollout is not enabled "
+               "for this workload (annotate Namespace or workload with "
+               "kube-resource-updater.autoRollout: \"true\"); pods pick up new values on next restart")
+        _check("[metric] counter +1", _count(), 1.0)
+
+        # the same generation again (duplicate event with a changed baseline) -> no second line
+        with patch("src.webhook_rollout._log") as lg:
+            t.handle_event("ADDED", _cr(2, "200m"), _cr(1, "100m"))
+            again = len(_not_opted_lines(lg))
+        _check("[log] same CR generation is reported once", again, 0)
+        _check("[metric] ...and counted once", _count(), 1.0)
+
+        # next generation -> reported again
+        with patch("src.webhook_rollout._log") as lg:
+            t.handle_event("MODIFIED", _cr(3, "300m"), _cr(2, "200m"))
+            nxt = len(_not_opted_lines(lg))
+        _check("[log] next CR generation is reported again", nxt, 1)
+        _check("[metric] counter +1 per generation", _count(), 2.0)
+
+        # deleting the CR forgets it: a recreated CR (new uid, generation 1) reports
+        t.handle_event("DELETED", _cr(3, "300m"), None)
+        _check("[forget] DELETED drops the report state", len(t._not_opted_in_reported), 0)
+
+        # defaultEnabled true: restart scheduled, nothing reported
+        t = _trig(True)
+        with patch("src.webhook_rollout._log") as lg:
+            t.handle_event("MODIFIED", _cr(2, "200m"), _cr(1, "100m"))
+            n = len(_not_opted_lines(lg))
+        _check("[trigger] defaultEnabled true, no annotation -> restart scheduled",
+               list(t._pending), [("acme", "Deployment", "api")])
+        _check("[log] opted-in workload is not reported", n, 0)
+        _check("[metric] opted-in workload is not counted", _count(), 2.0)
+
+        # namespace "false" overrides defaultEnabled true
+        t = _trig(True, ns_ann={KEY: "false"})
+        with patch("src.webhook_rollout._log") as lg:
+            t.handle_event("MODIFIED", _cr(2, "200m"), _cr(1, "100m"))
+            n = len(_not_opted_lines(lg))
+        _check("[trigger] namespace \"false\" opts out despite defaultEnabled true", len(t._pending), 0)
+        _check("[log] ...and is reported", n, 1)
+
+        # workload "true" over namespace "false"
+        t = _trig(False, ns_ann={KEY: "false"}, wl_ann={KEY: "true"})
+        t.handle_event("MODIFIED", _cr(2, "200m"), _cr(1, "100m"))
+        _check("[trigger] workload \"true\" over namespace \"false\" -> restart scheduled",
+               list(t._pending), [("acme", "Deployment", "api")])
+
+        # an unchanged CR (replay) is not a change: nothing reported
+        t = _trig(False)
+        with patch("src.webhook_rollout._log") as lg:
+            t.handle_event("MODIFIED", _cr(1, "100m"), _cr(1, "100m"))
+            n = len(_not_opted_lines(lg))
+        _check("[log] a replay with unchanged resources is not reported", n, 0)
+    finally:
+        _metrics_mod._instance, _metrics_mod._component = saved
+
+    # ── webhook_server.run(): defaultEnabled reaches the trigger ─────────
+    from src import webhook_server
+
+    class _Stop(Exception):
+        pass
+
+    def _run(**kw):
+        triggers: list = []
+        logs: list = []
+        with tempfile.TemporaryDirectory() as cert_dir:
+            for n in ("tls.crt", "tls.key"):
+                open(os.path.join(cert_dir, n), "w").close()
+            with patch("src.webhook_server.client"), \
+                 patch("src.webhook_server.NamespaceCache"), \
+                 patch("src.webhook_server.ResourceOverrideCache"), \
+                 patch("src.webhook_server.StatusUpdater"), \
+                 patch("src.webhook_server._log") as lg, \
+                 patch("src.webhook_server._register_metric_callbacks"), \
+                 patch("src.webhook_server.RolloutTrigger",
+                       side_effect=lambda **k: triggers.append(k) or MagicMock()), \
+                 patch("src.webhook_server.ssl.create_default_context", side_effect=_Stop):
+                try:
+                    webhook_server.run(8443, cert_dir, 8080, MagicMock(), auto_rollout_enabled=True, **kw)
+                except _Stop:
+                    pass
+                logs = [c.args[0] % c.args[1:] for c in lg.info.call_args_list if c.args]
+        return (triggers[0].get("helm_default_enabled") if triggers else None), logs
+
+    got_off, logs_off = _run()
+    got_on, _ = _run(auto_rollout_default_enabled=True)
+    _check("[wiring] run() default: hierarchy default false", got_off, False)
+    _check("[wiring] run(auto_rollout_default_enabled=True) feeds the hierarchy default", got_on, True)
+    _check("[wiring] startup line says the machinery restarts only opted-in workloads",
+           any("machinery enabled" in x and "not opted in" in x for x in logs_off), True)
+
+    # cmd_webhook reads WEBHOOK_AUTO_ROLLOUT_DEFAULT_ENABLED
+    import argparse as _argparse
+    import main as _main
+    for env_val, want in (("true", True), ("false", False)):
+        got: dict = {}
+        args = _argparse.Namespace(port=8443, cert_dir="/x", metrics_port=8080)
+        with patch("main.Config") as mcfg, patch("main._log_module.setup"), patch("main.load_config"), \
+             patch("src.webhook_cert.CertReconciler"), patch("src.k8s.custom_objects_api"), \
+             patch.dict(os.environ, {"POD_NAMESPACE": "kru", "WEBHOOK_AUTO_ROLLOUT_ENABLED": "true",
+                                     "WEBHOOK_AUTO_ROLLOUT_DEFAULT_ENABLED": env_val}), \
+             patch("src.webhook_server.run", side_effect=lambda **kw: got.update(kw)):
+            mcfg.load.return_value = _base_config()
+            _main.cmd_webhook(args)
+        _check(f"[wiring] cmd_webhook WEBHOOK_AUTO_ROLLOUT_DEFAULT_ENABLED={env_val}",
+               got.get("auto_rollout_default_enabled"), want)
+
+    # ── explain: the auto-rollout line ───────────────────────────────────
+    from src.explain import rollout_line
+    cfg_off = _NS(auto_rollout_enabled=False, auto_rollout_default_enabled=False)
+    cfg_on = _NS(auto_rollout_enabled=True, auto_rollout_default_enabled=False)
+    cfg_def = _NS(auto_rollout_enabled=True, auto_rollout_default_enabled=True)
+    _check("[explain] machinery off",
+           rollout_line(cfg_off, "Deployment", {}, {}).startswith("auto-rollout: off in this release"), True)
+    line = rollout_line(cfg_on, "Deployment", {}, {})
+    _check("[explain] machinery on, not opted in: says why and how",
+           ("not enabled for this workload" in line, "release default" in line,
+            'kube-resource-updater.autoRollout: "true"' in line), (True, True, True))
+    _check("[explain] defaultEnabled true -> enabled by the release default",
+           rollout_line(cfg_def, "StatefulSet", {}, {}).startswith(
+               "auto-rollout: enabled for this workload (no annotation; release default"), True)
+    _check("[explain] namespace \"false\" names the namespace annotation",
+           "namespace annotation" in rollout_line(cfg_def, "Deployment", {KEY: "false"}, {}), True)
+    _check("[explain] CronJob: not applicable",
+           "not applicable" in rollout_line(cfg_def, "CronJob", {}, {}), True)
+
+    # ── config: ConfigMap keys reach Config ──────────────────────────────
+    import yaml as _yaml
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "config.yaml")
+        with open(p, "w") as fh:
+            _yaml.safe_dump({"config": {"prometheusUrl": "http://p:9090", "autoRolloutEnabled": "true",
+                                        "autoRolloutDefaultEnabled": "true"}}, fh)
+        c = Config.from_file(p)
+    _check("[config] autoRolloutEnabled / autoRolloutDefaultEnabled parsed",
+           (c.auto_rollout_enabled, c.auto_rollout_default_enabled), (True, True))
+
+    # ── chart: default, defaultEnabled true, validation, docs ────────────
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable")
+        return
+    base = ["config.prometheusUrl=http://p:9090", "config.writebackMode=direct", "webhook.enabled=true"]
+
+    def _tpl(extra, show):
+        cmd = [helm, "template", "kru", chart_dir]
+        for s in base + extra:
+            cmd += ["--set", s]
+        for s in show:
+            cmd += ["--show-only", s]
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    shows = ["templates/webhook/deployment.yaml", "templates/configmap.yaml"]
+    r = _tpl(["webhook.autoRollout.enabled=true"], shows)
+    _check("[chart] autoRollout.enabled=true renders", r.returncode, 0)
+    _check("[chart] default: WEBHOOK_AUTO_ROLLOUT_DEFAULT_ENABLED \"false\"",
+           'name: WEBHOOK_AUTO_ROLLOUT_DEFAULT_ENABLED\n              value: "false"' in r.stdout, True)
+    _check("[chart] default: ConfigMap autoRolloutEnabled true / autoRolloutDefaultEnabled false",
+           ("autoRolloutEnabled: true" in r.stdout, "autoRolloutDefaultEnabled: false" in r.stdout),
+           (True, True))
+    r = _tpl(["webhook.autoRollout.enabled=true", "webhook.autoRollout.defaultEnabled=true"], shows)
+    _check("[chart] defaultEnabled=true renders", r.returncode, 0)
+    _check("[chart] defaultEnabled=true: WEBHOOK_AUTO_ROLLOUT_DEFAULT_ENABLED \"true\"",
+           'name: WEBHOOK_AUTO_ROLLOUT_DEFAULT_ENABLED\n              value: "true"' in r.stdout, True)
+    _check("[chart] defaultEnabled=true: ConfigMap autoRolloutDefaultEnabled true",
+           "autoRolloutDefaultEnabled: true" in r.stdout, True)
+    r = _tpl(["webhook.autoRollout.enabled=false"], shows)
+    _check("[chart] machinery off: no default env, ConfigMap says off",
+           (r.returncode, "WEBHOOK_AUTO_ROLLOUT_DEFAULT_ENABLED" in r.stdout,
+            "autoRolloutEnabled: false" in r.stdout), (0, False, True))
+    r = _tpl(["webhook.autoRollout.enabled=false", "webhook.autoRollout.defaultEnabled=true"], [])
+    _check("[chart] defaultEnabled=true without the machinery fails validation",
+           (r.returncode != 0, "webhook.autoRollout.defaultEnabled=true needs" in r.stderr), (True, True))
+
+    vals = open(os.path.join(chart_dir, "values.yaml")).read()
+    readme = open(os.path.join(chart_dir, "README.md")).read()
+    _check("[docs] values.yaml no longer calls autoRollout.enabled the cluster-wide default",
+           "Cluster-wide default for the auto-rollout hierarchy" in vals, False)
+    _check("[docs] values.yaml documents defaultEnabled",
+           "@param webhook.autoRollout.defaultEnabled" in vals, True)
+    _check("[docs] chart README documents defaultEnabled and that enabled restarts nothing by itself",
+           ("`webhook.autoRollout.defaultEnabled`" in readme, "Restarts nothing by itself" in readme),
+           (True, True))
+
+
 def main() -> int:
     section_grow_shrink()
     section_floors()
@@ -21952,6 +22226,7 @@ def main() -> int:
     section_multi_release_docs()
     section_owner_identity_hardening()
     section_rollout_marker_union()
+    section_autorollout_opt_in_visibility()
     section_memory_safety_and_throttle()
     section_safety_review_fixes()
     section_pipeline_fuzz()

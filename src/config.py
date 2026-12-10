@@ -818,6 +818,13 @@ class Config:
     # of logs / MR text (a target change is "applied at admission" vs "must
     # be applied by hand"); the sync never patches an autoscaler itself.
     hpa_webhook_enabled: bool = False
+    # Auto-rollout as the chart configured the webhook: `auto_rollout_enabled`
+    # is the machinery (`webhook.enabled` and `webhook.autoRollout.enabled`),
+    # `auto_rollout_default_enabled` the hierarchy default of the per-workload
+    # opt-in (`webhook.autoRollout.defaultEnabled`). The sync only reports them
+    # (MR footer, `explain`); the webhook itself reads its own env.
+    auto_rollout_enabled: bool = False
+    auto_rollout_default_enabled: bool = False
     # HPA-aware: ids of optional scaler adapters (src/hpa_adapters.py) to
     # look for besides plain HPAs. Empty = HPAs only.
     hpa_adapters: list[str] = field(default_factory=list)
@@ -1516,6 +1523,8 @@ class Config:
             **_prometheus_access_kwargs(cfg.get("prometheusHeaders"), cfg.get("prometheusSanityQuery"),
                                         cfg.get("scrapeInterval")),
             hpa_webhook_enabled=_bool(cfg.get("hpaWebhookEnabled", False)),
+            auto_rollout_enabled=_bool(cfg.get("autoRolloutEnabled", False)),
+            auto_rollout_default_enabled=_bool(cfg.get("autoRolloutDefaultEnabled", False)),
             hpa_adapters=[a.lower() for a in _parse_csv(cfg.get("hpaAdapters", ""))],
         )
 
@@ -1597,6 +1606,9 @@ class Config:
             **_prometheus_access_kwargs(None, os.environ.get("PROMETHEUS_SANITY_QUERY"),
                                         os.environ.get("PROMETHEUS_SCRAPE_INTERVAL")),
             hpa_webhook_enabled=os.environ.get("HPA_WEBHOOK_ENABLED", "false").lower() in ("1", "true", "yes"),
+            auto_rollout_enabled=os.environ.get("AUTO_ROLLOUT_ENABLED", "false").lower() in ("1", "true", "yes"),
+            auto_rollout_default_enabled=(
+                os.environ.get("AUTO_ROLLOUT_DEFAULT_ENABLED", "false").lower() in ("1", "true", "yes")),
             hpa_adapters=[a.lower() for a in _parse_csv(os.environ.get("HPA_ADAPTERS", ""))],
         )
 

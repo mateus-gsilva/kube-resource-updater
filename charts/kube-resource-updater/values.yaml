@@ -1094,22 +1094,36 @@ webhook:
   ## so running pods pick up the new spec without waiting for an
   ## unrelated event (release, node drain, scale).
   ##
-  ## Hierarchy of opt-in (workload > namespace > helm-default):
+  ## Two separate switches:
   ##
-  ##   metadata.annotations:
-  ##     kube-resource-updater.autoRollout: "true|false"
+  ##   1. `enabled` turns on the MACHINERY only: the watcher in the webhook
+  ##      and the apps/* patch RBAC it needs. On its own it restarts nothing.
+  ##   2. Whether a given workload is restarted is decided per workload by
+  ##      the annotation (first layer that sets it wins):
   ##
-  ## on a Deployment / StatefulSet wins; otherwise the Namespace
-  ## annotation; otherwise this helm-default. Default off because pod
-  ## restarts are visible side-effects — opt in cluster-wide here, opt
-  ## out per-workload via annotation.
+  ##        metadata.annotations:
+  ##          kube-resource-updater.autoRollout: "true|false"
+  ##
+  ##      on the Deployment / StatefulSet / DaemonSet, otherwise on its
+  ##      Namespace, otherwise `defaultEnabled` below (default false).
+  ##
+  ## So with the defaults, `enabled: true` restarts NOTHING until a Namespace
+  ## or workload is annotated `kube-resource-updater.autoRollout: "true"`;
+  ## a workload that is not opted in picks up new values at its next
+  ## restart, and the webhook logs one INFO line per CR change saying so
+  ## (`[auto-rollout] ... not enabled for this workload`, counted in
+  ## resource_updater_webhook_rollout_skipped_not_opted_in_total). Set
+  ## `defaultEnabled: true` to opt in release-wide; an annotation "false" on
+  ## a Namespace or workload still opts it out.
   ##
   ## Debounce coalesces rapid CR updates targeting the same workload —
   ## a multi-CR MR merge results in one rolling restart per affected
   ## workload, not one per CR.
   autoRollout:
-    ## @param webhook.autoRollout.enabled Cluster-wide default for the auto-rollout hierarchy. Per-workload / per-namespace annotations override this.
+    ## @param webhook.autoRollout.enabled Turn on the auto-rollout machinery (watcher + apps/* patch RBAC). Restarts nothing by itself: each workload must be opted in by the `kube-resource-updater.autoRollout` annotation (workload > Namespace) or by `defaultEnabled`.
     enabled: false
+    ## @param webhook.autoRollout.defaultEnabled Release-wide default of the opt-in when neither the workload nor its Namespace sets the `kube-resource-updater.autoRollout` annotation. Needs `enabled: true`. An annotation `"false"` still opts a Namespace / workload out.
+    defaultEnabled: false
     ## @param webhook.autoRollout.debounceSeconds How long to wait after the last CR change before patching the workload's PodTemplate.
     debounceSeconds: 30
     ## Rate limit so one sync that changes many CRs does not restart every
