@@ -419,6 +419,52 @@ config:
   ## @param config.oomFloorEnabled Make OOM bumps sticky via `oom-floor.<container>` annotation
   oomFloorEnabled: true
 
+  ## Memory safety. Everything below is OFF by default; a bare install behaves as
+  ## before. They address "it stabilised, the limit shrank back, and it OOMed".
+  ## Per-workload override: `kube-resource-updater.<key>: "<value>"`.
+  ##
+  ## Long peak window. The emitted memory LIMIT is never below
+  ## max_over_time(working_set[memPeakWindow]) x (1 + memPeakMargin), so a peak that left
+  ## the 7d limit window (a monthly job) cannot be shrunk away. The request is not touched.
+  ## A window longer than the Prometheus retention uses the history that exists. Applies only
+  ## to a computed memory limit (not under keepLimits / raiseLimitsIfNeeded); maxMemoryLimitMi
+  ## still caps it. e.g. "30d".
+  ## @param config.memPeakWindow Long window whose memory working-set peak (+ memPeakMargin) is a floor for the memory limit ("" = off, e.g. "30d")
+  memPeakWindow: ""
+  ## @param config.memPeakMargin Headroom over the long-window peak (0.10 = +10%)
+  memPeakMargin: "0.10"
+  ## Near-miss. A working set that reached this percent of the memory limit the pods ran
+  ## with, inside memRequestWindow, counts as a soft OOM: the OOM bump (same oomBumpFactor,
+  ## same sticky floor, history entry tagged `near-miss`) without a crash. Needs
+  ## kube_pod_container_resource_limits or cAdvisor's container_spec_memory_limit_bytes. A
+  ## limit this tool sizes itself sits at 100/(1+memLimitMargin) % of the 7d peak (90.9% at
+  ## the default margin), so use a value above that, e.g. 95.
+  ## @param config.memNearMissPercent Percent of the memory limit the working set must reach to count as a near-miss (0 = off, e.g. 95)
+  memNearMissPercent: "0"
+  ## Floor decay (opt-in). After this many days without an OOM or near-miss the sticky
+  ## `oom-floor` may step down by oomFloorDecayStepPercent per sync, never below the long peak
+  ## bound or the computed recommendation (it is removed once a step would reach it). Each new
+  ## OOM / near-miss doubles the delay (annotation `oom-decay-backoff.<container>`, capped at 8x).
+  ## @param config.oomFloorDecayDays Days without an OOM / near-miss before the sticky OOM floor may decay (0 = never)
+  oomFloorDecayDays: "0"
+  ## @param config.oomFloorDecayStepPercent Largest step a floor takes down per sync, in percent (also used by cpuThrottleFloorDecayDays)
+  oomFloorDecayStepPercent: "10"
+
+  ## Throttle-aware CPU. OFF by default. When the p95 of
+  ## rate(container_cpu_cfs_throttled_periods_total) / rate(container_cpu_cfs_periods_total)
+  ## (5m steps, largest across pods, over cpuLimitWindow) is above this percent and a CPU limit
+  ## is emitted, the CPU limit is raised by cpuThrottleBumpFactor from the limit the pods run
+  ## with and recorded as the sticky `throttle-floor.<container>` annotation. Ignored (and
+  ## reported as not applicable) when no CPU limit is emitted: emitCpuLimits false, or a
+  ## cpuLimitPolicy other than compute. maxCpuLimitM caps it; like an OOM bump it is exempt
+  ## from maxChangePercent and from the apply thresholds on the way up.
+  ## @param config.cpuThrottleThresholdPercent Throttled share of CFS periods (p95) above which the CPU limit is raised (0 = off, e.g. 10)
+  cpuThrottleThresholdPercent: "0"
+  ## @param config.cpuThrottleBumpFactor Multiplier on the running CPU limit when throttling is detected (1.25 = +25%)
+  cpuThrottleBumpFactor: "1.25"
+  ## @param config.cpuThrottleFloorDecayDays Days without a throttle bump before the throttle floor may decay (0 = never; same step and backoff as the OOM floor)
+  cpuThrottleFloorDecayDays: "0"
+
   ## Sample-quality gates. A percentile is only a recommendation when the
   ## samples in the window describe the workload doing its job. Two cases
   ## where they don't:
