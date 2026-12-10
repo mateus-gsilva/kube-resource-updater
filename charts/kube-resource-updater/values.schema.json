@@ -319,6 +319,7 @@
             "reloadIntervalSeconds": { "type": "integer", "minimum": 1 }
           }
         },
+        "restrictToSelectedNamespaces": { "type": "boolean" },
         "namespaceSelector": { "type": "object" },
         "objectSelector": { "type": "object" },
         "validating": {

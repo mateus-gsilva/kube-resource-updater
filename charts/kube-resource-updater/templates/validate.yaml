@@ -15,6 +15,26 @@ contradictory toggle combo.
 {{- fail "Both cronjob.enabled and webhook.enabled are false — the chart would render no useful workload. Enable at least one (the typical install has both true)." }}
 {{- end }}
 
+{{- /*
+webhook.restrictToSelectedNamespaces renders `kubernetes.io/metadata.name In [...]`
+from config.includeNamespaces into the webhook's namespaceSelector. That is only
+the same selection the sync makes when it is exactly a list of plain names: a
+selector has no globs, no annotation opt-in and no cluster-wide default.
+*/}}
+{{- if include "kube-resource-updater.bool" .Values.webhook.restrictToSelectedNamespaces }}
+{{- if not .Values.config.includeNamespaces }}
+{{- fail "webhook.restrictToSelectedNamespaces=true needs config.includeNamespaces: the namespaceSelector is rendered from that list, and an empty list would leave the webhook with no namespace at all." }}
+{{- end }}
+{{- if include "kube-resource-updater.bool" .Values.config.defaultEnabled }}
+{{- fail "webhook.restrictToSelectedNamespaces=true cannot be combined with config.defaultEnabled=true: defaultEnabled selects every namespace, so there is no list to restrict the webhook to." }}
+{{- end }}
+{{- range .Values.config.includeNamespaces }}
+{{- if regexMatch "[*?]" (toString .) }}
+{{- fail (printf "webhook.restrictToSelectedNamespaces=true needs plain namespace names in config.includeNamespaces, but %q is a glob: a namespaceSelector cannot match globs. List the namespaces by name or leave restrictToSelectedNamespaces off." (toString .)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+
 {{- if and .Values.webhook.enabled (not .Values.webhook.autoRollout.enabled) (eq (.Values.webhook.replicaCount | int) 0) }}
 {{- fail "webhook.enabled=true but webhook.replicaCount=0 — admission would never have a backend. Set replicaCount to 1 (single-runner with failurePolicy: Ignore absorbing restart gaps) or 2+ (HA)." }}
 {{- end }}

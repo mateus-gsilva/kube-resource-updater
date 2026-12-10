@@ -285,6 +285,18 @@ quoted values produce, so every chart branch on a config boolean goes through th
 {{- end -}}
 
 {{/*
+Namespaces the webhook's namespaceSelector is restricted to, as a YAML list, or
+nothing. Only with `webhook.restrictToSelectedNamespaces: true`; validate.yaml has
+already required a plain (glob-free) `config.includeNamespaces` and
+`config.defaultEnabled: false` by then.
+*/}}
+{{- define "kube-resource-updater.webhook.restrictedNamespaces" -}}
+{{- if and (include "kube-resource-updater.bool" .Values.webhook.restrictToSelectedNamespaces) .Values.config.includeNamespaces -}}
+{{- .Values.config.includeNamespaces | uniq | toYaml -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Webhook TLS mode: "self" (in-process cert reconciler, default) or
 "existingSecret" (operator-provided kubernetes.io/tls Secret + chart caBundle).
 */}}

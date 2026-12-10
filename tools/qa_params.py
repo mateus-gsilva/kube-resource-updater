@@ -153,6 +153,7 @@ Run:
 #   section_multi_release_owner                    multi-release — owner label, prune scoping, legacy adoption
 #   section_rollout_replica_dedupe                 autoRollout — replicas dedupe through a resourceVersion-guarded marker
 #   section_chart_webhook_spread                   chart — webhook topologySpreadConstraints
+#   section_chart_webhook_namespace_scope          chart — webhook restrictToSelectedNamespaces
 #   section_pipeline_fuzz                          Seeded pipeline fuzz + regressions (tools/qa_fuzz.py — bridged)
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
@@ -17607,6 +17608,63 @@ def section_chart_webhook_spread() -> None:
     _check("[spread] a non-list value is rejected by the schema", rc != 0, True)
 
 
+def section_chart_webhook_namespace_scope() -> None:
+    """Chart: opt-in `webhook.restrictToSelectedNamespaces` renders a
+    `kubernetes.io/metadata.name In [...]` selector from `config.includeNamespaces`."""
+    _section("chart — webhook restrictToSelectedNamespaces")
+
+    import yaml as _yaml
+    if _webhook_chart_tpl([], "templates/webhook/mutatingwebhookconfiguration.yaml") is None:
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable")
+        return
+
+    def _tpl(sets, show, values=None):
+        return _webhook_chart_tpl(sets, show, values)
+
+    MWC = "templates/webhook/mutatingwebhookconfiguration.yaml"
+
+    # ── restrictToSelectedNamespaces ────────────────────────────────────
+    def _ns_selector(out):
+        doc = _yaml.safe_load(out)
+        return (doc.get("webhooks") or [{}])[0].get("namespaceSelector")
+
+    rc, out = _tpl([], MWC)
+    base_sel = _ns_selector(out) if rc == 0 else None
+    _check("[ns-scope] default selector unchanged: release ns + kube-system NotIn, no In",
+           (rc, [e["operator"] for e in (base_sel or {}).get("matchExpressions", [])]), (0, ["NotIn", "NotIn"]))
+    rc, out = _tpl(["webhook.restrictToSelectedNamespaces=false", "config.includeNamespaces={acme,globex}"], MWC)
+    _check("[ns-scope] off by default even when includeNamespaces is set", _ns_selector(out), base_sel)
+    rc, out = _tpl(["webhook.restrictToSelectedNamespaces=true", "config.includeNamespaces={acme,globex}"], MWC)
+    _check("[ns-scope] on: render ok", rc, 0)
+    sel = _ns_selector(out) if rc == 0 else {}
+    ins = [e for e in (sel or {}).get("matchExpressions", []) if e.get("operator") == "In"]
+    _check("[ns-scope] on: one `kubernetes.io/metadata.name In [acme, globex]` expression",
+           [(e["key"], e["values"]) for e in ins], [("kubernetes.io/metadata.name", ["acme", "globex"])])
+    _check("[ns-scope] on: the NotIn guards stay",
+           sorted(e["values"][0] for e in sel["matchExpressions"] if e["operator"] == "NotIn"), ["kru-ops", "kube-system"])
+    rc, out = _tpl(["webhook.restrictToSelectedNamespaces=true", "webhook.hpa.enabled=true",
+                    "config.includeNamespaces={acme}"], MWC)
+    docs = [w.get("namespaceSelector") for w in (_yaml.safe_load(out) or {}).get("webhooks", [])] if rc == 0 else []
+    _check("[ns-scope] on: the HPA webhook entry is restricted the same way",
+           [any(e.get("operator") == "In" for e in (d or {}).get("matchExpressions", [])) for d in docs], [True, True])
+    rc, out = _tpl(["webhook.restrictToSelectedNamespaces=true"], MWC)
+    _check("[ns-scope] on without includeNamespaces → render fails with a clear message",
+           (rc != 0, "includeNamespaces" in out), (True, True))
+    rc, out = _tpl(["webhook.restrictToSelectedNamespaces=true", "config.includeNamespaces={acme}",
+                    "config.defaultEnabled=true"], MWC)
+    _check("[ns-scope] on with defaultEnabled=true → render fails (selection is cluster-wide)",
+           (rc != 0, "defaultEnabled" in out), (True, True))
+    rc, out = _tpl(["webhook.restrictToSelectedNamespaces=true", "config.includeNamespaces={acme-*}"], MWC)
+    _check("[ns-scope] on with a glob in includeNamespaces → render fails (a selector cannot glob)",
+           (rc != 0, "glob" in out), (True, True))
+    rc, _o = _tpl(["webhook.restrictToSelectedNamespaces=maybe", "config.includeNamespaces={acme}"], MWC)
+    _check("[ns-scope] non-boolean rejected by the schema", rc != 0, True)
+    rc, out = _tpl(["webhook.namespaceSelector.matchLabels.team=a"], MWC)
+    _check("[ns-scope] webhook.namespaceSelector stays configurable (matchLabels merged as In)",
+           (rc, any(e.get("key") == "team" and e.get("operator") == "In"
+                    for e in (_ns_selector(out) or {}).get("matchExpressions", []))), (0, True))
+
+
 def section_pipeline_fuzz() -> None:
     """Bridges tools/qa_fuzz.py: a seeded fuzz of the per-workload pipeline across three syncs
     plus the regressions of the cross-feature review. Its PASS/FAIL lines print inline."""
@@ -20261,6 +20319,7 @@ def main() -> int:
     section_multi_release_owner()
     section_rollout_replica_dedupe()
     section_chart_webhook_spread()
+    section_chart_webhook_namespace_scope()
     section_pipeline_fuzz()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()

@@ -937,6 +937,9 @@ webhook:
   ## @param webhook.caBundle Legacy; only honoured in tls.mode "self" (default empty → the in-process reconciler owns the field, which also overwrites any value set here). For an externally managed cert use webhook.tls.mode=existingSecret + webhook.tls.caBundle.
   caBundle: ""
 
+  ## @param webhook.restrictToSelectedNamespaces Render `kubernetes.io/metadata.name In [config.includeNamespaces]` into the webhook's namespaceSelector, so a defect in the webhook cannot reach any namespace outside the list. Needs a non-empty `config.includeNamespaces` of plain names (no globs) and `config.defaultEnabled: false`, else the render fails. Namespaces opted in only by annotation are NOT reached by the webhook in this mode (the sync still writes their CRs, nothing applies them), so use it when the selection lives in `includeNamespaces`. The `NotIn` guards (release namespace, kube-system) stay.
+  restrictToSelectedNamespaces: false
+
   ## namespaceSelector — only excludes hard-coded system namespaces.
   ##
   ## Opt-in lives in the **annotation** `kube-resource-updater.enabled: "true"`
