@@ -150,6 +150,13 @@ Run:
 #   section_integration_hpa_pipeline               integration — HPA step x thresholds x limit policy x ceilings x isolation x namespaces x RBAC
 #   section_release_review_fixes                   release review — HPA webhook caBundle, existingSecret cert expiry, gitops keeps a skipped CR
 #   section_scrape_interval_config                 config.scrapeInterval — fixed interval, no detection, no warning
+#   section_multi_release_owner                    multi-release — owner label, prune scoping, legacy adoption
+#   section_rollout_replica_dedupe                 autoRollout — replicas dedupe through a resourceVersion-guarded marker
+#   section_chart_webhook_spread                   chart — webhook topologySpreadConstraints
+#   section_chart_webhook_namespace_scope          chart — webhook restrictToSelectedNamespaces
+#   section_multi_release_docs                     docs — two releases in one cluster, owner-label upgrade note
+#   section_owner_identity_hardening               owner identity — unknown, renamed, adopted; label-only stamping
+#   section_rollout_marker_union                   autoRollout — marker is a per-CR generation map
 #   section_pipeline_fuzz                          Seeded pipeline fuzz + regressions (tools/qa_fuzz.py — bridged)
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
@@ -11763,11 +11770,11 @@ def section_writeback_direct_mode() -> None:
         core = _MM()
         return co, core
 
-    def _run(entries, state, *, dry=False, cluster_items=None, apply_result=None):
+    def _run(entries, state, *, dry=False, cluster_items=None, apply_result=None, owner=""):
         co, core = _apis(cluster_items, apply_result)
         with patch("src.writeback_webhook._utcnow", return_value=now):
             res = _apply_direct(entries, state_lookup=state, global_dry_run=dry,
-                                custom_objects_api=co, core_v1_api=core)
+                                custom_objects_api=co, core_v1_api=core, owner=owner)
         return res, co, core
 
     def _apply_calls(co):
@@ -11879,10 +11886,13 @@ def section_writeback_direct_mode() -> None:
 
     # ── Orphan deletion ─────────────────────────────────────────────────
     def _item(ns, name):
+        # Owned by this release: a CR in a namespace that stopped opting in is pruned
+        # through its owner label (an ownerless one only inside the selection).
         return {"metadata": {"namespace": ns, "name": name,
-                             "labels": {"app.kubernetes.io/managed-by": "kube-resource-updater"}}}
+                             "labels": {"app.kubernetes.io/managed-by": "kube-resource-updater",
+                                        "kube-resource-updater.io/owner": "rel.ops"}}}
     items = [_item("ns", "api"), _item("ns", "gone"), _item("old-ns", "x")]
-    res, co, _core = _run([_entry()], {}, cluster_items=items)
+    res, co, _core = _run([_entry()], {}, cluster_items=items, owner="rel.ops")
     lst = co.list_cluster_custom_object.call_args
     _check("[prune] orphan listing filters on the tool's managed-by label",
            (lst.kwargs or {}).get("label_selector") if lst else None,
@@ -12513,7 +12523,8 @@ def section_direct_prune_partial_failure() -> None:
     # ── Prune decisions ─────────────────────────────────────────────────
     def _item(ns, name):
         return {"metadata": {"namespace": ns, "name": name,
-                             "labels": {"app.kubernetes.io/managed-by": "kube-resource-updater"}}}
+                             "labels": {"app.kubernetes.io/managed-by": "kube-resource-updater",
+                                        "kube-resource-updater.io/owner": "rel.ops"}}}
     items = [_item("ns", "api"), _item("ns", "held"), _item("ns", "gone"),
              _item("ns", "skipped"), _item("ns-prom", "x"), _item("ns-broken", "y"),
              _item("old-ns", "z")]
@@ -12526,7 +12537,7 @@ def section_direct_prune_partial_failure() -> None:
     scope = PruneScope(keep={("ns", "api"), ("ns", "held")},
                        blocked_namespaces={"ns-prom", "ns-broken"})
     _apply_direct([entry], state_lookup={}, global_dry_run=False,
-                  custom_objects_api=co, core_v1_api=_MM(), prune_scope=scope)
+                  custom_objects_api=co, core_v1_api=_MM(), prune_scope=scope, owner="rel.ops")
     deleted = sorted((c.args[2], c.args[4]) for c in co.delete_namespaced_custom_object.call_args_list)
     _check("[prune] only genuinely-gone / opted-out / no-longer-opted-in CRs deleted",
            deleted, [("ns", "gone"), ("ns", "skipped"), ("old-ns", "z")])
@@ -14869,7 +14880,7 @@ def section_release_docs_consistency() -> None:
     m = re.search(r"^## Install from Git\n(.*?)(?=^## )", readme, re.S | re.M)
     sec = m.group(1) if m else ""
     tags = set(re.findall(r"v\d+\.\d+\.\d+", sec))
-    _check("[tag] every example pins the same tag, v0.3.1 (0.2.0 has no includeNamespaces)", tags, {"v0.3.1"})
+    _check("[tag] every example pins the same tag, v0.3.2 (0.2.0 has no includeNamespaces)", tags, {"v0.3.2"})
     _check("[tag] the section says the keys need >= 0.3.0", ">= 0.3.0" in sec, True)
 
     cl = open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8").read()
@@ -17070,6 +17081,1030 @@ def section_release_review_fixes() -> None:
                    ("name: web" in content, "cpu: 300m" in content), (True, True))
             _check("[gitops-keep] ...while its sibling is updated and the namespace file is not pruned",
                    ("cpu: 200m" in content, written.get("removed")), (True, None))
+
+
+def section_multi_release_owner() -> None:
+    """Two releases in one cluster: every CR the tool writes carries an owner label
+    (`kube-resource-updater.io/owner: <releaseName>.<releaseNamespace>`), and
+    direct-mode prune plus the "managed CRs remain" warning only consider CRs of
+    their own release. CRs written by <= 0.3.1 carry no owner: they are adopted
+    only inside the namespaces the release currently selects.
+    """
+    _section("multi-release — owner label, prune scoping, legacy adoption")
+
+    import argparse as _argparse
+    import re as _re
+    import tempfile as _tf
+    from unittest.mock import MagicMock as _MM
+    import main as _main
+    from src.config import Config as _Config, CrWritebackConfig as _CRW, ResourceConfig as _RC
+    from src.discovery import NamespaceTarget as _NsT
+    from src.owner import OWNER_LABEL, owner_value
+    from src.webhook_cache import ContainerOverride, ResourceOverride, ResourceOverrideCache, _NamespaceIndex
+    from src.webhook_validate import validate
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback_webhook import (
+        FIELD_MANAGER, LAST_CHANGED_ANNOTATION, MANAGED_BY_LABEL, MANAGED_BY_VALUE,
+        PruneScope, WebhookEntry, _apply_direct, _direct_apply_body, _direct_unchanged,
+        _prune_orphan_files, _render_cr_doc,
+    )
+
+    _check("[const] owner label key", OWNER_LABEL, "kube-resource-updater.io/owner")
+
+    # ── owner_value: <releaseName>.<releaseNamespace>, label-safe ────────
+    valid = _re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$")
+    _check("[owner] release.namespace", owner_value("kru-a", "ops"), "kru-a.ops")
+    _check("[owner] no release name → no owner (legacy single-release mode)", owner_value("", "ops"), "")
+    _check("[owner] no namespace → no owner", owner_value("kru", ""), "")
+    long1 = owner_value("a" * 53, "b" * 40)
+    long2 = owner_value("a" * 53, "b" * 41)
+    _check("[owner] too long → hashed to at most 63 chars", len(long1) <= 63, True)
+    _check("[owner] hashed value is a valid label value", bool(valid.match(long1)), True)
+    _check("[owner] hashing is deterministic", long1 == owner_value("a" * 53, "b" * 40), True)
+    _check("[owner] inputs sharing a long prefix hash to different values", long1 != long2, True)
+    weird = owner_value("my release!", "ns")
+    _check("[owner] invalid characters → valid label value", bool(valid.match(weird)) and len(weird) <= 63, True)
+    _check("[owner] a sanitized value never collides with the clean one", weird != owner_value("my-release-", "ns"), True)
+    ends = owner_value("-edge-", "ns-")
+    _check("[owner] leading/trailing separators → valid label value", bool(valid.match(ends)), True)
+
+    # ── fixtures ─────────────────────────────────────────────────────────
+    def _item(ns, name, owner=None):
+        labels = {MANAGED_BY_LABEL: MANAGED_BY_VALUE}
+        if owner:
+            labels[OWNER_LABEL] = owner
+        return {"metadata": {"namespace": ns, "name": name, "labels": labels}}
+
+    def _entry(ns, name="api", owner=""):
+        return WebhookEntry(namespace=ns, cr_name=name, selector_labels={"app": name},
+                            containers=[{"name": "app", "requests": {"cpu": "200m"}}], owner=owner)
+
+    def _live(owner=None):
+        labels = {MANAGED_BY_LABEL: MANAGED_BY_VALUE}
+        if owner:
+            labels[OWNER_LABEL] = owner
+        return {"containers": {"app": {"requests": {"cpu": "200m"}}},
+                "annotations": {LAST_CHANGED_ANNOTATION: "2026-01-01T00:00:00Z"},
+                "labels": labels, "managed_fields": [{"manager": FIELD_MANAGER, "fieldsV1": {}}],
+                "selector": {"app": "api"}, "uid": "u1", "resource_version": "3"}
+
+    def _run(owner, entries, items, *, keep=(), selected=(), state=None):
+        co = _MM()
+        co.api_client.call_api.side_effect = lambda *a, **k: {
+            "metadata": {"uid": "u", "resourceVersion": "1"},
+            "spec": {"containers": k["body"]["spec"]["containers"]}}
+        co.list_cluster_custom_object.return_value = {"items": items}
+        scope = PruneScope(keep=set(keep), selected_namespaces=set(selected))
+        _apply_direct(entries, state_lookup=state or {}, global_dry_run=False,
+                      custom_objects_api=co, core_v1_api=_MM(), prune_scope=scope, owner=owner)
+        deleted = sorted((c.args[2], c.args[4]) for c in co.delete_namespaced_custom_object.call_args_list)
+        return co, deleted
+
+    A, B = "kru-a.ops", "kru-b.ops"
+
+    # ── written CRs carry the owner ──────────────────────────────────────
+    body = _direct_apply_body(_entry("ns-a", owner=A), None)
+    _check("[write] direct apply body carries managed-by AND owner",
+           body["metadata"]["labels"], {MANAGED_BY_LABEL: MANAGED_BY_VALUE, OWNER_LABEL: A})
+    _check("[write] no owner configured → the legacy label set, unchanged",
+           _direct_apply_body(_entry("ns-a"), None)["metadata"]["labels"], {MANAGED_BY_LABEL: MANAGED_BY_VALUE})
+    _check("[write] a live CR without the owner label is not 'unchanged' (stamped on next write)",
+           _direct_unchanged(_direct_apply_body(_entry("ns-a", owner=A), _live()), _live()), False)
+    _check("[write] a live CR already stamped with the owner is unchanged",
+           _direct_unchanged(_direct_apply_body(_entry("ns-a", owner=A), _live(A)), _live(A)), True)
+    doc = _render_cr_doc(_entry("ns-a", owner=A))
+    _check("[write] gitops-rendered CR carries the owner label too",
+           doc["metadata"]["labels"].get(OWNER_LABEL), A)
+    _check("[write] gitops-rendered CR without an owner has none",
+           OWNER_LABEL in _render_cr_doc(_entry("ns-a"))["metadata"]["labels"], False)
+
+    # ── two releases, disjoint selections: never delete each other's CRs ─
+    items = [_item("ns-a", "api", A), _item("ns-a", "gone", A),
+             _item("ns-b", "api", B), _item("ns-b", "gone-b", B)]
+    co_a, deleted_a = _run(A, [_entry("ns-a", owner=A)], items, keep={("ns-a", "api")}, selected={"ns-a"},
+                           state={("ns-a", "api"): _live(A)})
+    _check("[prune] release A deletes only its own orphan; release B's CRs survive", deleted_a, [("ns-a", "gone")])
+    co_b, deleted_b = _run(B, [_entry("ns-b", owner=B)], items, keep={("ns-b", "api")}, selected={"ns-b"},
+                           state={("ns-b", "api"): _live(B)})
+    _check("[prune] release B deletes only its own orphan; release A's CRs survive", deleted_b, [("ns-b", "gone-b")])
+    _, deleted_x = _run(A, [_entry("ns-a", owner=A)], items + [_item("ns-a", "borrowed", B)],
+                        keep={("ns-a", "api")}, selected={"ns-a"}, state={("ns-a", "api"): _live(A)})
+    _check("[prune] another release's CR inside this release's namespace is still not deleted",
+           deleted_x, [("ns-a", "gone")])
+    co_new, _d = _run(A, [_entry("ns-a", owner=A)], [], selected={"ns-a"})
+    _check("[write] a new CR is applied with the owner label",
+           co_new.api_client.call_api.call_args.kwargs["body"]["metadata"]["labels"].get(OWNER_LABEL), A)
+
+    # ── legacy (<= 0.3.1) CRs carry no owner ─────────────────────────────
+    legacy = [_item("ns-a", "api"), _item("ns-a", "legacy-gone"), _item("ns-c", "legacy-elsewhere")]
+    co_l, deleted_l = _run(A, [_entry("ns-a", owner=A)], legacy, keep={("ns-a", "api")}, selected={"ns-a"},
+                           state={("ns-a", "api"): _live()})
+    _check("[legacy] an ownerless orphan inside the selection is adopted and pruned",
+           ("ns-a", "legacy-gone") in deleted_l, True)
+    _check("[legacy] an ownerless CR outside the selection is never pruned",
+           ("ns-c", "legacy-elsewhere") in deleted_l, False)
+    _check("[legacy] a kept ownerless CR is re-applied so the owner gets stamped",
+           co_l.api_client.call_api.call_args.kwargs["body"]["metadata"]["labels"].get(OWNER_LABEL), A)
+    _co, deleted_none = _run(A, [_entry("ns-a", owner=A)], legacy, keep={("ns-a", "api")}, selected=set(),
+                             state={("ns-a", "api"): _live(A)})
+    _check("[legacy] with the selection unknown, ownerless CRs outside the entries' namespaces survive",
+           ("ns-c", "legacy-elsewhere") in deleted_none, False)
+    _co, deleted_old = _run("", [_entry("ns-a")], legacy, keep={("ns-a", "api")}, state={("ns-a", "api"): _live()})
+    _check("[legacy] no identity: ownerless orphans are pruned inside the selection only, never cluster-wide",
+           deleted_old, [("ns-a", "legacy-gone")])
+
+    # ── a live CR owned by another release is never overwritten ──────────
+    co_f, _d = _run(A, [_entry("ns-a", owner=A)], [], selected={"ns-a"}, state={("ns-a", "api"): _live(B)})
+    _check("[conflict] a CR another release owns is skipped, not taken over",
+           co_f.api_client.call_api.called, False)
+
+    # ── the 'managed CRs remain' warning counts only this release ────────
+    def _warns(owner, items):
+        co = _MM()
+        co.list_cluster_custom_object.return_value = {"items": items}
+        with patch("main.client") as mclient, patch("main._log") as mlog:
+            mclient.CustomObjectsApi.return_value = co
+            _main._warn_if_managed_crs_remain(owner)
+        return [c.args[0] % c.args[1:] for c in mlog.warning.call_args_list]
+    mixed = [_item("ns-a", "x", A), _item("ns-b", "y", B), _item("ns-c", "z")]
+    w = [m for m in _warns(A, mixed) if "remain" in m]
+    _check("[remain] only this release's CRs are counted (1 CR, 1 namespace)",
+           len(w) == 1 and " 1 managed" in w[0] and "1 namespace" in w[0], True)
+    _check("[remain] nothing of this release left → no 'remain' warning",
+           [m for m in _warns(A, [_item("ns-b", "y", B), _item("ns-c", "z")]) if "remain" in m], [])
+    w0 = _warns("", mixed)
+    _check("[remain] no identity: only ownerless CRs count (an owned CR is never this release's to report)",
+           len(w0) == 1 and " 1 managed" in w0[0], True)
+
+    # ── cmd_sync hands the owner and the selection to the write-back ─────
+    cfg = _Config(gitlab_url="", gitlab_token="", gitlab_username="", git_author_name="k",
+                  git_author_email="k@e", dry_run=False, create_mr=True, min_cpu_limit_m=0,
+                  min_memory_limit_mi=0, prometheus_url="http://prom:9090", resource=_RC(),
+                  cr_writeback=_CRW(repo_url="", path=""), writeback_mode="direct",
+                  release_name="kru-a", release_namespace="ops")
+    _check("[config] Config.owner = releaseName.releaseNamespace", cfg.owner, A)
+    rec = _WRec(name="api", namespace="ns-a", target_kind="Deployment", target_name="api",
+                containers=[_CRec(container_name="app")])
+    captured: dict = {}
+    with patch("main.Config") as mock_cfg_cls, \
+         patch("main._log_module.setup"), patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), \
+         patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns-a", annotations={})]), \
+         patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
+         patch("src.writeback_webhook.fetch_oom_state", return_value={}), \
+         patch("src.writeback_webhook.detect_oom_events", return_value={}), \
+         patch("main.write_back_webhook_all", side_effect=lambda **kw: captured.update(kw)):
+        mock_cfg_cls.load.return_value = cfg
+        rc = _main.cmd_sync(_argparse.Namespace(mr=None))
+    _check("[sync] direct sync exits 0", rc, 0)
+    _check("[sync] write-back receives the release owner", captured.get("owner"), A)
+    _check("[sync] prune scope carries the namespaces this release selects",
+           getattr(captured.get("prune_scope"), "selected_namespaces", None), {"ns-a"})
+
+    # ── config plumbing: chart ConfigMap -> Config ───────────────────────
+    with _tf.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fh:
+        fh.write("config:\n  prometheusUrl: http://p\n  releaseNamespace: ops\n  releaseName: kru-a\n")
+        path = fh.name
+    _check("[config] releaseName + releaseNamespace read from the ConfigMap → owner",
+           _Config.from_file(path).owner, A)
+    os.unlink(path)
+    _check("[config] a ConfigMap without releaseName (pre-0.3.2) → no owner", _Config(
+        gitlab_url="", gitlab_token="", gitlab_username="", git_author_name="k", git_author_email="k@e",
+        dry_run=False, create_mr=True, min_cpu_limit_m=0, min_memory_limit_mi=0, prometheus_url="",
+        resource=_RC(), cr_writeback=_CRW(repo_url="", path=""), release_namespace="ops").owner, "")
+
+    # ── gitops: separate paths never prune each other; same path honours the owner ──
+    def _file(owner, ns):
+        lab = f"    {OWNER_LABEL}: {owner}\n" if owner else ""
+        return ("---\napiVersion: kube-resource-updater.io/v1\nkind: ResourceOverride\n"
+                f"metadata:\n  name: api\n  namespace: {ns}\n  labels:\n"
+                f"    app.kubernetes.io/managed-by: kube-resource-updater\n{lab}"
+                "spec:\n  selector:\n    matchLabels:\n      app: api\n"
+                "  containers:\n    - name: app\n      requests:\n        cpu: 100m\n")
+    with _tf.TemporaryDirectory() as repo:
+        for rel, ns, owner in (("rel-a", "ns-a", A), ("rel-a", "ns-gone", A), ("rel-b", "ns-b", B),
+                               ("shared", "ns-mine", A), ("shared", "ns-theirs", B), ("shared", "ns-old", None)):
+            d = os.path.join(repo, rel)
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, f"{ns}.resource-override.yaml"), "w") as fh:
+                fh.write(_file(owner, ns))
+        keep_a = [_entry("ns-a", owner=A)]
+        pruned = _prune_orphan_files(repo, keep_a, "rel-a", owner=A)
+        _check("[gitops] a release prunes only inside its own path",
+               pruned, ["rel-a/ns-gone.resource-override.yaml"])
+        pruned_shared = sorted(_prune_orphan_files(repo, [_entry("ns-keep", owner=A)], "shared", owner=A))
+        _check("[gitops] a shared path: another release's file is never pruned; own + legacy files are",
+               pruned_shared, ["shared/ns-mine.resource-override.yaml", "shared/ns-old.resource-override.yaml"])
+
+    # ── the chart hands the release name to the sync and the webhook ─────
+    chart = _webhook_chart_tpl([], "templates/configmap.yaml")
+    if chart is None:
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable — skipping the ConfigMap render")
+    else:
+        _check("[chart] ConfigMap carries releaseName next to releaseNamespace (the owner label's inputs)",
+               (chart[0], 'releaseName: "kru"' in chart[1], 'releaseNamespace: "kru-ops"' in chart[1]),
+               (0, True, True))
+
+    # ── the validating webhook is release-agnostic ───────────────────────
+    def _ro(name, owner_sel):
+        return ResourceOverride(namespace="ns-a", name=name, selector_match_labels=owner_sel,
+                                containers=(ContainerOverride(name="app", requests={"cpu": "1m"}, limits={}),))
+    cache = ResourceOverrideCache(_MM())
+    cache._index["ns-a"] = _NamespaceIndex(overrides={"from-release-b": _ro("from-release-b", {"app": "api"})})
+    cache._ready.set()
+    review = {"request": {"uid": "u1", "object": {
+        "metadata": {"namespace": "ns-a", "name": "from-release-a", "labels": {OWNER_LABEL: A}},
+        "spec": {"selector": {"matchLabels": {"app": "api"}},
+                 "containers": [{"name": "app", "requests": {"cpu": "2m"}}]}}}}
+    resp = validate(review, cache)["response"]
+    _check("[validate] cross-release selector overlap in one namespace is rejected",
+           (resp["allowed"], "from-release-b" in resp.get("status", {}).get("message", "")), (False, True))
+    disjoint = {"request": {"uid": "u2", "object": {
+        "metadata": {"namespace": "ns-a", "name": "from-release-a", "labels": {OWNER_LABEL: A}},
+        "spec": {"selector": {"matchLabels": {"app": "worker"}},
+                 "containers": [{"name": "app", "requests": {"cpu": "2m"}}]}}}}
+    _check("[validate] a non-overlapping CR of another release is allowed",
+           validate(disjoint, cache)["response"]["allowed"], True)
+
+
+def section_rollout_replica_dedupe() -> None:
+    """autoRollout with 2+ webhook replicas: one CR change restarts a workload once.
+
+    Every replica handles the CR watch event. Before stamping `restartedAt`, a
+    replica reads the workload and PATCHes `kube-resource-updater.io/rolled-for:
+    <marker>` together with the restart, guarded by the resourceVersion it read
+    (optimistic concurrency). The replica that wins restarts; the loser's PATCH
+    conflicts, it re-reads, sees its own marker and skips.
+    """
+    _section("autoRollout — replicas dedupe through a resourceVersion-guarded marker")
+
+    import threading as _th
+    from types import SimpleNamespace as _NS
+    from unittest.mock import MagicMock as _MM
+    from kubernetes.client.rest import ApiException
+    from src.webhook_cache import ContainerOverride, ResourceOverride
+    from src.webhook_rollout import RolloutTrigger
+
+    ROLLED = "kube-resource-updater.io/rolled-for"
+    # The metrics registry is process-global (an earlier bridged suite leaves it strict
+    # for another component): count through a stand-in.
+    _mp = patch("src.webhook_rollout._metrics")
+    metrics_mock = _mp.start()
+
+    class FakeApps:
+        """Deployments with real resourceVersion semantics: a PATCH that carries a
+        stale `metadata.resourceVersion` gets 409; every accepted write bumps it."""
+
+        def __init__(self, names, barrier=None):
+            self.rv = {n: 100 for n in names}
+            self.ann = {n: {} for n in names}
+            self.restarts = {n: 0 for n in names}
+            self.patches: list = []
+            self.noise_before_patch = 0
+            self.barrier = barrier
+            self._lock = _th.Lock()
+            self._first_read = _th.local()
+
+        def _obj(self, n):
+            o = _MM()
+            o.metadata.name = n
+            o.metadata.annotations = dict(self.ann[n])
+            o.metadata.resource_version = str(self.rv[n])
+            o.metadata.generation = 1
+            o.spec.template.metadata.labels = {"app": n}
+            o.status = None
+            return o
+
+        def list_namespaced_deployment(self, ns):
+            return _NS(items=[self._obj(n) for n in self.rv])
+
+        def list_namespaced_stateful_set(self, ns):
+            return _NS(items=[])
+
+        def list_namespaced_daemon_set(self, ns):
+            return _NS(items=[])
+
+        def read_namespaced_deployment(self, name, ns):
+            with self._lock:
+                o = self._obj(name)
+            if self.barrier is not None and not getattr(self._first_read, "done", False):
+                self._first_read.done = True
+                self.barrier.wait(timeout=5)  # both replicas hold the same resourceVersion
+            return o
+
+        def patch_namespaced_deployment(self, name, ns, body):
+            with self._lock:
+                if self.noise_before_patch:
+                    self.noise_before_patch -= 1
+                    self.rv[name] += 1  # a controller status write lands in between
+                want = (body.get("metadata") or {}).get("resourceVersion")
+                if want is not None and str(want) != str(self.rv[name]):
+                    raise ApiException(status=409, reason="Conflict")
+                self.patches.append(body)
+                self.ann[name].update((body.get("metadata") or {}).get("annotations") or {})
+                if "kubectl.kubernetes.io/restartedAt" in (
+                        ((body.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations", {}):
+                    self.restarts[name] += 1
+                self.rv[name] += 1
+
+    def _ro(name, cpu="100m", uid="uid-a", gen=1):
+        return ResourceOverride(namespace="ns", name=name, selector_match_labels={"app": name},
+                                containers=(ContainerOverride(name="c", requests={"cpu": cpu}, limits={}),),
+                                uid=uid, generation=gen)
+
+    ns_cache = _MM()
+    ns_cache.annotations.return_value = {}
+    ns_cache.is_enabled.return_value = True
+
+    def _trig(apps):
+        return RolloutTrigger(apps_api=apps, ns_cache=ns_cache, helm_default_enabled=True,
+                              debounce_seconds=1, max_concurrent=0)
+
+    def _feed(trigs, ro, old=None):
+        for t in trigs:
+            t.handle_event("MODIFIED", ro, old)
+
+    # ── two replicas, strictly interleaved: both read the same resourceVersion ──
+    apps = FakeApps(["a"], barrier=_th.Barrier(2))
+    t1, t2 = _trig(apps), _trig(apps)
+    for t in (t1, t2):
+        t.seed([_ro("a", "100m", gen=1)])
+    _feed((t1, t2), _ro("a", "200m", gen=2))
+    errs: list = []
+
+    def _fire(t):
+        try:
+            t._fire_due(force=True)
+        except Exception as exc:  # noqa: BLE001
+            errs.append(exc)
+    threads = [_th.Thread(target=_fire, args=(t,)) for t in (t1, t2)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(10)
+    _check("[race] two replicas, one CR change → exactly one restart", apps.restarts["a"], 1)
+    _check("[race] the loser raised nothing", errs, [])
+    _check("[race] one restart counted, one deduplicated",
+           (sum(1 for c in metrics_mock.inc.call_args_list
+                if c.args[0] == "resource_updater_webhook_rollout_restarts_total"),
+            sum(1 for c in metrics_mock.inc.call_args_list
+                if c.args[0] == "resource_updater_webhook_rollout_deduplicated_total")), (1, 1))
+    _check("[race] the workload carries the marker of the CR change",
+           apps.ann["a"].get(ROLLED), "uid-a/2")
+    _check("[race] the winner's PATCH was resourceVersion-guarded",
+           all((p.get("metadata") or {}).get("resourceVersion") for p in apps.patches), True)
+    _check("[race] the loser still tracks the rollout (maxConcurrent stays honest across replicas)",
+           sorted((len(t._in_flight)) for t in (t1, t2)), [1, 1])
+
+    # ── sequential: the second replica fires after the first finished ───────────
+    apps = FakeApps(["a"])
+    t1, t2 = _trig(apps), _trig(apps)
+    for t in (t1, t2):
+        t.seed([_ro("a", "100m", gen=1)])
+    _feed((t1, t2), _ro("a", "200m", gen=2))
+    t1._fire_due(force=True)
+    t2._fire_due(force=True)
+    _check("[seq] replica 2 fires after replica 1 → still one restart", apps.restarts["a"], 1)
+
+    # ── a later CR change restarts again, once ──────────────────────────────────
+    _feed((t1, t2), _ro("a", "300m", gen=3), _ro("a", "200m", gen=2))
+    t1._fire_due(force=True)
+    t2._fire_due(force=True)
+    _check("[seq] the next CR change → one more restart (two in total)", apps.restarts["a"], 2)
+    # content flips back to an earlier value: a new generation, a new marker.
+    _feed((t1, t2), _ro("a", "200m", gen=4), _ro("a", "300m", gen=3))
+    t2._fire_due(force=True)
+    t1._fire_due(force=True)
+    _check("[seq] A -> B -> A content change still restarts (marker is the generation, not the content)",
+           apps.restarts["a"], 3)
+
+    # ── a controller write between read and PATCH: retry, still one restart ─────
+    apps = FakeApps(["a"])
+    apps.noise_before_patch = 2
+    t1 = _trig(apps)
+    t1.seed([_ro("a", "100m", gen=1)])
+    t1.handle_event("MODIFIED", _ro("a", "200m", gen=2), None)
+    t1._fire_due(force=True)
+    _check("[cas] unrelated resourceVersion bumps are retried, the restart lands once",
+           (apps.restarts["a"], t1.stats()[0]), (1, 0))
+
+    # ── persistent conflicts: bounded, re-queued like any failed PATCH ──────────
+    apps = FakeApps(["a"])
+    apps.noise_before_patch = 50
+    t1 = _trig(apps)
+    t1.seed([_ro("a", "100m", gen=1)])
+    t1.handle_event("MODIFIED", _ro("a", "200m", gen=2), None)
+    t1._fire_due(force=True)
+    _check("[cas] endless conflicts do not restart and the entry is re-queued with backoff",
+           (apps.restarts["a"], t1.stats()[0]), (0, 1))
+
+    # ── two CRs hitting one workload inside the debounce window ─────────────────
+    apps = FakeApps(["a"])
+    t1, t2 = _trig(apps), _trig(apps)
+    shared = lambda n, uid, gen, cpu: ResourceOverride(  # noqa: E731
+        namespace="ns", name=n, selector_match_labels={"app": "a"},
+        containers=(ContainerOverride(name=n, requests={"cpu": cpu}, limits={}),), uid=uid, generation=gen)
+    for t in (t1, t2):
+        t.seed([shared("cr1", "u1", 1, "1m"), shared("cr2", "u2", 1, "1m")])
+    _feed((t1, t2), shared("cr1", "u1", 2, "2m"))
+    _feed((t1, t2), shared("cr2", "u2", 2, "2m"))
+    t1._fire_due(force=True)
+    t2._fire_due(force=True)
+    _check("[multi-cr] two CRs, two replicas, one debounce window → one restart", apps.restarts["a"], 1)
+
+    # ── a restart that fails, then retried, leaves one marker and one restart ───
+    apps = FakeApps(["a"])
+    t1 = _trig(apps)
+    t1.seed([_ro("a", "100m", gen=1)])
+    t1.handle_event("MODIFIED", _ro("a", "200m", gen=2), None)
+    orig = apps.patch_namespaced_deployment
+    state = {"n": 0}
+
+    def _flaky(name, ns, body):
+        state["n"] += 1
+        if state["n"] == 1:
+            raise ApiException(status=500, reason="boom")
+        return orig(name, ns, body)
+    apps.patch_namespaced_deployment = _flaky
+    t1._fire_due(force=True)
+    _check("[retry] a failed PATCH writes no marker and is re-queued", (apps.ann["a"].get(ROLLED), t1.stats()[0]), (None, 1))
+    t1._fire_due(force=True)
+    _check("[retry] the retry restarts once", apps.restarts["a"], 1)
+
+    # ── dry run never reads or writes the workload ──────────────────────────────
+    apps = FakeApps(["a"])
+    t1 = RolloutTrigger(apps_api=apps, ns_cache=ns_cache, helm_default_enabled=True, debounce_seconds=1, dry_run=True)
+    t1.seed([_ro("a", "100m", gen=1)])
+    t1.handle_event("MODIFIED", _ro("a", "200m", gen=2), None)
+    t1._fire_due(force=True)
+    _check("[dry-run] no PATCH, no marker", (apps.patches, apps.ann["a"]), ([], {}))
+
+    _mp.stop()
+
+    # ── chart + docs ────────────────────────────────────────────────────────────
+    root = os.path.join(os.path.dirname(__file__), "..")
+    ref = open(os.path.join(root, "docs", "reference.md"), encoding="utf-8").read()
+    _check("[docs] reference documents the cross-replica marker", ROLLED in ref, True)
+    vals = open(os.path.join(root, "charts", "kube-resource-updater", "values.yaml"), encoding="utf-8").read()
+    _check("[docs] values.yaml no longer tells operators to disable autoRollout for 2+ replicas",
+           "Set `webhook.autoRollout.enabled: false` if running" in vals, False)
+    from src import metrics as _metrics
+    _check("[metrics] a deduplicated-restart counter exists",
+           "resource_updater_webhook_rollout_deduplicated_total" in {s.name for s in _metrics.CATALOG}, True)
+    _check("[docs] reference lists the new counter",
+           "resource_updater_webhook_rollout_deduplicated_total" in ref, True)
+
+
+def _webhook_chart_tpl(sets, show, values=None):
+    """`helm template` of the chart with the webhook on (direct write-back, release `kru` in `kru-ops`);
+    returns `(returncode, stdout + stderr)`, or None when helm or the chart is unavailable."""
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        return None
+    cmd = [helm, "template", "kru", chart_dir, "--namespace", "kru-ops",
+           "--set", "config.prometheusUrl=http://p:9090", "--set", "config.writebackMode=direct",
+           "--set", "webhook.enabled=true", "--show-only", show]
+    for kv in sets:
+        cmd += ["--set", kv]
+    for f in values or []:
+        cmd += ["-f", f]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    return r.returncode, r.stdout + r.stderr
+
+
+def section_chart_webhook_spread() -> None:
+    """Chart: `webhook.topologySpreadConstraints` on the webhook Deployment."""
+    _section("chart — webhook topologySpreadConstraints")
+
+    import yaml as _yaml
+    if _webhook_chart_tpl([], "templates/webhook/deployment.yaml") is None:
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable")
+        return
+
+    def _tpl(sets, show, values=None):
+        return _webhook_chart_tpl(sets, show, values)
+
+    DEP = "templates/webhook/deployment.yaml"
+
+    # ── topologySpreadConstraints ───────────────────────────────────────
+    rc, out = _tpl([], DEP)
+    _check("[spread] default render ok", rc, 0)
+    _check("[spread] default (empty list) renders no topologySpreadConstraints", "topologySpreadConstraints" in out, False)
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        vf = os.path.join(td, "spread.yaml")
+        with open(vf, "w") as fh:
+            fh.write("webhook:\n  replicaCount: 2\n  topologySpreadConstraints:\n"
+                     "    - maxSkew: 1\n      topologyKey: kubernetes.io/hostname\n"
+                     "      whenUnsatisfiable: ScheduleAnyway\n"
+                     "    - maxSkew: 1\n      topologyKey: topology.kubernetes.io/zone\n"
+                     "      whenUnsatisfiable: DoNotSchedule\n"
+                     "      labelSelector:\n        matchLabels:\n          custom: label\n")
+        rc, out = _tpl([], DEP, [vf])
+        _check("[spread] render with constraints ok", rc, 0)
+        doc = _yaml.safe_load(out) if rc == 0 else {}
+        tsc = (((doc.get("spec") or {}).get("template") or {}).get("spec") or {}).get("topologySpreadConstraints") or []
+        _check("[spread] two constraints rendered (hostname + zone)",
+               [c.get("topologyKey") for c in tsc], ["kubernetes.io/hostname", "topology.kubernetes.io/zone"])
+        sel_labels = ((doc.get("spec") or {}).get("selector") or {}).get("matchLabels") or {}
+        _check("[spread] a constraint without labelSelector gets the webhook's pod selector",
+               (tsc[0].get("labelSelector") or {}).get("matchLabels") if tsc else None, sel_labels)
+        _check("[spread] a constraint with its own labelSelector keeps it",
+               (tsc[1].get("labelSelector") or {}).get("matchLabels") if len(tsc) > 1 else None, {"custom": "label"})
+    rc, _o = _tpl(["webhook.topologySpreadConstraints=nope"], DEP)
+    _check("[spread] a non-list value is rejected by the schema", rc != 0, True)
+
+
+def section_chart_webhook_namespace_scope() -> None:
+    """Chart: opt-in `webhook.restrictToSelectedNamespaces` renders a
+    `kubernetes.io/metadata.name In [...]` selector from `config.includeNamespaces`."""
+    _section("chart — webhook restrictToSelectedNamespaces")
+
+    import yaml as _yaml
+    if _webhook_chart_tpl([], "templates/webhook/mutatingwebhookconfiguration.yaml") is None:
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable")
+        return
+
+    def _tpl(sets, show, values=None):
+        return _webhook_chart_tpl(sets, show, values)
+
+    MWC = "templates/webhook/mutatingwebhookconfiguration.yaml"
+
+    # ── restrictToSelectedNamespaces ────────────────────────────────────
+    def _ns_selector(out):
+        doc = _yaml.safe_load(out)
+        return (doc.get("webhooks") or [{}])[0].get("namespaceSelector")
+
+    rc, out = _tpl([], MWC)
+    base_sel = _ns_selector(out) if rc == 0 else None
+    _check("[ns-scope] default selector unchanged: release ns + kube-system NotIn, no In",
+           (rc, [e["operator"] for e in (base_sel or {}).get("matchExpressions", [])]), (0, ["NotIn", "NotIn"]))
+    rc, out = _tpl(["webhook.restrictToSelectedNamespaces=false", "config.includeNamespaces={acme,globex}"], MWC)
+    _check("[ns-scope] off by default even when includeNamespaces is set", _ns_selector(out), base_sel)
+    rc, out = _tpl(["webhook.restrictToSelectedNamespaces=true", "config.includeNamespaces={acme,globex}"], MWC)
+    _check("[ns-scope] on: render ok", rc, 0)
+    sel = _ns_selector(out) if rc == 0 else {}
+    ins = [e for e in (sel or {}).get("matchExpressions", []) if e.get("operator") == "In"]
+    _check("[ns-scope] on: one `kubernetes.io/metadata.name In [acme, globex]` expression",
+           [(e["key"], e["values"]) for e in ins], [("kubernetes.io/metadata.name", ["acme", "globex"])])
+    _check("[ns-scope] on: the NotIn guards stay",
+           sorted(e["values"][0] for e in sel["matchExpressions"] if e["operator"] == "NotIn"), ["kru-ops", "kube-system"])
+    rc, out = _tpl(["webhook.restrictToSelectedNamespaces=true", "webhook.hpa.enabled=true",
+                    "config.includeNamespaces={acme}"], MWC)
+    docs = [w.get("namespaceSelector") for w in (_yaml.safe_load(out) or {}).get("webhooks", [])] if rc == 0 else []
+    _check("[ns-scope] on: the HPA webhook entry is restricted the same way",
+           [any(e.get("operator") == "In" for e in (d or {}).get("matchExpressions", [])) for d in docs], [True, True])
+    rc, out = _tpl(["webhook.restrictToSelectedNamespaces=true"], MWC)
+    _check("[ns-scope] on without includeNamespaces → render fails with a clear message",
+           (rc != 0, "includeNamespaces" in out), (True, True))
+    rc, out = _tpl(["webhook.restrictToSelectedNamespaces=true", "config.includeNamespaces={acme}",
+                    "config.defaultEnabled=true"], MWC)
+    _check("[ns-scope] on with defaultEnabled=true → render fails (selection is cluster-wide)",
+           (rc != 0, "defaultEnabled" in out), (True, True))
+    rc, out = _tpl(["webhook.restrictToSelectedNamespaces=true", "config.includeNamespaces={acme-*}"], MWC)
+    _check("[ns-scope] on with a glob in includeNamespaces → render fails (a selector cannot glob)",
+           (rc != 0, "glob" in out), (True, True))
+    rc, _o = _tpl(["webhook.restrictToSelectedNamespaces=maybe", "config.includeNamespaces={acme}"], MWC)
+    _check("[ns-scope] non-boolean rejected by the schema", rc != 0, True)
+    rc, out = _tpl(["webhook.namespaceSelector.matchLabels.team=a"], MWC)
+    _check("[ns-scope] webhook.namespaceSelector stays configurable (matchLabels merged as In)",
+           (rc, any(e.get("key") == "team" and e.get("operator") == "In"
+                    for e in (_ns_selector(out) or {}).get("matchExpressions", []))), (0, True))
+
+
+def section_multi_release_docs() -> None:
+    """Public docs describe two releases in one cluster and the 0.3.2 upgrade note."""
+    _section("docs — two releases in one cluster, owner-label upgrade note")
+
+    root = os.path.join(os.path.dirname(__file__), "..")
+    ref = open(os.path.join(root, "docs", "reference.md"), encoding="utf-8").read()
+    cl = open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8").read()
+    chart_readme = open(os.path.join(root, "charts", "kube-resource-updater", "README.md"), encoding="utf-8").read()
+    entry = cl.split("## 0.3.2")[1].split("## 0.3.1")[0] if "## 0.3.2" in cl else ""
+    _check("[changelog] 0.3.2 entry present, titled Multi-release safety",
+           "## 0.3.2 — Multi-release safety (2026-12-10)" in cl, True)
+    _check("[changelog] the entry opens with an Upgrade note about the owner label",
+           "Upgrade note" in entry[:1500] and "kube-resource-updater.io/owner" in entry[:2500], True)
+    _check("[changelog] the note says ownerless CRs are adopted only inside the selection",
+           "adopt" in entry and "selection" in entry, True)
+    _check("[changelog] covers all four fixes",
+           all(t in entry for t in ("topologySpreadConstraints", "restrictToSelectedNamespaces", "rolled-for")), True)
+    _check("[docs] reference has a section on two releases in one cluster",
+           "Two releases in one cluster" in ref and "kube-resource-updater.io/owner" in ref, True)
+    _check("[docs] reference says the validating webhook rejects cross-release overlap",
+           "cross-release" in ref.lower() or "across releases" in ref.lower(), True)
+    _check("[docs] chart README documents restrictToSelectedNamespaces and topologySpreadConstraints",
+           "restrictToSelectedNamespaces" in chart_readme and "webhook.topologySpreadConstraints" in chart_readme, True)
+    _check("[docs] chart README says the second release sets crds.install=false",
+           "crds.install" in chart_readme and "second release" in chart_readme.lower(), True)
+    _check("[docs] reference documents config.owner, config.adoptOwners and the manual relabel",
+           all(t in ref for t in ("config.owner", "config.adoptOwners", "kubectl label", "--overwrite")), True)
+    _check("[docs] reference says a shared gitops path is not made safe by the safeguard (files are overwritten)",
+           "Sharing a path does not make two releases safe" in ref, True)
+    _check("[changelog] the upgrade note names config.owner, config.adoptOwners and chart + image moving together",
+           all(t in entry for t in ("config.owner", "adoptOwners", "chart and image")), True)
+    vals = open(os.path.join(root, "charts", "kube-resource-updater", "values.yaml"), encoding="utf-8").read()
+    _check("[values] the topologySpreadConstraints example uses matchLabelKeys: [pod-template-hash]",
+           "matchLabelKeys" in vals and "pod-template-hash" in vals, True)
+    import re as _re
+    _check("[values] the example spreads zones with ScheduleAnyway (a rolling update cannot wedge)",
+           bool(_re.search(r"topology\.kubernetes\.io/zone\s*\n(?:\s*##\s+)?\s*whenUnsatisfiable: ScheduleAnyway", vals)), True)
+    block = vals.split("@param webhook.topologySpreadConstraints", 1)[-1].split("  topologySpreadConstraints: []", 1)[0]
+    _check("[values] ...and names the Kubernetes version matchLabelKeys needs", "1.27" in block, True)
+
+
+def section_owner_identity_hardening() -> None:
+    """Owner label under an unknown / renamed / moved release identity.
+
+    (a) No release identity (ConfigMap without releaseName: image bumped before the
+        chart, chart rollback): never delete a CR carrying ANY owner label and never
+        remove an existing owner label, in direct and gitops mode; one WARNING.
+    (b) A CR owned by another identity is an owner conflict: counted, exit 1,
+        `owner_conflicts` in the apply results and the run summary. `config.owner`
+        keeps a renamed release's identity; `config.adoptOwners` adopts CRs of old
+        identities, only inside the selected namespaces.
+    (c) A label-only change (owner stamping) emits no Event and is logged once with
+        its count; kept CRs without an entry get the label by a label-only patch;
+        legacy CRs outside the selection are reported.
+    """
+    _section("owner identity — unknown, renamed, adopted; label-only stamping")
+
+    import argparse as _argparse
+    import tempfile as _tf
+    from unittest.mock import MagicMock as _MM
+    import main as _main
+    from src import runstats as _rs
+    from src.config import Config as _Config, CrWritebackConfig as _CRW, ResourceConfig as _RC
+    from src.discovery import NamespaceTarget as _NsT
+    from src.owner import OWNER_LABEL
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    import src.writeback_webhook as _wb
+    from src.writeback_webhook import (
+        FIELD_MANAGER, LAST_CHANGED_ANNOTATION, MANAGED_BY_LABEL, MANAGED_BY_VALUE, PruneScope,
+        WebhookEntry, _apply_direct, _direct_apply_body, _direct_unchanged, _prune_orphan_files,
+        _render_cr_doc, write_back_webhook_all,
+    )
+
+    A, B, OLD = "kru-a.ops", "kru-b.ops", "kru-old.ops"
+
+    def _item(ns, name, owner=None):
+        labels = {MANAGED_BY_LABEL: MANAGED_BY_VALUE}
+        if owner:
+            labels[OWNER_LABEL] = owner
+        return {"metadata": {"namespace": ns, "name": name, "labels": labels}}
+
+    def _entry(ns, name="api", owner="", cpu="200m", dry=False):
+        return WebhookEntry(namespace=ns, cr_name=name, selector_labels={"app": name},
+                            containers=[{"name": "app", "requests": {"cpu": cpu}}], owner=owner,
+                            dry_run=dry)
+
+    def _live(owner=None, cpu="200m", app="api"):
+        labels = {MANAGED_BY_LABEL: MANAGED_BY_VALUE}
+        if owner:
+            labels[OWNER_LABEL] = owner
+        return {"containers": {"app": {"requests": {"cpu": cpu}}},
+                "annotations": {LAST_CHANGED_ANNOTATION: "2026-01-01T00:00:00Z"},
+                "labels": labels, "managed_fields": [{"manager": FIELD_MANAGER, "fieldsV1": {}}],
+                "selector": {"app": app}, "uid": "u1", "resource_version": "3"}
+
+    def _run(owner, entries, items, *, keep=(), selected=(), state=None, adopt=(), dry=False):
+        co, core = _MM(), _MM()
+        co.api_client.call_api.side_effect = lambda *a, **k: {
+            "metadata": {"uid": "u", "resourceVersion": "1"},
+            "spec": {"containers": k["body"]["spec"]["containers"]}}
+        co.list_cluster_custom_object.return_value = {"items": items}
+        scope = PruneScope(keep=set(keep), selected_namespaces=set(selected))
+        with patch("src.writeback_webhook._log") as log:
+            _apply_direct(entries, state_lookup=state or {}, global_dry_run=dry, custom_objects_api=co,
+                          core_v1_api=core, prune_scope=scope, owner=owner, adopt_owners=tuple(adopt))
+        deleted = sorted((c.args[2], c.args[4]) for c in co.delete_namespaced_custom_object.call_args_list)
+        return co, core, deleted, log
+
+    def _label_patches(co):
+        out = []
+        for c in co.patch_namespaced_custom_object.call_args_list:
+            body = c.kwargs.get("body") or {}
+            if set(body) == {"metadata"} and set(body["metadata"]) == {"labels"}:
+                out.append((c.args[2], c.args[4], body["metadata"]["labels"]))
+        return sorted(out, key=lambda t: (t[0], t[1]))
+
+    # ── (a) unknown release identity ─────────────────────────────────────
+    items = [_item("ns-a", "api"), _item("ns-a", "legacy-gone"), _item("ns-b", "gone-b", B),
+             _item("ns-a", "borrowed", B)]
+    _co, _core, deleted, _log = _run("", [_entry("ns-a")], items, keep={("ns-a", "api")}, selected={"ns-a"},
+                                    state={("ns-a", "api"): _live()})
+    _check("[unknown] no identity: a CR carrying ANY owner label is never deleted; ownerless orphans are",
+           deleted, [("ns-a", "legacy-gone")])
+    _co, _core, deleted_far, _log = _run("", [_entry("ns-a")], items + [_item("ns-c", "far")],
+                                         keep={("ns-a", "api")}, selected={"ns-a"},
+                                         state={("ns-a", "api"): _live()})
+    _check("[unknown] no identity: an ownerless CR outside the selection is never deleted",
+           deleted_far, [("ns-a", "legacy-gone")])
+    body = _direct_apply_body(_entry("ns-a"), _live(B))
+    _check("[unknown] no identity: an existing owner label is carried through the apply body",
+           body["metadata"]["labels"].get(OWNER_LABEL), B)
+    _check("[unknown] no identity: a live CR with an owner is unchanged, not re-applied without it",
+           _direct_unchanged(body, _live(B)), True)
+    co_u, _c, _d, _l = _run("", [_entry("ns-a", cpu="300m")], [], selected={"ns-a"},
+                            state={("ns-a", "api"): _live(B)})
+    sent = co_u.api_client.call_api.call_args.kwargs["body"]["metadata"]["labels"] if co_u.api_client.call_api.called else {}
+    _check("[unknown] no identity: a changed CR is applied WITH its owner label (SSA would drop it otherwise)",
+           sent.get(OWNER_LABEL), B)
+    prev = {"metadata": {"name": "api", "namespace": "ns-a", "labels": {OWNER_LABEL: B}},
+            "spec": {"containers": [{"name": "app", "requests": {"cpu": "100m"}}]}}
+    _check("[unknown] no identity: the gitops doc keeps the committed owner label",
+           _render_cr_doc(_entry("ns-a"), prev)["metadata"]["labels"].get(OWNER_LABEL), B)
+
+    def _file(owner):
+        lab = f"    {OWNER_LABEL}: {owner}\n" if owner else ""
+        return ("---\napiVersion: kube-resource-updater.io/v1\nkind: ResourceOverride\n"
+                "metadata:\n  name: api\n  namespace: x\n  labels:\n"
+                f"    app.kubernetes.io/managed-by: kube-resource-updater\n{lab}"
+                "spec:\n  selector:\n    matchLabels:\n      app: api\n"
+                "  containers:\n    - name: app\n      requests:\n        cpu: 100m\n")
+    with _tf.TemporaryDirectory() as repo:
+        d = os.path.join(repo, "p")
+        os.makedirs(d)
+        for ns, owner in (("ns-owned", B), ("ns-old", None)):
+            with open(os.path.join(d, f"{ns}.resource-override.yaml"), "w") as fh:
+                fh.write(_file(owner))
+        pruned = _prune_orphan_files(repo, [_entry("ns-keep")], "p", owner="")
+        _check("[unknown] no identity: gitops never prunes a file carrying an owner label",
+               pruned, ["p/ns-old.resource-override.yaml"])
+
+    def _wba(owner):
+        co = _MM()
+        co.list_cluster_custom_object.return_value = {"items": []}
+        with patch("src.writeback_webhook._build_entries", return_value=([_entry("ns-a")], [])), \
+             patch("src.writeback_webhook._log") as log:
+            write_back_webhook_all(workloads_with_configs=[(None, None)], cr_writeback=_CRW(),
+                                   provider=None, git_author_name="", git_author_email="",
+                                   writeback_mode="direct", custom_objects_api=co, core_v1_api=_MM(),
+                                   owner=owner)
+        return [c.args[0] % c.args[1:] for c in log.warning.call_args_list]
+    w = [m for m in _wba("") if "release identity unknown" in m]
+    _check("[unknown] one WARNING per run says pruning is restricted to ownerless CRs inside the selection",
+           (len(w), "restricted to ownerless CRs inside the selection" in (w[0] if w else "")), (1, True))
+    _check("[unknown] with an identity there is no such warning",
+           [m for m in _wba(A) if "release identity unknown" in m], [])
+
+    # ── (b) conflicts, config.owner, config.adoptOwners ──────────────────
+    _wb.reset_owner_conflicts()
+    st = _rs.RunStats(run_id="t")
+    _rs._current = st
+    try:
+        co_c, _c, _d, _l = _run(A, [_entry("ns-a")], [], selected={"ns-a"}, state={("ns-a", "api"): _live(B)})
+    finally:
+        _rs._current = None
+    _check("[conflict] the conflict is recorded for the exit code", _wb.owner_conflicts(), [("ns-a", "api")])
+    _check("[conflict] ...and counted in the run's apply results",
+           st.apply_results.get("owner_conflicts"), 1)
+    _check("[conflict] ...and in the run summary fields",
+           _rs._summary_fields(st, "failed", 1.0).get("owner_conflicts"), 1)
+    _wb.reset_owner_conflicts()
+    _check("[conflict] reset clears it", _wb.owner_conflicts(), [])
+
+    cfg = _Config(gitlab_url="", gitlab_token="", gitlab_username="", git_author_name="k",
+                  git_author_email="k@e", dry_run=False, create_mr=True, min_cpu_limit_m=0,
+                  min_memory_limit_mi=0, prometheus_url="http://prom:9090", resource=_RC(),
+                  cr_writeback=_CRW(repo_url="", path=""), writeback_mode="direct",
+                  release_name="kru-new", release_namespace="ops")
+    rec = _WRec(name="api", namespace="ns-a", target_kind="Deployment", target_name="api",
+                containers=[_CRec(container_name="app")])
+
+    def _sync(c, conflicts=0):
+        captured: dict = {}
+
+        def _wb_call(**kw):
+            captured.update(kw)
+            for i in range(conflicts):
+                _wb.note_owner_conflict("ns-a", f"api{i}")
+        with patch("main.Config") as mock_cfg_cls, \
+             patch("main._log_module.setup"), patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), \
+             patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns-a", annotations={})]), \
+             patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
+             patch("src.writeback_webhook.fetch_oom_state", return_value={}), \
+             patch("src.writeback_webhook.detect_oom_events", return_value={}), \
+             patch("main.write_back_webhook_all", side_effect=_wb_call):
+            mock_cfg_cls.load.return_value = c
+            rc = _main.cmd_sync(_argparse.Namespace(mr=None))
+        return rc, captured
+    rc, _cap = _sync(cfg, conflicts=1)
+    _check("[conflict] an owner conflict makes the sync exit 1", rc, 1)
+    rc, cap = _sync(cfg)
+    _check("[conflict] no conflict: exit 0", rc, 0)
+    _check("[adopt] cmd_sync hands adoptOwners to the write-back", cap.get("adopt_owners"), [])
+    cfg.release_owner, cfg.adopt_owners = "kru-keep.ops", [OLD]
+    _check("[owner-override] config.owner wins over releaseName.releaseNamespace", cfg.owner, "kru-keep.ops")
+    rc, cap = _sync(cfg)
+    _check("[owner-override] the overridden owner and adoptOwners reach the write-back",
+           (cap.get("owner"), cap.get("adopt_owners")), ("kru-keep.ops", [OLD]))
+    with _tf.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fh:
+        fh.write("config:\n  prometheusUrl: http://p\n  releaseName: kru\n  releaseNamespace: ops\n"
+                 "  owner: kru-keep.ops\n  adoptOwners: [kru-old.ops, other.ns]\n")
+        path = fh.name
+    loaded = _Config.from_file(path)
+    os.unlink(path)
+    _check("[owner-override] owner + adoptOwners read from the ConfigMap",
+           (loaded.owner, loaded.adopt_owners), ("kru-keep.ops", ["kru-old.ops", "other.ns"]))
+    ok_cfg = _Config(gitlab_url="", gitlab_token="", gitlab_username="", git_author_name="",
+                     git_author_email="", dry_run=False, create_mr=True, min_cpu_limit_m=0,
+                     min_memory_limit_mi=0, prometheus_url="http://p", resource=_RC(),
+                     cr_writeback=_CRW(repo_url="", path=""), writeback_mode="direct")
+
+    def _validates(**kw):
+        import dataclasses as _dc
+        try:
+            _dc.replace(ok_cfg, **kw).validate()
+            return True
+        except SystemExit:
+            return False
+    _check("[owner-override] a valid owner and adoptOwners validate",
+           _validates(release_owner="kru-keep.ops", adopt_owners=[OLD]), True)
+    _check("[owner-override] an owner that is not a label value is rejected",
+           _validates(release_owner="not a label!"), False)
+    _check("[owner-override] an adoptOwners entry that is not a label value is rejected",
+           _validates(adopt_owners=["x" * 64]), False)
+
+    # adoption: CRs carrying an old identity, inside / outside the selection
+    old_items = [_item("ns-a", "api", OLD), _item("ns-a", "old-gone", OLD), _item("ns-c", "far", OLD)]
+    co_n, _c, deleted_n, _l = _run(A, [_entry("ns-a", owner=A)], old_items, keep={("ns-a", "api")},
+                                   selected={"ns-a"}, state={("ns-a", "api"): _live(OLD)})
+    _check("[adopt] without adoptOwners a CR of another identity is a conflict, never pruned",
+           (deleted_n, co_n.api_client.call_api.called), ([], False))
+    _wb.reset_owner_conflicts()
+    co_n, _c, deleted_n, _l = _run(A, [_entry("ns-a", owner=A)], old_items, keep={("ns-a", "api")},
+                                   selected={"ns-a"}, state={("ns-a", "api"): _live(OLD)}, adopt=[OLD])
+    _check("[adopt] adoptOwners: the orphan of an old identity inside the selection is pruned",
+           deleted_n, [("ns-a", "old-gone")])
+    _check("[adopt] adoptOwners: a kept CR of an old identity is relabelled to the current owner",
+           co_n.api_client.call_api.call_args.kwargs["body"]["metadata"]["labels"].get(OWNER_LABEL), A)
+    _check("[adopt] adoptOwners: an old-identity CR outside the selection is left alone",
+           ("ns-c", "far") in deleted_n, False)
+    _check("[adopt] adoption is not a conflict", _wb.owner_conflicts(), [])
+
+    # ── (c) label-only change: no Event, one INFO with the count ─────────
+    co_s, core_s, _d, log_s = _run(A, [_entry("ns-a", owner=A), _entry("ns-a", "worker", owner=A)], [],
+                                   selected={"ns-a"},
+                                   state={("ns-a", "api"): _live(), ("ns-a", "worker"): _live(app="worker")})
+    _check("[stamp] label-only change is still applied (SSA)", co_s.api_client.call_api.call_count, 2)
+    _check("[stamp] ...with no ResourcesUpdated Event", core_s.create_namespaced_event.called, False)
+    infos = [c.args[0] % c.args[1:] for c in log_s.info.call_args_list if "owner label" in c.args[0]]
+    _check("[stamp] one INFO says how many CRs got the owner label", (len(infos), "2" in (infos[0] if infos else "")), (1, True))
+    _co, core_c, _d, _l = _run(A, [_entry("ns-a", cpu="300m", owner=A)], [], selected={"ns-a"},
+                               state={("ns-a", "api"): _live()})
+    _check("[stamp] a real resource change still emits its Event", core_c.create_namespaced_event.called, True)
+
+    # kept-but-entryless legacy CRs in the selection
+    legacy = [_item("ns-a", "held"), _item("ns-a", "api"), _item("ns-a", "dry"), _item("ns-c", "far"),
+              _item("ns-a", "borrowed", B)]
+    keep = {("ns-a", "held"), ("ns-a", "api"), ("ns-a", "dry"), ("ns-a", "borrowed")}
+    co_k, core_k, deleted_k, log_k = _run(A, [_entry("ns-a", owner=A), _entry("ns-a", "dry", owner=A, dry=True)],
+                                          legacy, keep=keep, selected={"ns-a"},
+                                          state={("ns-a", "api"): _live(A)})
+    _check("[stamp-keep] a kept, entryless, ownerless CR in the selection gets a label-only patch",
+           _label_patches(co_k), [("ns-a", "held", {OWNER_LABEL: A})])
+    _check("[stamp-keep] ...no Event, no deletion", (core_k.create_namespaced_event.called, deleted_k), (False, []))
+    warned = [c.args[0] % c.args[1:] for c in log_k.warning.call_args_list]
+    _check("[stamp-keep] legacy CRs outside the selection are reported as left alone",
+           any("outside the selection" in m and "1 " in m for m in warned), True)
+    co_d, _c, _d, _l = _run(A, [_entry("ns-a", owner=A)], legacy, keep=keep, selected={"ns-a"},
+                            state={("ns-a", "api"): _live(A)}, dry=True)
+    _check("[stamp-keep] global dry run patches nothing", _label_patches(co_d), [])
+
+    def _remain(owner, items):
+        co = _MM()
+        co.list_cluster_custom_object.return_value = {"items": items}
+        with patch("main.client") as mclient, patch("main._log") as mlog:
+            mclient.CustomObjectsApi.return_value = co
+            _main._warn_if_managed_crs_remain(owner)
+        return [c.args[0] % c.args[1:] for c in mlog.warning.call_args_list]
+    w = _remain(A, [_item("ns-b", "y", B), _item("ns-c", "z"), _item("ns-c", "z2")])
+    _check("[remain] ownerless managed CRs outside the selection are counted and named",
+           len(w) == 1 and "2 legacy" in w[0] and "outside the selection" in w[0] and "relabel" in w[0], True)
+    w = _remain("", [_item("ns-b", "y", B), _item("ns-c", "z")])
+    _check("[remain] no identity: only ownerless CRs count as this release's",
+           len(w) == 1 and " 1 managed" in w[0], True)
+
+    # ── chart: config.owner / config.adoptOwners reach the ConfigMap ─────
+    chart = _webhook_chart_tpl(["config.owner=kru-keep.ops", "config.adoptOwners={kru-old.ops}"],
+                               "templates/configmap.yaml")
+    if chart is None:
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable — skipping the chart renders")
+    else:
+        _check("[chart] config.owner and config.adoptOwners are rendered into the ConfigMap",
+               (chart[0], "owner: kru-keep.ops" in chart[1], "kru-old.ops" in chart[1]), (0, True, True))
+        bad = _webhook_chart_tpl(["config.owner=not a label!"], "templates/configmap.yaml")
+        _check("[chart] a config.owner that is not a label value is rejected by the schema", bad[0] != 0, True)
+
+
+def section_rollout_marker_union() -> None:
+    """The rolled-for marker is a per-CR (uid -> generation) map, merged on write:
+    a lagging replica never overwrites a newer generation, and the marker does not
+    depend on which subset of CRs a replica saw inside the debounce window."""
+    _section("autoRollout — marker is a per-CR generation map (lagging replica, CR subsets)")
+
+    import threading as _th
+    from types import SimpleNamespace as _NS
+    from unittest.mock import MagicMock as _MM
+    from src.webhook_cache import ContainerOverride, ResourceOverride
+    from src.webhook_rollout import RolloutTrigger
+
+    ROLLED = "kube-resource-updater.io/rolled-for"
+    _mp = patch("src.webhook_rollout._metrics")
+    _mp.start()
+
+    class Apps:
+        def __init__(self, ann=None):
+            self.ann = dict(ann or {})
+            self.rv = 10
+            self.restarts = 0
+            self._lock = _th.Lock()
+
+        def _obj(self):
+            o = _MM()
+            o.metadata.name = "a"
+            o.metadata.annotations = dict(self.ann)
+            o.metadata.resource_version = str(self.rv)
+            o.spec.template.metadata.labels = {"app": "a"}
+            o.status = None
+            return o
+
+        def list_namespaced_deployment(self, ns):
+            return _NS(items=[self._obj()])
+
+        def list_namespaced_stateful_set(self, ns):
+            return _NS(items=[])
+
+        def list_namespaced_daemon_set(self, ns):
+            return _NS(items=[])
+
+        def read_namespaced_deployment(self, name, ns):
+            return self._obj()
+
+        def patch_namespaced_deployment(self, name, ns, body):
+            with self._lock:
+                self.ann.update((body.get("metadata") or {}).get("annotations") or {})
+                self.restarts += 1
+                self.rv += 1
+
+    def _cr(name, uid, gen, cpu="2m"):
+        return ResourceOverride(namespace="ns", name=name, selector_match_labels={"app": "a"},
+                                containers=(ContainerOverride(name=name, requests={"cpu": cpu}, limits={}),),
+                                uid=uid, generation=gen)
+
+    nsc = _MM()
+    nsc.annotations.return_value = {}
+    nsc.is_enabled.return_value = True
+
+    def _trig(apps, seeded):
+        t = RolloutTrigger(apps_api=apps, ns_cache=nsc, helm_default_enabled=True, debounce_seconds=1, max_concurrent=0)
+        t.seed(seeded)
+        return t
+
+    # lagging replica: the workload already carries generation 3
+    apps = Apps({ROLLED: "u1/3"})
+    t = _trig(apps, [_cr("cr1", "u1", 1, "1m")])
+    t.handle_event("MODIFIED", _cr("cr1", "u1", 2), None)
+    t._fire_due(force=True)
+    _check("[lag] an older generation of the same CR never restarts", apps.restarts, 0)
+    _check("[lag] ...and never overwrites the newer marker", apps.ann.get(ROLLED), "u1/3")
+    t.handle_event("MODIFIED", _cr("cr1", "u1", 4, "3m"), _cr("cr1", "u1", 2))
+    t._fire_due(force=True)
+    _check("[lag] a newer generation restarts and advances the marker", (apps.restarts, apps.ann.get(ROLLED)), (1, "u1/4"))
+
+    # a replica that saw only a subset of the CRs
+    apps = Apps()
+    full = _trig(apps, [_cr("cr1", "u1", 1, "1m"), _cr("cr2", "u2", 1, "1m")])
+    part = _trig(apps, [_cr("cr1", "u1", 1, "1m"), _cr("cr2", "u2", 1, "1m")])
+    full.handle_event("MODIFIED", _cr("cr1", "u1", 2), None)
+    full.handle_event("MODIFIED", _cr("cr2", "u2", 2), None)
+    part.handle_event("MODIFIED", _cr("cr1", "u1", 2), None)
+    full._fire_due(force=True)
+    part._fire_due(force=True)
+    _check("[subset] {cr1} after {cr1, cr2}: already covered, one restart", apps.restarts, 1)
+    _check("[subset] the marker holds every CR's generation", apps.ann.get(ROLLED), "u1/2,u2/2")
+    # the next change to cr2 only: restarts, merged marker keeps cr1
+    full.handle_event("MODIFIED", _cr("cr2", "u2", 3, "9m"), _cr("cr2", "u2", 2))
+    part.handle_event("MODIFIED", _cr("cr2", "u2", 3, "9m"), _cr("cr2", "u2", 2))
+    full._fire_due(force=True)
+    part._fire_due(force=True)
+    _check("[subset] a later change restarts once more; cr1's generation is kept",
+           (apps.restarts, apps.ann.get(ROLLED)), (2, "u1/2,u2/3"))
+
+    # bounded growth: many CR uids over time
+    apps = Apps()
+    t = _trig(apps, [])
+    for i in range(40):
+        t.handle_event("ADDED", _cr(f"c{i}", f"uid{i}", 1, f"{i + 1}m"), None)
+        t._fire_due(force=True)
+    _check("[bound] the marker keeps at most 16 CR entries", len(apps.ann[ROLLED].split(",")), 16)
+    _check("[bound] ...the newest ones", apps.ann[ROLLED].endswith("uid39/1"), True)
+
+    _mp.stop()
 
 
 def section_pipeline_fuzz() -> None:
@@ -19723,6 +20758,13 @@ def main() -> int:
     section_integration_hpa_pipeline()
     section_release_review_fixes()
     section_scrape_interval_config()
+    section_multi_release_owner()
+    section_rollout_replica_dedupe()
+    section_chart_webhook_spread()
+    section_chart_webhook_namespace_scope()
+    section_multi_release_docs()
+    section_owner_identity_hardening()
+    section_rollout_marker_union()
     section_pipeline_fuzz()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()

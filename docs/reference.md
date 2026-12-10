@@ -249,6 +249,8 @@ For workloads without autoRollout, the new resources take effect on the next nat
 
 Restarts fire only when a CR's resources differ from the last state the webhook knew — watch replays and webhook reconnects (whose initial list seeds that state) never restart anything by themselves. They are also rate-limited: `webhook.autoRollout.maxConcurrent` (default `1`; `0` = unlimited) bounds workload rollouts in progress at once — a restart counts until its controller reports the rollout complete, `webhook.autoRollout.rolloutTimeoutSeconds` (default `600`) pass, or three status reads in a row fail — and `webhook.autoRollout.minIntervalSeconds` (default `0`) spaces consecutive restarts. Due restarts beyond that queue in order, so a sync that changes 50 CRs rolls the workloads one after another. Debounce (`debounceSeconds`) and cancellation on CR deletion are unchanged.
 
+**One CR change, one rollout, whatever the replica count.** With `webhook.replicaCount: 2+` every replica handles the same CR watch event, so each would restart the workload. They coordinate through the workload itself, with no extra infrastructure: before stamping `restartedAt`, a replica reads the workload and PATCHes the annotation `kube-resource-updater.io/rolled-for: <CR uid>/<CR generation>[,...]` (one entry per CR) together with the restart, guarded by the `resourceVersion` it read (optimistic concurrency). The replica whose PATCH lands restarts the workload; the other gets `409 Conflict`, re-reads, finds the marker already covers every CR change it holds (same uid, generation at least its own) and skips (`resource_updater_webhook_rollout_deduplicated_total`), still counting the rollout against `maxConcurrent` so the limit holds across replicas. The marker sits on the workload's own metadata (not the pod template), so it never rolls pods by itself. The next CR change has a new generation and restarts again, even when the resources flip back to an earlier value. A replica that lags behind never restarts for, or overwrites, an older generation, and a replica that saw only some of the workload's CRs is covered by a marker written for all of them. Residual behaviour: if one replica fires for CR 1 alone before another fires for CRs 1 and 2, the workload restarts once more (the debounce window makes that rare; the cost is an extra rollout, never a missed one). The marker keeps the newest 16 CR entries. A Lease per workload would need more RBAC and more code for the same guarantee, so it was not used. RBAC is unchanged (`get` and `patch` on the workload kinds). If a controller keeps rewriting the workload so the guarded PATCH conflicts five times in a row, the restart is retried with the usual backoff.
+
 ---
 
 ## Running locally
@@ -1031,7 +1033,7 @@ Container resources land **flat** under `spec.containers[i].{requests,limits}` �
 
 When a namespace stops opting in (`kube-resource-updater.enabled: "true"` removed), the next sync detects the orphan file under `crWriteback.path` and `git rm`s it as part of the same commit. A file is pruned only when it is **tool-owned** — one of its documents carries `app.kubernetes.io/managed-by: kube-resource-updater` — and it is not a file this sync writes. That covers `<namespace>.resource-override.yaml` files at the path root and `*.yaml` files one directory below it (older per-namespace layouts); operator-added YAMLs without the label survive wherever they are. Per-workload `dryRun` workloads keep their committed doc and file. Nothing is pruned on a sync that produced no CRs at all.
 
-In `writebackMode: direct` the same notion applies to live objects: CRs labelled `managed-by: kube-resource-updater` that this sync does not render are deleted; CRs without the label are never listed.
+In `writebackMode: direct` the same notion applies to live objects: CRs labelled `managed-by: kube-resource-updater` that this sync does not render are deleted, **when they belong to this release** (see [Two releases in one cluster](#two-releases-in-one-cluster)); CRs without the `managed-by` label are never listed.
 
 ### Push direct vs Merge Request
 
@@ -1046,7 +1048,7 @@ A direct push rejected because the branch moved on since the clone (another writ
 `config.writebackMode` (default `gitops`) chooses the write path:
 
 - **`gitops`** — everything above: CRs are committed to git and a GitOps engine applies them.
-- **`direct`** — no git. Each rendered CR is server-side applied to the API (`PATCH` with `application/apply-patch+yaml`, field manager `kube-resource-updater`, `force=true`). The apply body holds only tool-owned fields — `spec`, the `managed-by` label, the OOM and audit annotations — so operator annotations and labels stay with their own field manager and `force` takes nothing foreign. A container field that another manager still co-owns after the apply (typically one written by Argo CD before the switch) is cleared by replacing `spec.containers` wholesale. CRs whose spec and tool annotations already match are not written.
+- **`direct`** — no git. Each rendered CR is server-side applied to the API (`PATCH` with `application/apply-patch+yaml`, field manager `kube-resource-updater`, `force=true`). The apply body holds only tool-owned fields — `spec`, the `managed-by` and owner labels, the OOM and audit annotations — so operator annotations and labels stay with their own field manager and `force` takes nothing foreign. A container field that another manager still co-owns after the apply (typically one written by Argo CD before the switch) is cleared by replacing `spec.containers` wholesale. CRs whose spec and tool annotations already match are not written.
 
   Audit trail: every change stamps `kube-resource-updater.io/last-changed` (RFC3339) and `kube-resource-updater.io/previous-resources` (compact JSON `{container: {requests, limits}}` of the prior values) on the CR, and records a `ResourcesUpdated` Event (`kubectl get events --field-selector involvedObject.kind=ResourceOverride`) whose message lists `old→new` per field. The same two annotations are rendered into gitops-mode CRs too (refreshed only when the resources change, so no-op syncs stay byte-identical).
 
@@ -1057,6 +1059,21 @@ A direct push rejected because the branch moved on since the clone (another writ
   No `crWriteback`, git token or author identity is required or validated. RBAC: the chart adds `create`/`patch`/`delete` on `resourceoverrides` and `create`/`patch` on `events` to the sync ClusterRole only in this mode. `dryRun` logs every would-be apply and delete without writing.
 
 A third mode, `push-only` (commit + push a branch, no MR), is planned — see the ROADMAP.
+
+### Two releases in one cluster
+
+Two releases can share a cluster, for example a dry-run release for some namespaces and a live release for others. Every CR the tool writes (both modes) carries `kube-resource-updater.io/owner: <releaseName>.<releaseNamespace>`, injected by the chart (`releaseName` / `releaseNamespace` in the ConfigMap; `RELEASE_NAME` / `POD_NAMESPACE` outside the chart). A value that is not a valid label value, or longer than 63 characters, is cut and suffixed with a hash of the pair.
+
+- **Prune is scoped to the owner.** Direct-mode orphan deletion and the "managed CRs remain" warning only consider CRs carrying this release's owner, so two releases with disjoint selections never delete each other's `ResourceOverride`s.
+- **Release identity unknown.** A ConfigMap without `releaseName` (the image bumped before the chart, an image-only bump, a chart rollback) gives the tool no owner. It then deletes only CRs **without** an owner label **inside the namespaces it selects** (never cluster-wide), never deletes or relabels one that carries an owner (direct apply and gitops rendering both keep an existing owner label as it is), and logs one WARNING per run: `release identity unknown (releaseName missing): pruning restricted to ownerless CRs inside the selection`. Upgrade chart and image together.
+- **Upgrading from 0.3.1 or earlier.** Existing CRs carry no owner label. A release adopts an ownerless CR only when its namespace is selected by that release right now: the next sync stamps the owner on every CR it keeps, and prunes the orphans in that selection as before. A CR that is kept but has no entry this sync (held, no Prometheus data) gets the owner by a label-only patch. An ownerless CR in any namespace the release does not select is never pruned; the sync (and the empty-selection check) logs `N legacy ResourceOverride(s) without an owner label outside the selection are left alone`, so delete or relabel them. Stamping only the label is not a resource change: it emits no `ResourcesUpdated` Event, and the sync logs one INFO line with the count. In gitops mode the committed docs gain the same label once (one commit or MR).
+- **Owner conflicts, renames and moves.** A live CR carrying an owner that is not this release's is never applied over or deleted. It is an **owner conflict**: the CR is skipped with an ERROR, the sync exits 1 at the end, and the count shows as `owner_conflicts` in the run summary and in `resource_updater_sync_apply_results{result="owner_conflicts"}`. Two things cause it: two releases selecting the same namespace (give each a disjoint selection), or one release renamed, reinstalled under another name, or moved to another namespace, so its derived owner no longer matches the CRs it wrote. For the second case pick one:
+  - `config.owner` (env `RELEASE_OWNER`): an explicit owner value, used instead of `<releaseName>.<releaseNamespace>`. Set it to the value the CRs already carry and nothing changes.
+  - `config.adoptOwners` (env `ADOPT_OWNERS`, comma separated): former owner values. CRs carrying one of them are adopted: relabelled to the current owner on the next sync and pruned when orphaned, **only** inside the namespaces this release selects. Remove the entry once every CR has the new owner.
+  - Relabel by hand: `kubectl label resourceoverride <name> -n <namespace> kube-resource-updater.io/owner=<new owner> --overwrite` (all CRs of an old owner in a namespace at once: `kubectl label resourceoverrides -n <namespace> -l kube-resource-updater.io/owner=<old> kube-resource-updater.io/owner=<new> --overwrite`).
+- **gitops mode.** Each release writes under its own `crWriteback.path` (the files are `<namespace>.resource-override.yaml`), so there is no cross-release prune: orphan-file cleanup only walks the release's own path. **Sharing a path does not make two releases safe.** The only safeguard there is that a file whose CRs carry another owner is not *pruned*; a namespace file that two releases both write is rewritten from scratch by whichever commits last, and a path shared by releases with the same namespace silently overwrites the other's content. Give every release its own path. Files without an owner label are still pruned.
+- **The webhook is release-agnostic on purpose.** A pod must be patched by exactly one CR, so the validating webhook compares every `ResourceOverride` in a namespace whichever release wrote it: a CR whose selector and container names overlap a CR of another release is rejected like any other overlap. Each release's mutating webhook patches only pods in the namespaces its own selection covers.
+- **Chart.** Install the second release with `crds.install: false` (the CRD is cluster-scoped and has one owner), a distinct release name, and disjoint `config.includeNamespaces` (with `webhook.restrictToSelectedNamespaces: true` so each webhook only ever sees its own namespaces).
 
 ---
 
@@ -1810,7 +1827,7 @@ The webhook needs no autoscaler grants: with `webhook.hpa.enabled` the object be
 | `resourceoverrides.kube-resource-updater.io/status` | `patch` | Stamp `lastAppliedAt` |
 | `mutatingwebhookconfigurations`, `validatingwebhookconfigurations` | `get`, `patch` | In-process cert reconciler patches `clientConfig.caBundle` on the chart's own MWC/VWC objects (only with `webhook.tls.mode: self`) |
 | `deployments.apps`, `statefulsets.apps`, `daemonsets.apps` | `get`, `list`, `watch` | Auto-rollout watcher; `get` also reads rollout status for `maxConcurrent` (gated on `webhook.autoRollout.enabled`) |
-| `deployments.apps`, `statefulsets.apps` | `patch` | Stamp `restartedAt` on the workload's PodTemplate when its CR changes (gated on `webhook.autoRollout.enabled`) |
+| `deployments.apps`, `statefulsets.apps`, `daemonsets.apps` | `patch` | Stamp `restartedAt` on the workload's PodTemplate, and the `kube-resource-updater.io/rolled-for` marker on its metadata, when its CR changes (gated on `webhook.autoRollout.enabled`) |
 
 Namespaced `Role` in the release namespace (only with `webhook.tls.mode: self`):
 
@@ -2112,6 +2129,7 @@ your Prometheus selects on (for example `release: <stack>`); `annotations` and
 | `resource_updater_webhook_rollout_queue_depth` | gauge | — | Workload restarts waiting for their debounce or a free slot. |
 | `resource_updater_webhook_rollout_in_flight` | gauge | — | Workload restarts started and not yet complete. |
 | `resource_updater_webhook_rollout_restarts_total` | counter | `kind` | Workload restarts issued by autoRollout, by workload kind. |
+| `resource_updater_webhook_rollout_deduplicated_total` | counter | `kind` | Workload restarts skipped because another webhook replica already issued them, by kind. |
 | `resource_updater_webhook_rollout_timeouts_total` | counter | — | autoRollout restarts given up on after rolloutTimeoutSeconds. |
 | `resource_updater_webhook_rollout_errors_total` | counter | `reason` | autoRollout failures by reason (restart_failed \| status_read_errors). |
 
@@ -2182,7 +2200,7 @@ Alert on staleness, not on a single failed run:
 | `resource_updater_sync_writeback_result` | gauge | `mode`, `outcome` | Write-back outcome of the last run (1 on the label that applies). |
 | `resource_updater_sync_git_operations` | gauge | `op`, `outcome` | Git/MR operations in the last run by operation and outcome. |
 | `resource_updater_sync_git_operation_duration_seconds` | histogram | `op` | Git/MR operation latency in the last run. |
-| `resource_updater_sync_apply_results` | gauge | `result` | Direct-mode ResourceOverride results in the last run (applied \| unchanged \| failed \| deleted). |
+| `resource_updater_sync_apply_results` | gauge | `result` | Direct-mode ResourceOverride results in the last run (applied \| unchanged \| failed \| deleted \| owner_conflicts). |
 
 Workload outcomes: `updated` (the recommendation differs from the live
 ResourceOverride, or none exists yet), `unchanged`, `held` (the committed values

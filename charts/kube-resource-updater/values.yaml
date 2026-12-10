@@ -501,6 +501,20 @@ config:
   ## workload manifest. An EMPTY selection prunes nothing, on purpose, and the sync warns
   ## when managed CRs remain.
   ##
+  ## Owner label (`kube-resource-updater.io/owner`) on every ResourceOverride the tool writes.
+  ## Default `<release name>.<release namespace>`, so two releases in one cluster never
+  ## prune each other's CRs. A release that is renamed, reinstalled under another name or
+  ## moved to another namespace would stop recognising its own CRs (they are skipped as
+  ## "owned by another release" and the sync exits 1). Keep the identity with `owner`, or
+  ## list the former identities in `adoptOwners`: CRs carrying one of them are relabelled to the
+  ## current owner (and pruned when orphaned) inside the selected namespaces only.
+  ## Relabelling by hand works too: `kubectl label resourceoverride <name> -n <ns> kube-resource-updater.io/owner=<new> --overwrite`.
+  ##
+  ## @param config.owner Owner label value to use instead of `<release name>.<release namespace>` (at most 63 characters of [A-Za-z0-9_.-], starting and ending alphanumeric)
+  owner: ""
+  ## @param config.adoptOwners Former owner values whose ResourceOverrides this release adopts (relabels to its own owner; prunes when orphaned) inside its selected namespaces
+  adoptOwners: []
+
   ## @param config.includeNamespaces Namespaces managed without a Namespace annotation (exact names or `*`/`?` globs)
   includeNamespaces: []
   ## @param config.excludeNamespaces Namespaces never managed, even when annotated or included (exact names or globs)
@@ -853,12 +867,13 @@ webhook:
   ##     - Status writer: last-write-wins on `lastAppliedAt` PATCH.
   ##       Acceptable because it's a stamp; the value is the same nanosecond
   ##       regardless of which replica reports it.
-  ##     - Auto-rollout watcher: both replicas observe CR events, both
-  ##       schedule a debounced restart, both PATCH `restartedAt` on the
-  ##       workload's PodTemplate. The patches are idempotent (same value
-  ##       within the debounce window) but you get 2× the apiserver writes.
-  ##       Set `webhook.autoRollout.enabled: false` if running ≥ 2 replicas
-  ##       and you want stricter rollout semantics.
+  ##     - Auto-rollout watcher: every replica observes the CR event and
+  ##       schedules the restart, but they dedupe through the workload itself:
+  ##       a replica stamps `kube-resource-updater.io/rolled-for: <CR uid>/<generation>`
+  ##       together with `restartedAt`, guarded by the workload's resourceVersion.
+  ##       The replica whose PATCH lands restarts; the others get a 409, re-read,
+  ##       see the marker and skip. One CR change = one rollout, whatever the
+  ##       replica count. No extra RBAC, no Lease.
   ##
   ## @param webhook.replicaCount Number of webhook replicas (1 = single-runner; ≥ 2 for HA, see trade-offs above)
   replicaCount: 1
@@ -935,6 +950,9 @@ webhook:
 
   ## @param webhook.caBundle Legacy; only honoured in tls.mode "self" (default empty → the in-process reconciler owns the field, which also overwrites any value set here). For an externally managed cert use webhook.tls.mode=existingSecret + webhook.tls.caBundle.
   caBundle: ""
+
+  ## @param webhook.restrictToSelectedNamespaces Render `kubernetes.io/metadata.name In [config.includeNamespaces]` into the webhook's namespaceSelector, so a defect in the webhook cannot reach any namespace outside the list. Needs a non-empty `config.includeNamespaces` of plain names (no globs) and `config.defaultEnabled: false`, else the render fails. Namespaces opted in only by annotation are NOT reached by the webhook in this mode (the sync still writes their CRs, nothing applies them), so use it when the selection lives in `includeNamespaces`. The `NotIn` guards (release namespace, kube-system) stay.
+  restrictToSelectedNamespaces: false
 
   ## namespaceSelector — only excludes hard-coded system namespaces.
   ##
@@ -1114,6 +1132,25 @@ webhook:
   tolerations: []
   ## @param webhook.affinity Affinity rules for webhook pods (empty = the chart applies soft anti-affinity by hostname)
   affinity: {}
+  ## @param webhook.topologySpreadConstraints Topology spread constraints for webhook pods. A constraint without its own `labelSelector` gets the webhook's pod selector, so it spreads the webhook replicas. (The sync CronJob has its own top-level `topologySpreadConstraints`.)
+  ## Example, spread over nodes (hard) and zones (soft):
+  ##
+  ##   topologySpreadConstraints:
+  ##     - maxSkew: 1
+  ##       topologyKey: kubernetes.io/hostname
+  ##       whenUnsatisfiable: DoNotSchedule
+  ##       matchLabelKeys: [pod-template-hash]
+  ##     - maxSkew: 1
+  ##       topologyKey: topology.kubernetes.io/zone
+  ##       whenUnsatisfiable: ScheduleAnyway
+  ##       matchLabelKeys: [pod-template-hash]
+  ##
+  ## `matchLabelKeys: [pod-template-hash]` counts only the pods of the same ReplicaSet, so during a
+  ## rolling update the old pods do not skew the new ones and a hard constraint cannot wedge the
+  ## rollout. The field needs Kubernetes 1.27+ (beta, on by default there; this chart requires
+  ## 1.27+), where the scheduler honours it. Without it, keep the constraints soft (ScheduleAnyway).
+  ##
+  topologySpreadConstraints: []
 
 ## @section Observability
 ## Metrics, traces and decision logs. All of it is optional and off by default.

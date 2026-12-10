@@ -51,6 +51,12 @@ data:
       includeNamespaces / defaultEnabled.
       */}}
       releaseNamespace: {{ .Release.Namespace | quote }}
+      {{- /*
+      releaseName is chart-injected too. With releaseNamespace it forms the owner
+      label (kube-resource-updater.io/owner) on every ResourceOverride the tool
+      writes, so two releases in one cluster never prune each other's CRs.
+      */}}
+      releaseName: {{ .Release.Name | quote }}
       {{/* HPA-aware: only changes the wording of the sync's logs / MR text. */}}
       hpaWebhookEnabled: {{ and .Values.webhook.enabled .Values.webhook.hpa.enabled | ternary "true" "false" }}
       {{- $gitApiUrl := .Values.git.apiUrl | default "" }}

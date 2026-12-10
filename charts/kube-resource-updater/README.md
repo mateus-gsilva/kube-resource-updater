@@ -39,7 +39,7 @@ The chart is published to GHCR as an OCI artifact; the default `image.repository
 
 ```console
 helm install kube-resource-updater \
-  oci://ghcr.io/mateus-gsilva/charts/kube-resource-updater --version 0.3.1 \
+  oci://ghcr.io/mateus-gsilva/charts/kube-resource-updater --version 0.3.2 \
   --namespace kube-resource-updater --create-namespace \
   --values my-values.yaml
 ```
@@ -206,6 +206,8 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `config.includeNamespaces` | Namespaces managed without a Namespace annotation: list of exact names or `*` / `?` globs | `[]` |
 | `config.excludeNamespaces` | Namespaces never managed, even when annotated or included (always wins): exact names or globs | `[]` |
 | `config.defaultEnabled` | Manage every namespace except excluded ones and those annotated `enabled: "false"` (cluster-wide opt-out). `kube-system` and the release namespace stay excluded. | `false` |
+| `config.owner` | Owner label (`kube-resource-updater.io/owner`) value to use instead of `<release name>.<release namespace>`, so a renamed, reinstalled or moved release keeps the identity its ResourceOverrides already carry (at most 63 characters of `[A-Za-z0-9_.-]`, starting and ending alphanumeric) | `""` |
+| `config.adoptOwners` | Former owner values whose ResourceOverrides this release adopts (relabels to its own owner, prunes when orphaned) inside its selected namespaces only. Manual alternative: `kubectl label resourceoverride <name> -n <ns> kube-resource-updater.io/owner=<new> --overwrite` | `[]` |
 | `config.crWriteback.repoUrl` | Git repo URL where ResourceOverride CRs are committed (REQUIRED in gitops mode) | `""` |
 | `config.crWriteback.branch` | Branch within crWriteback.repoUrl (defaults to "main") | `main` |
 | `config.crWriteback.path` | In-repo directory where files land (REQUIRED in gitops mode) | `""` |
@@ -333,6 +335,8 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | ---- | ----------- | ----- |
 | `crds.install` | Render the `ResourceOverride` CRD. Independent of `webhook.enabled`: the sync CronJob reads `resourceoverrides` in every mode (including dry run), so a CronJob-only install needs the CRD too. Kept on `helm uninstall` (`helm.sh/resource-policy: keep`). Set `false` when another release or `kubectl apply` owns it. | `true` |
 
+> **Two releases in one cluster** (say a dry-run release for some namespaces and a live one for others): install the **second release** with `crds.install: false` (the CRD is cluster-scoped and has one owner), a distinct release name, and disjoint `config.includeNamespaces`, with `webhook.restrictToSelectedNamespaces: true` on both. Every `ResourceOverride` the tool writes carries `kube-resource-updater.io/owner: <releaseName>.<releaseNamespace>`, and each release prunes only its own. Details: docs/reference.md, "Two releases in one cluster".
+
 > **Upgrading a CronJob-only install that applied the CRD by hand:** either set `crds.install: false`, or let the release adopt it first:
 > `kubectl annotate crd resourceoverrides.kube-resource-updater.io meta.helm.sh/release-name=<release> meta.helm.sh/release-namespace=<namespace> --overwrite` and
 > `kubectl label crd resourceoverrides.kube-resource-updater.io app.kubernetes.io/managed-by=Helm --overwrite`.
@@ -358,6 +362,7 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `webhook.tls.caBundle` | existingSecret mode: base64-encoded PEM of the CA that signed the serving cert (rendered into the webhook configurations) | `""` |
 | `webhook.tls.reloadIntervalSeconds` | existingSecret mode: how often the webhook checks the mounted cert for rotation | `30` |
 | `webhook.caBundle` | Legacy; only honoured in tls.mode "self" (default empty → the in-process reconciler owns the field, which also overwrites any value set here). For an externally managed cert use webhook.tls.mode=existingSecret + webhook.tls.caBundle. | `""` |
+| `webhook.restrictToSelectedNamespaces` | Render `kubernetes.io/metadata.name In [config.includeNamespaces]` into the webhook's namespaceSelector, so a defect in the webhook cannot reach any namespace outside the list. Needs a non-empty `config.includeNamespaces` of plain names (no globs) and `config.defaultEnabled: false`, else the render fails. Namespaces opted in only by annotation are NOT reached by the webhook in this mode (the sync still writes their CRs, nothing applies them). The `NotIn` guards (release namespace, kube-system) stay. | `false` |
 | `webhook.validating.enabled` | Reject CR creates/updates whose selector + container set overlaps an existing CR in the same namespace. | `true` |
 | `webhook.hpa.enabled` | Mutate autoscaler targets at admission from ResourceOverride `spec.hpa` (separate webhook entry, `failurePolicy: Ignore`). GitOps engines see drift on `spec.metrics`: see docs/reference.md | `false` |
 | `webhook.autoRollout.enabled` | Cluster-wide default for the auto-rollout hierarchy. Per-workload / per-namespace annotations override this. | `false` |
@@ -388,6 +393,7 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `webhook.nodeSelector` | Node selector for webhook pods | `{}` |
 | `webhook.tolerations` | Tolerations for webhook pods | `[]` |
 | `webhook.affinity` | Affinity rules for webhook pods (empty = the chart applies soft anti-affinity by hostname) | `{}` |
+| `webhook.topologySpreadConstraints` | Topology spread constraints for webhook pods. A constraint without its own `labelSelector` gets the webhook's pod selector, so it spreads the webhook replicas. (The sync CronJob has its own top-level `topologySpreadConstraints`.) Example: `[{maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule, matchLabelKeys: [pod-template-hash]}, {maxSkew: 1, topologyKey: topology.kubernetes.io/zone, whenUnsatisfiable: ScheduleAnyway, matchLabelKeys: [pod-template-hash]}]`. `matchLabelKeys` (Kubernetes 1.27+) keeps a rolling update from skewing the count, so a hard constraint cannot wedge it; without it use `ScheduleAnyway`. | `[]` |
 
 ### Observability
 

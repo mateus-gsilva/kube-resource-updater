@@ -124,6 +124,9 @@ CATALOG: tuple[Spec, ...] = (
        (), "webhook", True),
     _c(PW + "rollout_restarts_total", "Workload restarts issued by autoRollout, by workload kind.",
        ("kind",), known=(("Deployment",), ("StatefulSet",), ("DaemonSet",))),
+    _c(PW + "rollout_deduplicated_total",
+       "Workload restarts skipped because another webhook replica already issued them, by kind.",
+       ("kind",), known=(("Deployment",), ("StatefulSet",), ("DaemonSet",))),
     _c(PW + "rollout_timeouts_total",
        "autoRollout restarts given up on after rolloutTimeoutSeconds.", ()),
     _c(PW + "rollout_errors_total",
@@ -170,7 +173,7 @@ CATALOG: tuple[Spec, ...] = (
     _h(PS + "git_operation_duration_seconds", "Git/MR operation latency in the last run.",
        ("op",), GIT_BUCKETS, "sync"),
     _g(PS + "apply_results", "Direct-mode ResourceOverride results in the last run "
-       "(applied | unchanged | failed | deleted).", ("result",)),
+       "(applied | unchanged | failed | deleted | owner_conflicts).", ("result",)),
     # ── per-container decision gauges (opt-in: KRU_METRICS_PER_CONTAINER) ────
     _g(PC + "current_request", "Request pods are admitted with today (live ResourceOverride). "
        "cpu in cores, memory in bytes.", _RES),

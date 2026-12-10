@@ -132,6 +132,8 @@
         "includeNamespaces": { "type": "array", "items": { "type": "string" } },
         "excludeNamespaces": { "type": "array", "items": { "type": "string" } },
         "defaultEnabled": { "type": "boolean" },
+        "owner": { "type": "string", "pattern": "^$|^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" },
+        "adoptOwners": { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" } },
         "crWriteback": {
           "type": "object",
           "properties": {
@@ -319,6 +321,7 @@
             "reloadIntervalSeconds": { "type": "integer", "minimum": 1 }
           }
         },
+        "restrictToSelectedNamespaces": { "type": "boolean" },
         "namespaceSelector": { "type": "object" },
         "objectSelector": { "type": "object" },
         "validating": {
@@ -395,7 +398,8 @@
         },
         "nodeSelector": { "type": "object" },
         "tolerations": { "type": "array" },
-        "affinity": { "type": "object" }
+        "affinity": { "type": "object" },
+        "topologySpreadConstraints": { "type": "array", "items": { "type": "object" } }
       }
     },
 

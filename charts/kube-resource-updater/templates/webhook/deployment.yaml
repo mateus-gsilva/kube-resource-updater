@@ -80,6 +80,18 @@ spec:
       {{- with .Values.webhook.tolerations }}
       tolerations: {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with .Values.webhook.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- $selector := include "kube-resource-updater.webhook.selectorLabels" $ | fromYaml }}
+        {{- range . }}
+        {{- $c := deepCopy . }}
+        {{- /* A constraint without its own labelSelector spreads the webhook's own pods. */}}
+        {{- if not (hasKey $c "labelSelector") }}
+        {{- $_ := set $c "labelSelector" (dict "matchLabels" $selector) }}
+        {{- end }}
+        - {{- toYaml $c | nindent 10 }}
+        {{- end }}
+      {{- end }}
       containers:
         - name: webhook
           image: {{ include "kube-resource-updater.image" . }}

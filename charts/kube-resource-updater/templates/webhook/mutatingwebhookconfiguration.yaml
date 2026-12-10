@@ -54,6 +54,14 @@ webhooks:
           operator: NotIn
           values:
             - {{ .Release.Namespace }}
+        {{- with (include "kube-resource-updater.webhook.restrictedNamespaces" . | fromYamlArray) }}
+        # webhook.restrictToSelectedNamespaces: only the namespaces of config.includeNamespaces
+        # ever reach the webhook, so a defect in it cannot touch any other namespace.
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            {{- toYaml . | nindent 12 }}
+        {{- end }}
         {{- with .Values.webhook.namespaceSelector.matchExpressions }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -114,6 +122,14 @@ webhooks:
           operator: NotIn
           values:
             - {{ .Release.Namespace }}
+        {{- with (include "kube-resource-updater.webhook.restrictedNamespaces" . | fromYamlArray) }}
+        # webhook.restrictToSelectedNamespaces: only the namespaces of config.includeNamespaces
+        # ever reach the webhook, so a defect in it cannot touch any other namespace.
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            {{- toYaml . | nindent 12 }}
+        {{- end }}
         {{- with .Values.webhook.namespaceSelector.matchExpressions }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
