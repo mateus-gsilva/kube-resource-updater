@@ -4,6 +4,67 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## 0.3.2 — Multi-release safety (2026-12-10)
+
+Fixes found while designing a two-release install on one cluster (one dry-run release for some
+namespaces, one live release for others), plus two chart options for running the webhook with
+a small blast radius.
+
+### Upgrade note: the owner label
+
+Every `ResourceOverride` the tool writes now carries `kube-resource-updater.io/owner:
+<releaseName>.<releaseNamespace>` (hashed when it would exceed 63 characters). The chart
+passes both names through the ConfigMap (`releaseName` is new next to `releaseNamespace`), so
+chart and image must be upgraded together.
+
+- **CRs written by 0.3.1 or earlier carry no owner.** A release adopts an ownerless CR only
+  when its namespace is selected by that release right now: the next sync re-applies the CRs it
+  keeps (one label added, one apply per CR) and prunes the orphans in that selection as before.
+  An ownerless CR in a namespace the release does not select is never pruned. In gitops mode
+  the committed docs gain the same label once (one commit, or one MR, on the first sync after
+  the upgrade).
+- **A single release changes nothing else:** its CRs are all ownerless until the first sync,
+  then all stamped, and prune behaves as before.
+- If you ran two 0.3.1 releases that overlap on a namespace, give them disjoint selections
+  before upgrading: a release now skips (with an error) a CR that carries another release's
+  owner instead of applying over it.
+
+### Fixed
+
+- **Two releases in one cluster no longer delete each other's ResourceOverrides.** Direct-mode
+  orphan pruning listed every `managed-by: kube-resource-updater` CR cluster-wide, so a release
+  deleted the CRs of the other release's namespaces on every sync. Prune, and the "managed CRs
+  remain" warning, now consider only CRs carrying this release's owner (plus, for the upgrade,
+  ownerless CRs inside the release's selection). gitops mode never pruned across releases (each
+  release prunes inside its own `crWriteback.path`); a file carrying another release's owner is
+  now also kept when two releases share a path. The validating webhook was already
+  release-agnostic and stays so: a CR overlapping another release's CR in the same namespace is
+  rejected. Documented in docs/reference.md, "Two releases in one cluster" (the second release
+  sets `crds.install: false`).
+- **autoRollout with two or more webhook replicas restarted a workload once per replica.**
+  Each replica handled the CR watch event. Before stamping `restartedAt`, a replica now reads
+  the workload and PATCHes `kube-resource-updater.io/rolled-for: <CR uid>/<generation>` with
+  the restart, guarded by the `resourceVersion` it read. The replica that wins restarts; the
+  others get a `409`, re-read, see the marker and skip. One CR change is one rollout, with no
+  new infrastructure and no new RBAC (a Lease per workload would have needed both). New
+  counter `resource_updater_webhook_rollout_deduplicated_total{kind}`.
+
+### Added
+
+- **`webhook.topologySpreadConstraints`** (list, default `[]`) on the webhook Deployment. A
+  constraint without its own `labelSelector` gets the webhook's pod selector. Example in
+  `values.yaml`: spread over nodes (soft) and zones (hard). The sync CronJob already had the
+  top-level `topologySpreadConstraints`.
+- **`webhook.restrictToSelectedNamespaces`** (default `false`): renders a
+  `kubernetes.io/metadata.name In [...]` expression from `config.includeNamespaces` into the
+  webhook's namespaceSelector, so a defect in the webhook cannot reach an unselected namespace.
+  Needs a non-empty `includeNamespaces` of plain names and `defaultEnabled: false`, else the
+  render fails with a clear message. Namespaces opted in only by annotation are not reached by
+  the webhook in this mode. `webhook.namespaceSelector` itself was already configurable and its
+  default is unchanged.
+
+---
+
 ## 0.3.1 — Live dry-run fixes (2026-12-10)
 
 Fixes from the first live dry-run on two staging clusters. No upgrade steps; the new

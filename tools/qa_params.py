@@ -154,6 +154,7 @@ Run:
 #   section_rollout_replica_dedupe                 autoRollout — replicas dedupe through a resourceVersion-guarded marker
 #   section_chart_webhook_spread                   chart — webhook topologySpreadConstraints
 #   section_chart_webhook_namespace_scope          chart — webhook restrictToSelectedNamespaces
+#   section_multi_release_docs                     docs — two releases in one cluster, owner-label upgrade note
 #   section_pipeline_fuzz                          Seeded pipeline fuzz + regressions (tools/qa_fuzz.py — bridged)
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
@@ -14873,7 +14874,7 @@ def section_release_docs_consistency() -> None:
     m = re.search(r"^## Install from Git\n(.*?)(?=^## )", readme, re.S | re.M)
     sec = m.group(1) if m else ""
     tags = set(re.findall(r"v\d+\.\d+\.\d+", sec))
-    _check("[tag] every example pins the same tag, v0.3.1 (0.2.0 has no includeNamespaces)", tags, {"v0.3.1"})
+    _check("[tag] every example pins the same tag, v0.3.2 (0.2.0 has no includeNamespaces)", tags, {"v0.3.2"})
     _check("[tag] the section says the keys need >= 0.3.0", ">= 0.3.0" in sec, True)
 
     cl = open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8").read()
@@ -17665,6 +17666,33 @@ def section_chart_webhook_namespace_scope() -> None:
                     for e in (_ns_selector(out) or {}).get("matchExpressions", []))), (0, True))
 
 
+def section_multi_release_docs() -> None:
+    """Public docs describe two releases in one cluster and the 0.3.2 upgrade note."""
+    _section("docs — two releases in one cluster, owner-label upgrade note")
+
+    root = os.path.join(os.path.dirname(__file__), "..")
+    ref = open(os.path.join(root, "docs", "reference.md"), encoding="utf-8").read()
+    cl = open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8").read()
+    chart_readme = open(os.path.join(root, "charts", "kube-resource-updater", "README.md"), encoding="utf-8").read()
+    entry = cl.split("## 0.3.2")[1].split("## 0.3.1")[0] if "## 0.3.2" in cl else ""
+    _check("[changelog] 0.3.2 entry present, titled Multi-release safety",
+           "## 0.3.2 — Multi-release safety (2026-12-10)" in cl, True)
+    _check("[changelog] the entry opens with an Upgrade note about the owner label",
+           "Upgrade note" in entry[:1500] and "kube-resource-updater.io/owner" in entry[:2500], True)
+    _check("[changelog] the note says ownerless CRs are adopted only inside the selection",
+           "adopt" in entry and "selection" in entry, True)
+    _check("[changelog] covers all four fixes",
+           all(t in entry for t in ("topologySpreadConstraints", "restrictToSelectedNamespaces", "rolled-for")), True)
+    _check("[docs] reference has a section on two releases in one cluster",
+           "Two releases in one cluster" in ref and "kube-resource-updater.io/owner" in ref, True)
+    _check("[docs] reference says the validating webhook rejects cross-release overlap",
+           "cross-release" in ref.lower() or "across releases" in ref.lower(), True)
+    _check("[docs] chart README documents restrictToSelectedNamespaces and topologySpreadConstraints",
+           "restrictToSelectedNamespaces" in chart_readme and "webhook.topologySpreadConstraints" in chart_readme, True)
+    _check("[docs] chart README says the second release sets crds.install=false",
+           "crds.install" in chart_readme and "second release" in chart_readme.lower(), True)
+
+
 def section_pipeline_fuzz() -> None:
     """Bridges tools/qa_fuzz.py: a seeded fuzz of the per-workload pipeline across three syncs
     plus the regressions of the cross-feature review. Its PASS/FAIL lines print inline."""
@@ -20320,6 +20348,7 @@ def main() -> int:
     section_rollout_replica_dedupe()
     section_chart_webhook_spread()
     section_chart_webhook_namespace_scope()
+    section_multi_release_docs()
     section_pipeline_fuzz()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
