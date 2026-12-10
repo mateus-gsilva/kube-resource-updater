@@ -103,6 +103,13 @@ class ResourceOverride:
     selector_match_labels: dict[str, str]
     containers: tuple[ContainerOverride, ...]
     hpa: HpaOverride | None = None
+    # Identity of this revision of the CR: `metadata.uid` and `metadata.generation`
+    # (the CRD has a status subresource, so only spec changes bump it). Replicas of
+    # the webhook read the same pair for the same change; the rollout trigger uses
+    # it to mark a workload as already restarted for that change. Not part of the
+    # CR's value, so it never affects equality.
+    uid: str = field(default="", compare=False)
+    generation: int = field(default=0, compare=False)
 
     def matches(self, pod_labels: dict[str, str]) -> bool:
         """True iff the pod's labels satisfy every key/value in the selector.
@@ -472,7 +479,16 @@ def _parse(raw: dict) -> ResourceOverride | None:
         selector_match_labels=dict(selector),
         containers=containers,
         hpa=_parse_hpa(namespace, name, spec.get("hpa")),
+        uid=str(metadata.get("uid") or ""),
+        generation=_as_int(metadata.get("generation")),
     )
+
+
+def _as_int(value) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _parse_hpa(namespace: str, name: str, raw) -> HpaOverride | None:

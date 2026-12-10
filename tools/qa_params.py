@@ -151,6 +151,7 @@ Run:
 #   section_release_review_fixes                   release review — HPA webhook caBundle, existingSecret cert expiry, gitops keeps a skipped CR
 #   section_scrape_interval_config                 config.scrapeInterval — fixed interval, no detection, no warning
 #   section_multi_release_owner                    multi-release — owner label, prune scoping, legacy adoption
+#   section_rollout_replica_dedupe                 autoRollout — replicas dedupe through a resourceVersion-guarded marker
 #   section_pipeline_fuzz                          Seeded pipeline fuzz + regressions (tools/qa_fuzz.py — bridged)
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
@@ -17313,6 +17314,234 @@ def section_multi_release_owner() -> None:
            validate(disjoint, cache)["response"]["allowed"], True)
 
 
+def section_rollout_replica_dedupe() -> None:
+    """autoRollout with 2+ webhook replicas: one CR change restarts a workload once.
+
+    Every replica handles the CR watch event. Before stamping `restartedAt`, a
+    replica reads the workload and PATCHes `kube-resource-updater.io/rolled-for:
+    <marker>` together with the restart, guarded by the resourceVersion it read
+    (optimistic concurrency). The replica that wins restarts; the loser's PATCH
+    conflicts, it re-reads, sees its own marker and skips.
+    """
+    _section("autoRollout — replicas dedupe through a resourceVersion-guarded marker")
+
+    import threading as _th
+    from types import SimpleNamespace as _NS
+    from unittest.mock import MagicMock as _MM
+    from kubernetes.client.rest import ApiException
+    from src.webhook_cache import ContainerOverride, ResourceOverride
+    from src.webhook_rollout import RolloutTrigger
+
+    ROLLED = "kube-resource-updater.io/rolled-for"
+    # The metrics registry is process-global (an earlier bridged suite leaves it strict
+    # for another component): count through a stand-in.
+    _mp = patch("src.webhook_rollout._metrics")
+    metrics_mock = _mp.start()
+
+    class FakeApps:
+        """Deployments with real resourceVersion semantics: a PATCH that carries a
+        stale `metadata.resourceVersion` gets 409; every accepted write bumps it."""
+
+        def __init__(self, names, barrier=None):
+            self.rv = {n: 100 for n in names}
+            self.ann = {n: {} for n in names}
+            self.restarts = {n: 0 for n in names}
+            self.patches: list = []
+            self.noise_before_patch = 0
+            self.barrier = barrier
+            self._lock = _th.Lock()
+            self._first_read = _th.local()
+
+        def _obj(self, n):
+            o = _MM()
+            o.metadata.name = n
+            o.metadata.annotations = dict(self.ann[n])
+            o.metadata.resource_version = str(self.rv[n])
+            o.metadata.generation = 1
+            o.spec.template.metadata.labels = {"app": n}
+            o.status = None
+            return o
+
+        def list_namespaced_deployment(self, ns):
+            return _NS(items=[self._obj(n) for n in self.rv])
+
+        def list_namespaced_stateful_set(self, ns):
+            return _NS(items=[])
+
+        def list_namespaced_daemon_set(self, ns):
+            return _NS(items=[])
+
+        def read_namespaced_deployment(self, name, ns):
+            with self._lock:
+                o = self._obj(name)
+            if self.barrier is not None and not getattr(self._first_read, "done", False):
+                self._first_read.done = True
+                self.barrier.wait(timeout=5)  # both replicas hold the same resourceVersion
+            return o
+
+        def patch_namespaced_deployment(self, name, ns, body):
+            with self._lock:
+                if self.noise_before_patch:
+                    self.noise_before_patch -= 1
+                    self.rv[name] += 1  # a controller status write lands in between
+                want = (body.get("metadata") or {}).get("resourceVersion")
+                if want is not None and str(want) != str(self.rv[name]):
+                    raise ApiException(status=409, reason="Conflict")
+                self.patches.append(body)
+                self.ann[name].update((body.get("metadata") or {}).get("annotations") or {})
+                if "kubectl.kubernetes.io/restartedAt" in (
+                        ((body.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations", {}):
+                    self.restarts[name] += 1
+                self.rv[name] += 1
+
+    def _ro(name, cpu="100m", uid="uid-a", gen=1):
+        return ResourceOverride(namespace="ns", name=name, selector_match_labels={"app": name},
+                                containers=(ContainerOverride(name="c", requests={"cpu": cpu}, limits={}),),
+                                uid=uid, generation=gen)
+
+    ns_cache = _MM()
+    ns_cache.annotations.return_value = {}
+    ns_cache.is_enabled.return_value = True
+
+    def _trig(apps):
+        return RolloutTrigger(apps_api=apps, ns_cache=ns_cache, helm_default_enabled=True,
+                              debounce_seconds=1, max_concurrent=0)
+
+    def _feed(trigs, ro, old=None):
+        for t in trigs:
+            t.handle_event("MODIFIED", ro, old)
+
+    # ── two replicas, strictly interleaved: both read the same resourceVersion ──
+    apps = FakeApps(["a"], barrier=_th.Barrier(2))
+    t1, t2 = _trig(apps), _trig(apps)
+    for t in (t1, t2):
+        t.seed([_ro("a", "100m", gen=1)])
+    _feed((t1, t2), _ro("a", "200m", gen=2))
+    errs: list = []
+
+    def _fire(t):
+        try:
+            t._fire_due(force=True)
+        except Exception as exc:  # noqa: BLE001
+            errs.append(exc)
+    threads = [_th.Thread(target=_fire, args=(t,)) for t in (t1, t2)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(10)
+    _check("[race] two replicas, one CR change → exactly one restart", apps.restarts["a"], 1)
+    _check("[race] the loser raised nothing", errs, [])
+    _check("[race] one restart counted, one deduplicated",
+           (sum(1 for c in metrics_mock.inc.call_args_list
+                if c.args[0] == "resource_updater_webhook_rollout_restarts_total"),
+            sum(1 for c in metrics_mock.inc.call_args_list
+                if c.args[0] == "resource_updater_webhook_rollout_deduplicated_total")), (1, 1))
+    _check("[race] the workload carries the marker of the CR change",
+           apps.ann["a"].get(ROLLED), "uid-a/2")
+    _check("[race] the winner's PATCH was resourceVersion-guarded",
+           all((p.get("metadata") or {}).get("resourceVersion") for p in apps.patches), True)
+    _check("[race] the loser still tracks the rollout (maxConcurrent stays honest across replicas)",
+           sorted((len(t._in_flight)) for t in (t1, t2)), [1, 1])
+
+    # ── sequential: the second replica fires after the first finished ───────────
+    apps = FakeApps(["a"])
+    t1, t2 = _trig(apps), _trig(apps)
+    for t in (t1, t2):
+        t.seed([_ro("a", "100m", gen=1)])
+    _feed((t1, t2), _ro("a", "200m", gen=2))
+    t1._fire_due(force=True)
+    t2._fire_due(force=True)
+    _check("[seq] replica 2 fires after replica 1 → still one restart", apps.restarts["a"], 1)
+
+    # ── a later CR change restarts again, once ──────────────────────────────────
+    _feed((t1, t2), _ro("a", "300m", gen=3), _ro("a", "200m", gen=2))
+    t1._fire_due(force=True)
+    t2._fire_due(force=True)
+    _check("[seq] the next CR change → one more restart (two in total)", apps.restarts["a"], 2)
+    # content flips back to an earlier value: a new generation, a new marker.
+    _feed((t1, t2), _ro("a", "200m", gen=4), _ro("a", "300m", gen=3))
+    t2._fire_due(force=True)
+    t1._fire_due(force=True)
+    _check("[seq] A -> B -> A content change still restarts (marker is the generation, not the content)",
+           apps.restarts["a"], 3)
+
+    # ── a controller write between read and PATCH: retry, still one restart ─────
+    apps = FakeApps(["a"])
+    apps.noise_before_patch = 2
+    t1 = _trig(apps)
+    t1.seed([_ro("a", "100m", gen=1)])
+    t1.handle_event("MODIFIED", _ro("a", "200m", gen=2), None)
+    t1._fire_due(force=True)
+    _check("[cas] unrelated resourceVersion bumps are retried, the restart lands once",
+           (apps.restarts["a"], t1.stats()[0]), (1, 0))
+
+    # ── persistent conflicts: bounded, re-queued like any failed PATCH ──────────
+    apps = FakeApps(["a"])
+    apps.noise_before_patch = 50
+    t1 = _trig(apps)
+    t1.seed([_ro("a", "100m", gen=1)])
+    t1.handle_event("MODIFIED", _ro("a", "200m", gen=2), None)
+    t1._fire_due(force=True)
+    _check("[cas] endless conflicts do not restart and the entry is re-queued with backoff",
+           (apps.restarts["a"], t1.stats()[0]), (0, 1))
+
+    # ── two CRs hitting one workload inside the debounce window ─────────────────
+    apps = FakeApps(["a"])
+    t1, t2 = _trig(apps), _trig(apps)
+    shared = lambda n, uid, gen, cpu: ResourceOverride(  # noqa: E731
+        namespace="ns", name=n, selector_match_labels={"app": "a"},
+        containers=(ContainerOverride(name=n, requests={"cpu": cpu}, limits={}),), uid=uid, generation=gen)
+    for t in (t1, t2):
+        t.seed([shared("cr1", "u1", 1, "1m"), shared("cr2", "u2", 1, "1m")])
+    _feed((t1, t2), shared("cr1", "u1", 2, "2m"))
+    _feed((t1, t2), shared("cr2", "u2", 2, "2m"))
+    t1._fire_due(force=True)
+    t2._fire_due(force=True)
+    _check("[multi-cr] two CRs, two replicas, one debounce window → one restart", apps.restarts["a"], 1)
+
+    # ── a restart that fails, then retried, leaves one marker and one restart ───
+    apps = FakeApps(["a"])
+    t1 = _trig(apps)
+    t1.seed([_ro("a", "100m", gen=1)])
+    t1.handle_event("MODIFIED", _ro("a", "200m", gen=2), None)
+    orig = apps.patch_namespaced_deployment
+    state = {"n": 0}
+
+    def _flaky(name, ns, body):
+        state["n"] += 1
+        if state["n"] == 1:
+            raise ApiException(status=500, reason="boom")
+        return orig(name, ns, body)
+    apps.patch_namespaced_deployment = _flaky
+    t1._fire_due(force=True)
+    _check("[retry] a failed PATCH writes no marker and is re-queued", (apps.ann["a"].get(ROLLED), t1.stats()[0]), (None, 1))
+    t1._fire_due(force=True)
+    _check("[retry] the retry restarts once", apps.restarts["a"], 1)
+
+    # ── dry run never reads or writes the workload ──────────────────────────────
+    apps = FakeApps(["a"])
+    t1 = RolloutTrigger(apps_api=apps, ns_cache=ns_cache, helm_default_enabled=True, debounce_seconds=1, dry_run=True)
+    t1.seed([_ro("a", "100m", gen=1)])
+    t1.handle_event("MODIFIED", _ro("a", "200m", gen=2), None)
+    t1._fire_due(force=True)
+    _check("[dry-run] no PATCH, no marker", (apps.patches, apps.ann["a"]), ([], {}))
+
+    _mp.stop()
+
+    # ── chart + docs ────────────────────────────────────────────────────────────
+    root = os.path.join(os.path.dirname(__file__), "..")
+    ref = open(os.path.join(root, "docs", "reference.md"), encoding="utf-8").read()
+    _check("[docs] reference documents the cross-replica marker", ROLLED in ref, True)
+    vals = open(os.path.join(root, "charts", "kube-resource-updater", "values.yaml"), encoding="utf-8").read()
+    _check("[docs] values.yaml no longer tells operators to disable autoRollout for 2+ replicas",
+           "Set `webhook.autoRollout.enabled: false` if running" in vals, False)
+    from src import metrics as _metrics
+    _check("[metrics] a deduplicated-restart counter exists",
+           "resource_updater_webhook_rollout_deduplicated_total" in {s.name for s in _metrics.CATALOG}, True)
+    _check("[docs] reference lists the new counter",
+           "resource_updater_webhook_rollout_deduplicated_total" in ref, True)
+
+
 def _webhook_chart_tpl(sets, show, values=None):
     """`helm template` of the chart with the webhook on (direct write-back, release `kru` in `kru-ops`);
     returns `(returncode, stdout + stderr)`, or None when helm or the chart is unavailable."""
@@ -19985,6 +20214,7 @@ def main() -> int:
     section_release_review_fixes()
     section_scrape_interval_config()
     section_multi_release_owner()
+    section_rollout_replica_dedupe()
     section_pipeline_fuzz()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()

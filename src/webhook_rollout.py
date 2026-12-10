@@ -23,6 +23,17 @@ wins; otherwise fall through):
 A debounce window coalesces rapid CR updates that target the same
 workload — a multi-CR MR merge → 1 restart per affected workload, not N.
 
+With more than one webhook replica every replica handles the same CR watch
+event, so each would restart the same workload. They coordinate through the
+workload itself, with no extra infrastructure: before stamping `restartedAt` a
+replica reads the workload and PATCHes the annotation
+`kube-resource-updater.io/rolled-for: <marker>` together with the restart,
+guarded by the `resourceVersion` it read (optimistic concurrency). `<marker>` is
+`<CR uid>/<CR generation>` of the change. The replica whose PATCH lands restarts
+the workload; the other gets 409 Conflict, re-reads, finds the marker already
+there and skips. A later CR change has a new generation, hence a new marker, so
+it restarts again (even when the resources flip back to an earlier value).
+
 Restarts fire only when a CR's resources differ from the last state the
 webhook knew for it. The CR cache seeds that state from every (re)list, so
 watch replays and reconnects do not restart anything on their own. Due
@@ -40,6 +51,7 @@ selectors or empty annotations are no-ops.
 from __future__ import annotations
 
 import datetime
+import hashlib
 import threading
 from dataclasses import dataclass, field
 from collections.abc import Iterable
@@ -72,6 +84,9 @@ class _PendingRestart:
     fire_at: datetime.datetime
     cr_names: set[str] = field(default_factory=set)
     attempt: int = 0
+    # Marker of the latest change per contributing CR (see `_cr_marker`); what
+    # the workload is stamped with so that replicas restart it once.
+    markers: dict[str, str] = field(default_factory=dict)
 
 
 # Bounded retry on transient PATCH failure. Three retries with
@@ -79,6 +94,22 @@ class _PendingRestart:
 # and apiserver flakes without spinning forever on a permanent failure.
 _PATCH_MAX_ATTEMPTS = 3
 _PATCH_BACKOFF_BASE_S = 30
+
+# Annotation on the workload (NOT its pod template, so it never rolls pods by
+# itself) recording the change a restart was issued for.
+ROLLED_FOR_ANNOTATION = "kube-resource-updater.io/rolled-for"
+# Read + resourceVersion-guarded PATCH rounds before giving up on one restart
+# attempt. A conflict is either the other replica winning (the re-read then
+# shows its marker) or an unrelated write (a controller's status update); both
+# resolve within a round or two.
+_CAS_ATTEMPTS = 5
+
+# kind -> (read method, patch method) on AppsV1Api.
+_WORKLOAD_API = {
+    "Deployment": ("read_namespaced_deployment", "patch_namespaced_deployment"),
+    "StatefulSet": ("read_namespaced_stateful_set", "patch_namespaced_stateful_set"),
+    "DaemonSet": ("read_namespaced_daemon_set", "patch_namespaced_daemon_set"),
+}
 
 # A rollout whose status cannot be read this many ticks in a row stops
 # counting against maxConcurrent — the queue must not stall on a workload the
@@ -260,7 +291,7 @@ class RolloutTrigger:
                     kind, ro.namespace, name, ro.name,
                 )
                 continue
-            self._schedule(ro.namespace, kind, name, ro.name)
+            self._schedule(ro.namespace, kind, name, ro.name, _cr_marker(ro))
 
     # ------------------------------------------------------------------ #
     # Internal: workload lookup                                            #
@@ -298,7 +329,8 @@ class RolloutTrigger:
     # Internal: debounce + apply                                           #
     # ------------------------------------------------------------------ #
 
-    def _schedule(self, namespace: str, kind: str, name: str, cr_name: str) -> None:
+    def _schedule(self, namespace: str, kind: str, name: str, cr_name: str,
+                  marker: str = "") -> None:
         """Bump the debounce timer for (namespace, kind, name).
 
         Multiple events landing inside a single window collapse into one
@@ -317,6 +349,7 @@ class RolloutTrigger:
             else:
                 entry.fire_at = fire_at  # extend the window
             entry.cr_names.add(cr_name)
+            entry.markers[cr_name] = marker
         _log.info(
             "[rollout] scheduled restart of %s/%s %s in %ds (trigger CR: %s/%s)",
             namespace, kind, name, self._debounce, namespace, cr_name,
@@ -341,6 +374,7 @@ class RolloutTrigger:
                 if key_ns != namespace:
                     continue
                 entry.cr_names.discard(cr_name)
+                entry.markers.pop(cr_name, None)
                 if not entry.cr_names:
                     to_drop.append(key)
                     _log.info(
@@ -481,6 +515,9 @@ class RolloutTrigger:
         Deployment / StatefulSet controllers — we don't need any extra
         guards here.
 
+        Across webhook replicas exactly one restart is issued per CR change:
+        see `_stamp_and_restart` (marker annotation + resourceVersion guard).
+
         Retry policy on ApiException:
           - 404 (workload deleted between schedule and fire): drop entry.
           - any other status: re-insert with exponential backoff up to
@@ -491,30 +528,13 @@ class RolloutTrigger:
         """
         namespace, kind, name = key
         cr_names = entry.cr_names
-        body = {
-            "spec": {
-                "template": {
-                    "metadata": {
-                        "annotations": {
-                            "kubectl.kubernetes.io/restartedAt":
-                                datetime.datetime.now(datetime.timezone.utc)
-                                    .isoformat().replace("+00:00", "Z"),
-                        },
-                    },
-                },
-            },
-        }
+        if kind not in _WORKLOAD_API:
+            _log.warning("[rollout] unsupported workload kind %s for %s/%s",
+                         kind, namespace, name)
+            return
+        marker = _workload_marker(entry.markers)
         try:
-            if kind == "Deployment":
-                self._apps.patch_namespaced_deployment(name, namespace, body)
-            elif kind == "StatefulSet":
-                self._apps.patch_namespaced_stateful_set(name, namespace, body)
-            elif kind == "DaemonSet":
-                self._apps.patch_namespaced_daemon_set(name, namespace, body)
-            else:
-                _log.warning("[rollout] unsupported workload kind %s for %s/%s",
-                             kind, namespace, name)
-                return
+            issued = self._stamp_and_restart(kind, namespace, name, marker)
         except Exception as exc:  # noqa: BLE001 — ApiException and transport errors alike
             status = getattr(exc, "status", None)
             if status == 404:
@@ -550,6 +570,7 @@ class RolloutTrigger:
                 existing = self._pending.get(key)
                 if existing is not None:
                     existing.cr_names |= entry.cr_names
+                    existing.markers = {**entry.markers, **existing.markers}
                     existing.fire_at = max(existing.fire_at, entry.fire_at)
                     existing.attempt = max(existing.attempt, entry.attempt)
                 else:
@@ -561,12 +582,73 @@ class RolloutTrigger:
         entry.attempt = 0
         now = datetime.datetime.now(datetime.timezone.utc)
         self._last_fire_at = now
+        # Restarted here or by another replica, the rollout is in progress: it
+        # counts against maxConcurrent / minIntervalSeconds either way.
         self._in_flight[key] = now
-        _metrics.inc("resource_updater_webhook_rollout_restarts_total", kind=kind)
-        _log.info(
-            "[rollout] restarted %s %s/%s (CRs: %s)",
-            kind, namespace, name, ", ".join(sorted(cr_names)),
-        )
+        if issued:
+            _metrics.inc("resource_updater_webhook_rollout_restarts_total", kind=kind)
+            _log.info(
+                "[rollout] restarted %s %s/%s (CRs: %s)",
+                kind, namespace, name, ", ".join(sorted(cr_names)),
+            )
+        else:
+            _metrics.inc("resource_updater_webhook_rollout_deduplicated_total", kind=kind)
+            _log.info(
+                "[rollout] %s %s/%s was already restarted for this change by another "
+                "replica — skipping (CRs: %s)",
+                kind, namespace, name, ", ".join(sorted(cr_names)),
+            )
+
+    def _stamp_and_restart(self, kind: str, namespace: str, name: str, marker: str) -> bool:
+        """Restart the workload unless a replica already did for `marker`.
+
+        Compare-and-swap on the workload: read it, return False when its
+        `rolled-for` annotation already holds `marker`, else PATCH the marker and
+        `restartedAt` in one request carrying the `resourceVersion` just read.
+        The apiserver rejects that PATCH with 409 when the object changed since —
+        another replica won the race, or a controller wrote status — so loop:
+        the re-read shows the winner's marker (return False) or a fresh version
+        to retry on. True means this replica issued the restart.
+        """
+        read_name, patch_name = _WORKLOAD_API[kind]
+        read, patch = getattr(self._apps, read_name), getattr(self._apps, patch_name)
+        last: Exception | None = None
+        for _ in range(_CAS_ATTEMPTS):
+            obj = read(name, namespace)
+            meta = getattr(obj, "metadata", None)
+            annotations = (getattr(meta, "annotations", None) or {}) if meta is not None else {}
+            if marker and annotations.get(ROLLED_FOR_ANNOTATION) == marker:
+                return False
+            metadata: dict = {}
+            if marker:
+                metadata["annotations"] = {ROLLED_FOR_ANNOTATION: marker}
+            version = getattr(meta, "resource_version", None) if meta is not None else None
+            if version:
+                metadata["resourceVersion"] = version
+            body = {
+                "spec": {
+                    "template": {
+                        "metadata": {
+                            "annotations": {
+                                "kubectl.kubernetes.io/restartedAt":
+                                    datetime.datetime.now(datetime.timezone.utc)
+                                        .isoformat().replace("+00:00", "Z"),
+                            },
+                        },
+                    },
+                },
+            }
+            if metadata:
+                body["metadata"] = metadata
+            try:
+                patch(name, namespace, body)
+                return True
+            except Exception as exc:  # noqa: BLE001
+                if getattr(exc, "status", None) != 409:
+                    raise
+                last = exc
+        assert last is not None
+        raise last
 
 
 # --------------------------------------------------------------------------- #
@@ -585,6 +667,27 @@ def _labels_match(selector: dict[str, str], labels: dict[str, str]) -> bool:
         if labels.get(k) != v:
             return False
     return True
+
+
+def _cr_marker(ro: ResourceOverride) -> str:
+    """`<uid>/<generation>` of this revision of the CR: the same string on every
+    replica for the same change, a new one for the next. A CR the cache parsed
+    without them (hand-built objects, tests) falls back to a hash of its resources."""
+    if ro.uid:
+        return f"{ro.uid}/{ro.generation}"
+    return "sig-" + hashlib.sha256(repr(_resources_signature(ro)).encode()).hexdigest()[:16]
+
+
+def _workload_marker(markers: dict[str, str]) -> str:
+    """One marker for the set of CR changes a workload restart covers: the
+    marker itself for a single CR, else a short hash of the sorted (CR, marker) pairs."""
+    values = {m for m in markers.values() if m}
+    if not values:
+        return ""
+    if len(markers) == 1:
+        return next(iter(markers.values()))
+    joined = "|".join(f"{n}={m}" for n, m in sorted(markers.items()))
+    return "multi-" + hashlib.sha256(joined.encode()).hexdigest()[:16]
 
 
 def _resources_signature(ro: ResourceOverride) -> tuple:

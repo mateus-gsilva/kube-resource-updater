@@ -249,6 +249,8 @@ For workloads without autoRollout, the new resources take effect on the next nat
 
 Restarts fire only when a CR's resources differ from the last state the webhook knew — watch replays and webhook reconnects (whose initial list seeds that state) never restart anything by themselves. They are also rate-limited: `webhook.autoRollout.maxConcurrent` (default `1`; `0` = unlimited) bounds workload rollouts in progress at once — a restart counts until its controller reports the rollout complete, `webhook.autoRollout.rolloutTimeoutSeconds` (default `600`) pass, or three status reads in a row fail — and `webhook.autoRollout.minIntervalSeconds` (default `0`) spaces consecutive restarts. Due restarts beyond that queue in order, so a sync that changes 50 CRs rolls the workloads one after another. Debounce (`debounceSeconds`) and cancellation on CR deletion are unchanged.
 
+**One CR change, one rollout, whatever the replica count.** With `webhook.replicaCount: 2+` every replica handles the same CR watch event, so each would restart the workload. They coordinate through the workload itself, with no extra infrastructure: before stamping `restartedAt`, a replica reads the workload and PATCHes the annotation `kube-resource-updater.io/rolled-for: <CR uid>/<CR generation>` together with the restart, guarded by the `resourceVersion` it read (optimistic concurrency). The replica whose PATCH lands restarts the workload; the other gets `409 Conflict`, re-reads, finds the marker and skips (`resource_updater_webhook_rollout_deduplicated_total`), still counting the rollout against `maxConcurrent` so the limit holds across replicas. The marker sits on the workload's own metadata (not the pod template), so it never rolls pods by itself. The next CR change has a new generation and restarts again, even when the resources flip back to an earlier value. When one workload is covered by several CRs in one debounce window the marker is a hash of their `(uid, generation)` pairs. A Lease per workload would need more RBAC and more code for the same guarantee, so it was not used. RBAC is unchanged (`get` and `patch` on the workload kinds). If a controller keeps rewriting the workload so the guarded PATCH conflicts five times in a row, the restart is retried with the usual backoff.
+
 ---
 
 ## Running locally
@@ -1820,7 +1822,7 @@ The webhook needs no autoscaler grants: with `webhook.hpa.enabled` the object be
 | `resourceoverrides.kube-resource-updater.io/status` | `patch` | Stamp `lastAppliedAt` |
 | `mutatingwebhookconfigurations`, `validatingwebhookconfigurations` | `get`, `patch` | In-process cert reconciler patches `clientConfig.caBundle` on the chart's own MWC/VWC objects (only with `webhook.tls.mode: self`) |
 | `deployments.apps`, `statefulsets.apps`, `daemonsets.apps` | `get`, `list`, `watch` | Auto-rollout watcher; `get` also reads rollout status for `maxConcurrent` (gated on `webhook.autoRollout.enabled`) |
-| `deployments.apps`, `statefulsets.apps` | `patch` | Stamp `restartedAt` on the workload's PodTemplate when its CR changes (gated on `webhook.autoRollout.enabled`) |
+| `deployments.apps`, `statefulsets.apps`, `daemonsets.apps` | `patch` | Stamp `restartedAt` on the workload's PodTemplate, and the `kube-resource-updater.io/rolled-for` marker on its metadata, when its CR changes (gated on `webhook.autoRollout.enabled`) |
 
 Namespaced `Role` in the release namespace (only with `webhook.tls.mode: self`):
 
@@ -2122,6 +2124,7 @@ your Prometheus selects on (for example `release: <stack>`); `annotations` and
 | `resource_updater_webhook_rollout_queue_depth` | gauge | — | Workload restarts waiting for their debounce or a free slot. |
 | `resource_updater_webhook_rollout_in_flight` | gauge | — | Workload restarts started and not yet complete. |
 | `resource_updater_webhook_rollout_restarts_total` | counter | `kind` | Workload restarts issued by autoRollout, by workload kind. |
+| `resource_updater_webhook_rollout_deduplicated_total` | counter | `kind` | Workload restarts skipped because another webhook replica already issued them, by kind. |
 | `resource_updater_webhook_rollout_timeouts_total` | counter | — | autoRollout restarts given up on after rolloutTimeoutSeconds. |
 | `resource_updater_webhook_rollout_errors_total` | counter | `reason` | autoRollout failures by reason (restart_failed \| status_read_errors). |
 

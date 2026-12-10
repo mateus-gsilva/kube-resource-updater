@@ -853,12 +853,13 @@ webhook:
   ##     - Status writer: last-write-wins on `lastAppliedAt` PATCH.
   ##       Acceptable because it's a stamp; the value is the same nanosecond
   ##       regardless of which replica reports it.
-  ##     - Auto-rollout watcher: both replicas observe CR events, both
-  ##       schedule a debounced restart, both PATCH `restartedAt` on the
-  ##       workload's PodTemplate. The patches are idempotent (same value
-  ##       within the debounce window) but you get 2× the apiserver writes.
-  ##       Set `webhook.autoRollout.enabled: false` if running ≥ 2 replicas
-  ##       and you want stricter rollout semantics.
+  ##     - Auto-rollout watcher: every replica observes the CR event and
+  ##       schedules the restart, but they dedupe through the workload itself:
+  ##       a replica stamps `kube-resource-updater.io/rolled-for: <CR uid>/<generation>`
+  ##       together with `restartedAt`, guarded by the workload's resourceVersion.
+  ##       The replica whose PATCH lands restarts; the others get a 409, re-read,
+  ##       see the marker and skip. One CR change = one rollout, whatever the
+  ##       replica count. No extra RBAC, no Lease.
   ##
   ## @param webhook.replicaCount Number of webhook replicas (1 = single-runner; ≥ 2 for HA, see trade-offs above)
   replicaCount: 1
