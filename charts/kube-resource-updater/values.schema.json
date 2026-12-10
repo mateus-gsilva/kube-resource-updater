@@ -146,6 +146,7 @@
           "additionalProperties": { "type": "string" }
         },
         "prometheusSanityQuery": { "type": "string" },
+        "scrapeInterval": { "type": "string", "pattern": "^([0-9]+(ms|[smhd]))*$" },
         "gitlabUsername": { "type": "string" },
         "mr": {
           "type": "object",

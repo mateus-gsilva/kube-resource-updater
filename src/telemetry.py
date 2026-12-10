@@ -13,6 +13,12 @@ down, misconfigured or missing, so:
     `OTEL_EXPORTER_OTLP_TIMEOUT` wins) and `shutdown()` joins them in a daemon
     thread with a hard deadline, so a dead collector delays the end of a sync by
     at most `KRU_TELEMETRY_FLUSH_TIMEOUT_SECONDS` (default 5).
+  - A collector that is down (scaled to zero at night, say) is not an error of
+    this tool. The SDK reports it through its own loggers at ERROR and WARNING on
+    every export; those are routed to DEBUG (`_SdkLogBridge`) and replaced by ONE
+    `[telemetry] ... not exported` WARNING per sync run, or at most one per hour
+    in the long-lived webhook. It names the collector origin and the number of
+    dropped batches; never a header, credential or URL path/query.
 
 Configuration is the standard OpenTelemetry environment contract, so no new
 `config.*` keys exist:
@@ -31,12 +37,15 @@ Only OTLP over HTTP/protobuf is supported (the SDK exporter shipped here).
 """
 from __future__ import annotations
 
+import logging
 import os
+import re
 import secrets
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit
 
 from . import log as _log_module
 
@@ -50,6 +59,15 @@ _SYNC_METRIC_INTERVAL_MS = 3_600_000
 _WEBHOOK_METRIC_INTERVAL_MS = 60_000
 
 _TRUE = ("1", "true", "yes", "on")
+
+# The webhook runs for weeks; a collector outage there is reported at most this often.
+_DROP_WARN_INTERVAL_S = 3600.0
+_SDK_LOGGER = "opentelemetry"
+
+
+def _now() -> float:
+    """Monotonic clock for the drop-warning rate limit (a seam for QA)."""
+    return time.monotonic()
 
 
 # --------------------------------------------------------------------------- #
@@ -66,6 +84,10 @@ class Settings:
     export_timeout_s: float
     flush_timeout_s: float
     notes: tuple[str, ...] = field(default_factory=tuple)
+    # Resolved collector URLs per signal, as configured. Only their scheme://host:port
+    # is ever shown (`_origin`): userinfo, path and query may carry a credential.
+    traces_endpoint: str = ""
+    metrics_endpoint: str = ""
 
 
 def _truthy(value: str | None) -> bool:
@@ -108,6 +130,8 @@ def env_settings(component: str, environ: Mapping[str, str] | None = None) -> Se
                           if env.get("OTEL_EXPORTER_OTLP_TIMEOUT") else DEFAULT_EXPORT_TIMEOUT_S),
         flush_timeout_s=_float(env.get("KRU_TELEMETRY_FLUSH_TIMEOUT_SECONDS"), DEFAULT_FLUSH_TIMEOUT_S),
         notes=tuple(notes),
+        traces_endpoint=traces_ep,
+        metrics_endpoint=metrics_ep,
     )
 
 
@@ -128,6 +152,10 @@ class _State:
         self.meter_provider: Any = None
         self.otel: dict[str, Any] = {}      # lazily imported SDK symbols
         self.debug_logged: set[str] = set()
+        # Export failures the SDK reported, waiting for the one tool-level warning.
+        self.drops: dict[str, int] = {"traces": 0, "metrics": 0}
+        self.drop_status: int | None = None   # last HTTP status a collector answered with
+        self.last_drop_warning: float | None = None
 
 
 _state = _State()
@@ -138,6 +166,128 @@ def _swallow(where: str, exc: BaseException) -> None:
     if where not in _state.debug_logged:
         _state.debug_logged.add(where)
         _log.debug("[telemetry] %s failed (ignored, telemetry is best-effort): %s", where, exc)
+
+
+# --------------------------------------------------------------------------- #
+# SDK log bridge: a collector that is down is one warning, not a stream of errors #
+# --------------------------------------------------------------------------- #
+
+_EXPORT_FAIL_RE = re.compile(r"failed to export|exception while exporting|queue full, dropping", re.I)
+_HTTP_CODE_RE = re.compile(r"\bcode: (\d{3})\b")
+_drops_lock = threading.Lock()
+
+
+def _origin(url: str) -> str:
+    """`scheme://host[:port]` of `url`, or "". Userinfo, path and query are dropped on purpose."""
+    try:
+        parts = urlsplit((url or "").strip())
+        host = parts.hostname
+        if not parts.scheme or not host:
+            return ""
+        host = f"[{host}]" if ":" in host else host
+        return f"{parts.scheme}://{host}" + (f":{parts.port}" if parts.port else "")
+    except ValueError:
+        return ""
+
+
+def _note_drop(signal: str, status: int | None) -> None:
+    with _drops_lock:
+        _state.drops[signal] += 1
+        if status is not None:
+            _state.drop_status = status
+        component = _state.settings.component if _state.settings else "sync"
+    if component == "webhook":
+        _report_drops()      # long-lived: report as it happens, at most once per interval
+
+
+def _report_drops() -> None:
+    """Emit the ONE tool-level warning for the export failures seen so far.
+
+    The sync calls this from `shutdown()` (one process, one warning); the webhook
+    calls it on every failure and from `shutdown()`, and `_DROP_WARN_INTERVAL_S`
+    keeps it to one line per hour. The count is the drops since the last warning.
+    """
+    with _drops_lock:
+        counts = dict(_state.drops)
+        total = sum(counts.values())
+        if total == 0:
+            return
+        now = _now()
+        last = _state.last_drop_warning
+        if last is not None and now - last < _DROP_WARN_INTERVAL_S:
+            return
+        status = _state.drop_status
+        settings = _state.settings
+        _state.drops = {"traces": 0, "metrics": 0}
+        _state.drop_status = None
+        _state.last_drop_warning = now
+    signals = [name for name in ("traces", "metrics") if counts[name]]
+    endpoints = {"traces": getattr(settings, "traces_endpoint", ""),
+                 "metrics": getattr(settings, "metrics_endpoint", "")}
+    origins: list[str] = []
+    for name in signals:
+        origin = _origin(endpoints[name])
+        if origin and origin not in origins:
+            origins.append(origin)
+    _log.warning("[telemetry] %s not exported: collector %s %s (%d %s dropped)",
+                 " and ".join(signals), ", ".join(origins) or "(endpoint not set)",
+                 f"returned HTTP {status}" if status else "unreachable",
+                 total, "batch" if total == 1 else "batches")
+
+
+def _on_sdk_record(record: logging.LogRecord) -> None:
+    try:
+        text = _log_module.scrub_text(record.getMessage())
+    except Exception:   # noqa: BLE001 — a malformed SDK message is not worth a crash
+        return
+    _log.debug("[telemetry] sdk %s: %s", record.levelname.lower(), text)
+    if record.levelno < logging.WARNING or not _EXPORT_FAIL_RE.search(text):
+        return
+    code = _HTTP_CODE_RE.search(text)
+    _note_drop("metrics" if "metric" in text.lower() else "traces", int(code.group(1)) if code else None)
+
+
+class _SdkLogBridge(logging.Handler):
+    """Takes the `opentelemetry.*` loggers over: DEBUG detail, plus a count of failed exports."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            _on_sdk_record(record)
+        except Exception:   # noqa: BLE001 — telemetry never raises into the caller
+            pass
+
+
+_bridge: "_SdkLogBridge | None" = None
+_bridge_prev: "tuple[int, bool] | None" = None
+
+
+def _install_sdk_log_bridge() -> None:
+    """Route the SDK's own log records into `_SdkLogBridge` instead of the root logger.
+
+    Left in place after `shutdown()`: an exporter thread that outlives the deadline
+    may still log, and it must not reach the root logger as an ERROR either.
+    """
+    global _bridge, _bridge_prev
+    if _bridge is not None:
+        return
+    sdk_log = logging.getLogger(_SDK_LOGGER)
+    _bridge_prev = (sdk_log.level, sdk_log.propagate)
+    _bridge = _SdkLogBridge()
+    sdk_log.addHandler(_bridge)
+    sdk_log.propagate = False
+    sdk_log.setLevel(logging.DEBUG)      # the bridge forwards at DEBUG; the root level decides
+
+
+def _remove_sdk_log_bridge() -> None:
+    global _bridge, _bridge_prev
+    if _bridge is None:
+        return
+    sdk_log = logging.getLogger(_SDK_LOGGER)
+    sdk_log.removeHandler(_bridge)
+    if _bridge_prev is not None:
+        sdk_log.setLevel(_bridge_prev[0])
+        sdk_log.propagate = _bridge_prev[1]
+    _bridge, _bridge_prev = None, None
 
 
 def is_enabled() -> bool:
@@ -208,6 +358,7 @@ def init(
                          "packages are not installed (%s); telemetry stays off", exc)
             return settings
         _state.otel = otel
+        _install_sdk_log_bridge()
         try:
             resource = _resource(otel, settings, env)
         except Exception as exc:   # noqa: BLE001 — never fatal
@@ -320,6 +471,7 @@ def shutdown(timeout_s: float | None = None,
             jobs.append((f"{name}-shutdown",
                          lambda p=provider: (p.force_flush(int(t * 1000)), p.shutdown())))
     _run_parallel(jobs, t)
+    _report_drops()
     with _state.lock:
         _state.initialized = False
 
@@ -348,6 +500,7 @@ def reset_for_tests() -> None:
     """Drop all process state without exporting (QA only)."""
     with _state.lock:
         _state.reset()
+    _remove_sdk_log_bridge()
     _log_module.clear_context_providers()
 
 

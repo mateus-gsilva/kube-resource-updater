@@ -39,7 +39,7 @@ The chart is published to GHCR as an OCI artifact; the default `image.repository
 
 ```console
 helm install kube-resource-updater \
-  oci://ghcr.io/mateus-gsilva/charts/kube-resource-updater --version 0.3.0 \
+  oci://ghcr.io/mateus-gsilva/charts/kube-resource-updater --version 0.3.1 \
   --namespace kube-resource-updater --create-namespace \
   --values my-values.yaml
 ```
@@ -212,6 +212,7 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `config.prometheusUrl` | Prometheus URL (REQUIRED when cronjob.enabled) | `""` |
 | `config.prometheusHeaders` | Plain (non-secret) HTTP headers sent with every Prometheus request, e.g. X-Tenant-Id. String values only (quote numeric ids); no Authorization | `{}` |
 | `config.prometheusSanityQuery` | PromQL that must return at least one series before a sync runs ("" disables the check) | `count(container_memory_working_set_bytes)` |
+| `config.scrapeInterval` | Fixed cAdvisor scrape interval, e.g. "10s" (5s-2m); "" detects it (global only, no per-namespace or per-workload override) | `""` |
 | `config.gitlabUsername` | DEPRECATED — use git.username instead. Kept as a config-file alias so existing ConfigMaps that carry `gitlabUsername:` continue to work without operator action. The Python side reads git.username first, falls back to gitlabUsername. | `""` |
 | `config.mr.assignees` | Comma-separated GitLab usernames to assign on MR open | `""` |
 | `config.mr.reviewers` | Comma-separated GitLab usernames to add as reviewers | `""` |

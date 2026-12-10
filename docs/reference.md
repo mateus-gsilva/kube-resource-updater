@@ -574,6 +574,29 @@ with 2s/5s/10s backoff first, so a blip at CronJob start does not fail the run;
 reports `NO DATA: ...`. Set `prometheusSanityQuery: ""` only for a backend
 that lacks that series.
 
+### Scrape interval
+
+The CPU-limit query samples at the cAdvisor scrape interval (the subquery step, see
+[CPU limit](#cpu-limit)). By default the tool detects it once per run: the smallest
+`scrapeInterval` of the active `/cadvisor` targets (`/api/v1/targets`), else
+`global.scrape_interval` (`/api/v1/status/config`), else **15s** with a `WARNING`.
+
+Prometheus-compatible backends that serve neither endpoint (multi-tenant long-term
+stores, for example) fall to that warning on every run while the real interval may
+differ. Set it instead:
+
+```yaml
+config:
+  scrapeInterval: "10s"         # PROMETHEUS_SCRAPE_INTERVAL; empty = detect
+```
+
+A set `scrapeInterval` skips detection entirely: no `/api/v1/targets` or
+`/api/v1/status/config` call is made and nothing is warned about. The value is a
+duration between `5s` and `2m` (`"10s"`, `"1m30s"`); anything else, including a bare
+number without a unit, is rejected at startup (`Config.validate` exits 2; the chart
+schema rejects it at render time). It is global only: there is no per-namespace or
+per-workload annotation, because one Prometheus has one scrape cadence for cAdvisor.
+
 ### Fallback when no data
 
 When the URL is reachable but a query returns no data or errors, a
@@ -661,7 +684,8 @@ max_over_time(
 )
 ```
 
-`irate[5m]` with a 15-second subquery step catches short startup bursts that `rate[1m]`
+`irate[5m]` with a 15-second subquery step (the detected or configured
+[scrape interval](#scrape-interval); 15s is the fallback) catches short startup bursts that `rate[1m]`
 would smooth away. `max_over_time` ensures the limit accommodates the historical maximum.
 
 **Default:** `CPU_LIMIT_WINDOW=7d`
@@ -1194,6 +1218,7 @@ See [Namespace selection](#namespace-selection) for the precise rule.
 | — | `PROMETHEUS_BEARER_TOKEN` | unset | Bearer token (from a Secret via `prometheus.bearerTokenKey`). Exclusive with basic auth. |
 | — | `PROMETHEUS_BASIC_AUTH_USERNAME` / `_PASSWORD` | unset | Basic auth (from a Secret via `prometheus.basicAuth*Key`). |
 | `prometheusSanityQuery` | `PROMETHEUS_SANITY_QUERY` | `count(container_memory_working_set_bytes)` | Must return at least one series before a sync runs, else the sync aborts (empty-tenant guard). `""` disables. |
+| `scrapeInterval` | `PROMETHEUS_SCRAPE_INTERVAL` | `""` | cAdvisor scrape interval (5s-2m, e.g. `10s`). Set = detection skipped, no warning; empty = detect. See [Scrape interval](#scrape-interval). |
 | `resourceSource` | `RESOURCE_SOURCE` | `prometheus` | Resource source. Only `prometheus` is supported. |
 
 ### Query parameters
@@ -1270,7 +1295,7 @@ Held workloads keep the values already committed to their `ResourceOverride`; th
 
 | Config key | Env var | Default | Description |
 |---|---|---|---|
-| `maxChangePercent` | `MAX_CHANGE_PERCENT` | `0` | Each request/limit moves at most N% of its current value per sync. Baseline: the live CR; else the workload's pod-template value; else no clamp. OOM-driven memory growth (fresh bump or sticky floor) is exempt upward but still respects `maxMemoryLimitMi`; the max bounds win over the cap's lower edge. Per-workload override. |
+| `maxChangePercent` | `MAX_CHANGE_PERCENT` | `0` | Each request/limit moves at most N% of its current value per sync. Baseline: the live CR; else the workload's pod-template value; else no clamp. OOM-driven memory growth (fresh bump or sticky floor) is exempt upward but still respects `maxMemoryLimitMi`; the max bounds win over the cap's lower edge. A capped change logs `[max-change] <ns>/<workload>/<container>: change capped at N% of the current values (wanted req=… lim=… → capped req=… lim=…, current req=… lim=…)`: the arrow goes from what the sync wanted to what it will write, and `current` is the baseline. Per-workload override. |
 | `cooldownHours` | `COOLDOWN_HOURS` | `0` | A workload whose CR `last-changed` is younger than N hours keeps its current values (Prometheus is not queried for it); a fresh OOM still bumps memory on top. In gitops mode `last-changed` is the render time, not the merge time. Per-workload override. |
 | `emitCpuLimits` | `EMIT_CPU_LIMITS` | `true` | `false` never writes `limits.cpu` and drops one an existing CR carries on the next sync. The webhook replaces each patched container's `limits` with the CR's, so the pod ends up with no CPU limit (one from the workload spec is removed too) — keep `true` where a ResourceQuota requires `limits.cpu`. Per-workload override. |
 | `minCpuChangeM` | `MIN_CPU_CHANGE_M` | `0` | CPU apply threshold in millicores. See [Apply thresholds](#apply-thresholds). Per-workload override. |
@@ -2041,6 +2066,25 @@ ingests OTLP metrics. Bounds: exports time out after 5 s
 (`observability.otel.timeoutMs`), and the final flush of a sync is limited to
 `KRU_TELEMETRY_FLUSH_TIMEOUT_SECONDS` (default 5).
 
+A collector that is down (scaled to zero at night, say) is not an error of this
+tool, so it never logs one. The OpenTelemetry SDK reports a failed export
+through its own loggers at `ERROR` and `WARNING` on every attempt; those records
+are moved to `DEBUG` (visible with `LOG_LEVEL=DEBUG`) and replaced by **one**
+`WARNING` per sync run, at the end:
+
+```
+WARNING [telemetry] traces not exported: collector http://otel-collector:4318 unreachable (1 batch dropped)
+```
+
+It names the signals (`traces`, `metrics` or `traces and metrics`), the collector's
+`scheme://host:port` and the number of dropped batches. A collector that answers but
+refuses the export reports `returned HTTP 401` (a wrong tenant header or token)
+instead of `unreachable`. It never carries a header, a credential or a URL path or
+query. The webhook, which runs for weeks, logs it when the first export fails and
+then at most once per hour, counting the drops since the last line, and once more at
+shutdown if drops are pending and an hour has passed. A log alert keyed on `ERROR`
+therefore stays quiet while the collector is down.
+
 With `networkPolicy.allowExternalEgress: false`, allow the collector and the
 Pushgateway through `networkPolicy.extraEgress`.
 
@@ -2231,10 +2275,11 @@ for `cpu`, `By` (bytes) for `memory`.
 | `reason` | For `held`: `restarts`, `insufficient-data`, `no-restart-signal`, `apply_threshold`. For `omitted`: `no_prometheus_data`, `prometheus_query_failed`, `health_hold_no_committed_cr`, `empty_resources`. For `error`: `workload_error` |
 | `error` | The exception type when `outcome` is `error` (never its message, which can carry a secret), else `null` |
 | `changed` | This resource's emitted values differ from the live CR (or none exists) |
-| `current_request`, `current_limit` | What pods are admitted with now (live ResourceOverride) |
+| `current_request`, `current_limit` | What pods are admitted with now (live ResourceOverride); `null` on a first write, when there is no CR yet |
+| `baseline_request`, `baseline_limit`, `baseline_source` | What the change is measured against: the live ResourceOverride (`live_cr`), else the values of the pod template the container runs with today (`template`), else nothing (`none`, both values `null`). Equal to `current_*` whenever a CR exists |
 | `prometheus_request_raw`, `prometheus_limit_raw` | The percentile / maximum from Prometheus before margin, bounds and guards |
 | `recommended_request`, `recommended_limit` | The final value after every guard |
-| `request_delta_ratio`, `limit_delta_ratio` | `recommended / current - 1` |
+| `request_delta_ratio`, `limit_delta_ratio` | `recommended / baseline - 1`; `null` when there is no baseline, or nothing was recommended |
 | `oom_bump_applied` | `true` when an OOM bump raised the memory limit this run (memory records only) |
 | `config` | The effective settings this decision used for this resource (percentile, windows, margins, bounds, multiplier, `oom_*`, `cooldown_hours`, `max_change_percent`, ...), after the helm < namespace < workload merge; it follows the config, so settings added later appear here without a schema change |
 | `flags` | `grow_only`, `shrink_only`, `dry_run`, `create_mr`, `writeback_mode` |
@@ -2272,7 +2317,8 @@ margin) but `maxChangePercent: 50` holds the move to 600m:
 ```json
 {"schema":"kru.decision/v1","namespace":"acme","workload":"api","kind":"Deployment","container":"web",
  "resource":"cpu","unit":"m","outcome":"emitted","reason":null,"changed":true,
- "current_request":400,"current_limit":800,"prometheus_request_raw":909,"prometheus_limit_raw":3636,
+ "current_request":400,"current_limit":800,"baseline_request":400,"baseline_limit":800,"baseline_source":"live_cr",
+ "prometheus_request_raw":909,"prometheus_limit_raw":3636,
  "recommended_request":600,"recommended_limit":1200,"request_delta_ratio":0.5,"limit_delta_ratio":0.5,
  "inputs":{"prometheus":{"raw":{"request":909,"limit":3636},"after_margin":{"request":1000,"limit":4000},
    "margins":{"request":0.1,"limit":0.1}},"current":{"request":400,"limit":800}},

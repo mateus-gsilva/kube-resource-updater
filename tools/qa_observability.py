@@ -305,6 +305,166 @@ def section_telemetry_failure_isolation() -> None:
     _reset_telemetry()
 
 
+def section_telemetry_collector_down_is_one_warning() -> None:
+    _section("telemetry — an unreachable collector costs one WARNING, never an ERROR")
+    from src import telemetry
+
+    class _Keep(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__(logging.DEBUG)
+            self.records: list[logging.LogRecord] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.records.append(record)
+
+    def _run(component: str, env: dict) -> list:
+        keep = _Keep()
+        root = logging.getLogger()
+        prev_level, prev_handlers = root.level, list(root.handlers)
+        root.handlers, root.level = [keep], logging.DEBUG
+        # An earlier section parks the SDK logger at CRITICAL; start from a clean one.
+        logging.getLogger("opentelemetry").setLevel(logging.NOTSET)
+        _reset_telemetry()
+        try:
+            with patch.dict(os.environ, env):
+                telemetry.init(component, environ=env)
+                with telemetry.span("kru.sync.run"):
+                    pass
+                from src import metrics
+                metrics.get().set("resource_updater_sync_run_duration_seconds", 1.0)
+                telemetry.flush_metrics()
+                telemetry.shutdown()
+        finally:
+            root.handlers, root.level = prev_handlers, prev_level
+        return keep.records
+
+    secret = "s3cr3t-header-value-0123"
+    base = {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:9", "OTEL_EXPORTER_OTLP_TIMEOUT": "400",
+            "KRU_TELEMETRY_FLUSH_TIMEOUT_SECONDS": "2",
+            "OTEL_EXPORTER_OTLP_HEADERS": f"Authorization=Bearer {secret}"}
+
+    recs = _run("sync", base)
+    errors = [r for r in recs if r.levelno >= logging.ERROR]
+    warns = [r for r in recs if r.levelno == logging.WARNING]
+    _check("[otel-down] no ERROR-level record reaches the root logger (alerting keys on ERROR)",
+           [r.getMessage() for r in errors], [])
+    _check("[otel-down] nothing from the SDK loggers reaches the root logger above DEBUG",
+           [r.name for r in recs if r.name.startswith("opentelemetry") and r.levelno > logging.DEBUG], [])
+    _check("[otel-down] exactly one WARNING for the whole run", len(warns), 1)
+    msg = warns[0].getMessage() if warns else ""
+    _check("[otel-down] the warning names the signals and the collector, and counts the drops",
+           bool(re.fullmatch(r"\[telemetry\] traces and metrics not exported: collector "
+                             r"http://127\.0\.0\.1:9 unreachable \(\d+ batches dropped\)", msg)), True)
+    _check("[otel-down] the warning never carries a header value",
+           secret in "\n".join(r.getMessage() for r in recs), False)
+    _check("[otel-down] the SDK's own detail is still available at DEBUG",
+           any(r.levelno == logging.DEBUG and "Failed to export" in r.getMessage() for r in recs), True)
+
+    recs = _run("sync", {**base, "OTEL_METRICS_EXPORTER": "none"})
+    warns = [r.getMessage() for r in recs if r.levelno == logging.WARNING]
+    _check("[otel-down] traces-only run: one warning that says traces", len(warns), 1)
+    _check("[otel-down] traces-only run: wording",
+           bool(re.fullmatch(r"\[telemetry\] traces not exported: collector http://127\.0\.0\.1:9 "
+                             r"unreachable \(\d+ batch(es)? dropped\)", warns[0] if warns else "")), True)
+    _check("[otel-down] traces-only run: still no ERROR",
+           [r for r in recs if r.levelno >= logging.ERROR], [])
+
+    # A reachable collector that rejects the export (wrong tenant / token) is not "unreachable".
+    import http.server
+    import threading
+
+    class Deny(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(401)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Deny)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    recs = _run("sync", {**base, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{srv.server_port}",
+                         "OTEL_METRICS_EXPORTER": "none"})
+    srv.shutdown()
+    warns = [r.getMessage() for r in recs if r.levelno == logging.WARNING]
+    _check("[otel-down] a collector answering 401: one warning, no ERROR",
+           (len(warns), [r for r in recs if r.levelno >= logging.ERROR]), (1, []))
+    _check("[otel-down] ...that reports the HTTP status instead of 'unreachable'",
+           bool(warns) and "returned HTTP 401" in warns[0] and "unreachable" not in warns[0], True)
+
+    # Credentials in the endpoint URL never reach the warning.
+    recs = _run("sync", {**base, "OTEL_EXPORTER_OTLP_ENDPOINT": "http://user:pw-9f8e7d@127.0.0.1:9/v1?k=tok-123",
+                         "OTEL_METRICS_EXPORTER": "none"})
+    text = "\n".join(r.getMessage() for r in recs if r.levelno >= logging.WARNING)
+    _check("[otel-down] endpoint userinfo / query never reach the warning",
+           ("pw-9f8e7d" in text, "tok-123" in text), (False, False))
+
+    # Healthy collector: no warning at all.
+    import http.server as _hs
+
+    class Ok(_hs.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = _hs.HTTPServer(("127.0.0.1", 0), Ok)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    recs = _run("sync", {**base, "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{srv.server_port}"})
+    srv.shutdown()
+    _check("[otel-down] a healthy collector: no WARNING and no ERROR",
+           [r.getMessage() for r in recs if r.levelno >= logging.WARNING], [])
+
+    # Webhook: long-lived, so at most one warning per hour, with the count since the last one.
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    keep = _Keep()
+    root = logging.getLogger()
+    prev_level, prev_handlers = root.level, list(root.handlers)
+    root.handlers, root.level = [keep], logging.DEBUG
+    clock = [1000.0]
+    try:
+        _reset_telemetry()
+        with patch.object(telemetry, "_now", lambda: clock[0]):
+            telemetry.init("webhook", environ={"OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:4318",
+                                               "OTEL_METRICS_EXPORTER": "none"},
+                           span_exporter=InMemorySpanExporter())
+            sdk = logging.getLogger("opentelemetry.exporter.otlp.proto.http.trace_exporter")
+            fail = "Failed to export span batch due to timeout, max retries or shutdown."
+
+            def _warn_texts() -> list:
+                return [r.getMessage() for r in keep.records if r.levelno == logging.WARNING]
+
+            sdk.error(fail)
+            sdk.error(fail)
+            _check("[otel-down] webhook: first failure warns once", len(_warn_texts()), 1)
+            clock[0] += 1800
+            sdk.error(fail)
+            _check("[otel-down] webhook: still one warning 30 min later", len(_warn_texts()), 1)
+            clock[0] += 1801
+            sdk.error(fail)
+            texts = _warn_texts()
+            _check("[otel-down] webhook: a second warning after an hour, counting only the new drops",
+                   (len(texts), "(3 batches dropped)" in texts[-1] if texts else None), (2, True))
+            _check("[otel-down] webhook: no ERROR-level record at any point",
+                   [r for r in keep.records if r.levelno >= logging.ERROR], [])
+            clock[0] += 10
+            sdk.error(fail)
+            telemetry.shutdown(timeout_s=1)
+            _check("[otel-down] webhook: shutdown inside the hour adds no third warning",
+                   len(_warn_texts()), 2)
+    finally:
+        root.handlers, root.level = prev_handlers, prev_level
+    _reset_telemetry()
+    _check("[otel-down] reset removes the SDK log bridge (propagation restored)",
+           logging.getLogger("opentelemetry").propagate, True)
+
+
 # --------------------------------------------------------------------------- #
 # Metrics                                                                      #
 # --------------------------------------------------------------------------- #
@@ -849,6 +1009,92 @@ def section_decision_record_schema() -> None:
     order_fired = [s["stage"] for s in c3["stages"] if s["fired"] and s["stage"] not in ("source",)]
     _check("[decision] guards that fired are listed in execution order",
            order_fired, ["bounds_initial", "grow_shrink", "floors_final"])
+
+
+def section_decision_record_baseline() -> None:
+    _section("decision records — baseline (live CR, else pod template) and the max-change wording")
+    from src.workload import ContainerRecommendation, WorkloadRecommendation
+
+    def _with_template(template):
+        return WorkloadRecommendation(
+            name="api", namespace="acme", target_kind="Deployment", target_name="api",
+            containers=[ContainerRecommendation(container_name="web", template_resources=template)])
+
+    tpl = {"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"cpu": "200m", "memory": "256Mi"}}
+    live = {"web": {"requests": {"cpu": "400m", "memory": "512Mi"},
+                    "limits": {"cpu": "800m", "memory": "1Gi"}}}
+
+    # First write: no live CR, the pod template is the baseline.
+    _p, recs = _decide(_cfg(), live=None, prom=_prom(cpu_req=150, cpu_lim=300), rec=_with_template(tpl))
+    cpu, mem = _rec(recs, "cpu"), _rec(recs, "memory")
+    _check("[baseline] first write: current_* stay null (there is no live CR)",
+           (cpu["current_request"], cpu["current_limit"]), (None, None))
+    _check("[baseline] first write: baseline comes from the pod template",
+           (cpu["baseline_source"], cpu["baseline_request"], cpu["baseline_limit"]), ("template", 100, 200))
+    _check("[baseline] first write: memory baseline is in bytes",
+           (mem["baseline_request"], mem["baseline_limit"]), (128 * 1024 * 1024, 256 * 1024 * 1024))
+    _check("[baseline] first write: request_delta_ratio is computed against the template",
+           cpu["request_delta_ratio"], round(cpu["recommended_request"] / 100 - 1, 4))
+    _check("[baseline] first write: limit_delta_ratio is computed against the template",
+           cpu["limit_delta_ratio"], round(cpu["recommended_limit"] / 200 - 1, 4))
+    _check("[baseline] first write: the ratios are really there (not null)",
+           (cpu["request_delta_ratio"] is not None, cpu["limit_delta_ratio"] is not None), (True, True))
+    _check("[baseline] the record stays JSON-serializable and on kru.decision/v1",
+           (bool(json.dumps(cpu)), cpu["schema"]), (True, "kru.decision/v1"))
+
+    # A live CR wins over the template.
+    _p, recs = _decide(_cfg(), live=live, prom=_prom(cpu_req=500, cpu_lim=900), rec=_with_template(tpl))
+    cpu = _rec(recs, "cpu")
+    _check("[baseline] live CR present: it is the baseline, the template is ignored",
+           (cpu["baseline_source"], cpu["baseline_request"], cpu["baseline_limit"]), ("live_cr", 400, 800))
+    _check("[baseline] live CR present: baseline equals current_*",
+           (cpu["baseline_request"], cpu["baseline_limit"]), (cpu["current_request"], cpu["current_limit"]))
+    _check("[baseline] live CR present: ratio against the live value (unchanged semantics)",
+           cpu["request_delta_ratio"], round(cpu["recommended_request"] / 400 - 1, 4))
+
+    # Neither: nothing to compare against.
+    _p, recs = _decide(_cfg(), live=None, prom=_prom(), rec=_wl())
+    cpu = _rec(recs, "cpu")
+    _check("[baseline] no live CR and no template: source none, everything null",
+           (cpu["baseline_source"], cpu["baseline_request"], cpu["baseline_limit"],
+            cpu["request_delta_ratio"], cpu["limit_delta_ratio"]), ("none", None, None, None, None))
+
+    # An omitted container (no Prometheus data) still says where its baseline would come from.
+    _p, recs = _decide(_cfg(), live=None, prom=False, rec=_with_template(tpl))
+    cpu = _rec(recs, "cpu")
+    _check("[baseline] omitted container: baseline reported, ratios null (nothing recommended)",
+           (cpu["outcome"], cpu["baseline_source"], cpu["baseline_request"], cpu["request_delta_ratio"]),
+           ("omitted", "template", 100, None))
+
+    # ── [max-change] wording: wanted -> capped, then the current values ──────
+    class _Keep(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__(logging.DEBUG)
+            self.lines: list[str] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.lines.append(record.getMessage())
+
+    keep = _Keep()
+    lg = logging.getLogger("src.writeback_webhook")
+    prev = lg.level
+    lg.addHandler(keep)
+    lg.setLevel(logging.DEBUG)
+    try:
+        _decide(_cfg(max_change_percent=50), live=live, prom=_prom(cpu_req=1000, cpu_lim=4000))
+    finally:
+        lg.removeHandler(keep)
+        lg.setLevel(prev)
+    line = next((x for x in keep.lines if "[max-change]" in x), "")
+    _check("[max-change] the line is emitted", bool(line), True)
+    _check("[max-change] it labels wanted, capped and current explicitly",
+           bool(re.search(r"\(wanted req=\S+ lim=\S+ → capped req=\S+ lim=\S+, current req=\S+ lim=\S+\)", line)),
+           True)
+    _check("[max-change] the values are the right ones (wanted 1000m, capped 600m, current 400m)",
+           ("wanted req=1000m/" in line, "capped req=600m/" in line, "current req=400m/" in line),
+           (True, True, True))
+    _check("[max-change] the old 'req=<wanted> → req=<capped>' shape that reads as current -> new is gone",
+           bool(re.search(r"\(req=\S+ lim=\S+ → req=", line)), False)
 
 
 def section_decision_record_paths() -> None:
@@ -2834,11 +3080,13 @@ def run() -> int:
     section_telemetry_disabled_is_inert()
     section_telemetry_spans_and_correlation()
     section_telemetry_failure_isolation()
+    section_telemetry_collector_down_is_one_warning()
     section_metrics_catalog()
     section_webhook_metrics_and_spans()
     section_webhook_metrics_endpoint()
     section_webhook_subsystem_metrics()
     section_decision_record_schema()
+    section_decision_record_baseline()
     section_decision_record_paths()
     section_decision_record_logging()
     section_sync_run_metrics()

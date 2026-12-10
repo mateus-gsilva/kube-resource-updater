@@ -26,6 +26,9 @@ _log = _log_module.get(__name__)
 # `configure_request_auth` (see main.py). Values are never logged.
 _request_headers: dict[str, str] = {}
 _request_auth: "tuple[str, str] | None" = None
+# A fixed scrape interval from `config.scrapeInterval` ("" = detect). Process-wide for
+# the same reason: one Prometheus. Set once at startup via `configure_scrape_interval`.
+_scrape_interval_override: str = ""
 
 
 def configure_request_auth(
@@ -48,6 +51,16 @@ def configure_request_auth(
     elif basic_username:
         _request_auth = (basic_username, basic_password)
     _request_headers = hdrs
+
+
+def configure_scrape_interval(value: str = "") -> None:
+    """Fix the cAdvisor scrape interval (`config.scrapeInterval`); "" goes back to detecting it.
+
+    The value is validated by `Config.validate` (`config.scrape_interval_problem`);
+    it is taken as given here.
+    """
+    global _scrape_interval_override
+    _scrape_interval_override = (value or "").strip()
 
 
 _URL_USERINFO_RE = re.compile(r"(://)[^/@\s]+@")
@@ -344,7 +357,13 @@ def detect_scrape_interval(prometheus_url: str) -> str:
     that summary carries the configured `interval` label but not the
     `metrics_path`, so we can't tell which interval belongs to cadvisor.
     The targets API gives per-target scrapeInterval + metrics_path together.
+
+    `config.scrapeInterval` (see `configure_scrape_interval`) short-circuits all of
+    this: that value is returned with no Prometheus call, no cache entry and no
+    warning. It is for backends that serve neither endpoint.
     """
+    if _scrape_interval_override:
+        return _scrape_interval_override
     if not prometheus_url:
         return "15s"
     if prometheus_url in _scrape_interval_cache:

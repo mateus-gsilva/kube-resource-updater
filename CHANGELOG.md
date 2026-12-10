@@ -4,6 +4,50 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## 0.3.1 — Live dry-run fixes (2026-12-10)
+
+Fixes from the first live dry-run on two staging clusters. No upgrade steps; the new
+`config.scrapeInterval` and the new decision-record fields are additive.
+
+### Fixed
+
+- **A down OTLP collector no longer logs `ERROR` on every run.** When the collector is
+  unreachable (scaled to zero at night, say) the OpenTelemetry SDK logged
+  `ERROR Failed to export span batch due to timeout, max retries or shutdown.` and two
+  `WARNING Transient error ...` lines through the root logger, which trips log-based
+  alerting. The SDK's `opentelemetry.*` records now go to `DEBUG`, and the run emits **one**
+  tool `WARNING`, `[telemetry] traces not exported: collector <scheme://host:port>
+  unreachable (N batches dropped)`: at the end of a sync, and at most once per hour in the
+  webhook. A collector that answers but refuses the export reports `returned HTTP <code>`
+  instead of `unreachable`. The line never carries a header, a credential, or a URL path
+  or query. Telemetry still never fails or slows a run.
+- **The `[max-change]` log line no longer reads as "current to new".** It said
+  `change capped at N% of the current values (req=<wanted> -> req=<capped>)`, and operators
+  read the arrow as current to new. It now reads `(wanted req=... lim=... -> capped req=...
+  lim=..., current req=... lim=...)`.
+- **Decision records: `request_delta_ratio` / `limit_delta_ratio` are no longer `null` on a
+  first write.** They were computed against the live ResourceOverride, which does not exist
+  yet on a first write, even though the pod template's values are known. They are now
+  computed against the new `baseline_*` fields (below).
+
+### Added
+
+- **`config.scrapeInterval`** (env `PROMETHEUS_SCRAPE_INTERVAL`, chart value
+  `config.scrapeInterval`, schema-validated): the cAdvisor scrape interval, e.g. `"10s"`.
+  Prometheus-compatible backends without `/api/v1/targets` and `/api/v1/status/config`
+  (multi-tenant long-term stores) failed detection with a `WARNING` on every run and fell
+  back to 15s while the real interval may differ. When set, the tool makes no detection call
+  and logs no warning. A duration between 5s and 2m; anything else, including a number
+  without a unit, fails at startup and at `helm template`. Empty (default) detects it as
+  before. Global only: no per-namespace or per-workload annotation.
+- **Decision records: `baseline_request`, `baseline_limit`, `baseline_source`** (additive;
+  the schema stays `kru.decision/v1`). The baseline is what the change is measured against:
+  the live ResourceOverride (`live_cr`), else the pod template's values (`template`), else
+  nothing (`none`). `current_request` / `current_limit` keep their meaning (the live CR only,
+  `null` on a first write).
+
+---
+
 ## 0.3.0 — Namespace selection, recommendation controls, HPA-aware sizing and observability (2026-12-10)
 
 ### Upgrade notes

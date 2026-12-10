@@ -149,6 +149,7 @@ Run:
 #   section_observability                          Observability (tools/qa_observability.py — bridged)
 #   section_integration_hpa_pipeline               integration — HPA step x thresholds x limit policy x ceilings x isolation x namespaces x RBAC
 #   section_release_review_fixes                   release review — HPA webhook caBundle, existingSecret cert expiry, gitops keeps a skipped CR
+#   section_scrape_interval_config                 config.scrapeInterval — fixed interval, no detection, no warning
 #   section_pipeline_fuzz                          Seeded pipeline fuzz + regressions (tools/qa_fuzz.py — bridged)
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
@@ -10269,6 +10270,185 @@ def section_scrape_interval_fallback_log_level() -> None:
     )
 
 
+def section_scrape_interval_config() -> None:
+    """config.scrapeInterval — a fixed scrape interval skips detection (and its warning).
+
+    Prometheus-compatible backends without /api/v1/targets and /api/v1/status/config
+    (multi-tenant long-term stores) cannot be probed: detection fails, warns on every
+    run and falls back to 15s while the real interval may differ. Setting the interval
+    makes the tool use it with no detection call and no warning.
+    """
+    _section("config.scrapeInterval — fixed interval, no detection, no warning")
+
+    import io as _io
+    import logging as _logging
+    import tempfile
+    import src.prometheus as _prom
+    from src.config import Config as _Config
+
+    def _load(cm: str, env: dict | None = None) -> "_Config":
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write("config:\n  prometheusUrl: http://p:9090\n" + cm)
+            path = f.name
+        try:
+            with patch.dict(os.environ, env or {}, clear=False):
+                return _Config.from_file(path)
+        finally:
+            os.unlink(path)
+
+    os.environ.pop("PROMETHEUS_SCRAPE_INTERVAL", None)
+    _check("[scrape-cfg] default is empty (= detect)", _load("").prometheus_scrape_interval, "")
+    _check("[scrape-cfg] config.scrapeInterval read from the ConfigMap",
+           _load("  scrapeInterval: 10s\n").prometheus_scrape_interval, "10s")
+    _check("[scrape-cfg] compound durations and surrounding whitespace are accepted",
+           _load("  scrapeInterval: ' 1m30s '\n").prometheus_scrape_interval, "1m30s")
+    with patch.dict(os.environ, {"PROMETHEUS_SCRAPE_INTERVAL": "30s"}):
+        _check("[scrape-cfg] env fallback PROMETHEUS_SCRAPE_INTERVAL (legacy from_env path)",
+               _Config.from_env().prometheus_scrape_interval, "30s")
+
+    def _errs(value: str) -> list[str]:
+        cfg = _base_config()
+        cfg.prometheus_scrape_interval = value
+        return [e for e in cfg.prometheus_access_errors() if "scrapeInterval" in e]
+
+    _check("[scrape-cfg] valid values produce no error", [_errs(v) for v in ("", "10s", "5s", "1m30s", "2m")],
+           [[], [], [], [], []])
+    for bad in ("abc", "10", "10 s", "-5s", "0s", "1s", "500ms", "3m", "1h"):
+        _check(f"[scrape-cfg] invalid value {bad!r} is rejected, naming the key", len(_errs(bad)), 1)
+    cfg = _base_config()
+    cfg.prometheus_url = "http://p:9090"
+    cfg.prometheus_scrape_interval = "abc"
+    try:
+        cfg.validate()
+        code = None
+    except SystemExit as exc:
+        code = exc.code
+    _check("[scrape-cfg] Config.validate() exits 2 on a bad value", code, 2)
+
+    # ── behaviour: no detection calls, no warning, the value reaches the queries ──
+    def _logged(fn):
+        buf = _io.StringIO()
+        h = _logging.StreamHandler(buf)
+        h.setLevel(_logging.DEBUG)
+        lg = _logging.getLogger("src.prometheus")
+        old = lg.level
+        lg.setLevel(_logging.DEBUG)
+        lg.addHandler(h)
+        try:
+            out = fn()
+        finally:
+            lg.removeHandler(h)
+            lg.setLevel(old)
+        return out, buf.getvalue()
+
+    url = "http://prom.fake:9090"
+    _prom._scrape_interval_cache.clear()
+    _prom.configure_scrape_interval("")
+    with patch("src.prometheus.requests.get", side_effect=ConnectionError("down")) as g:
+        step, text = _logged(lambda: _prom.detect_scrape_interval(url))
+    _check("[scrape-cfg] unset: detection runs (calls made) and falls back with a WARNING",
+           (step, g.call_count > 0, "detection failed" in text), ("15s", True, True))
+
+    _prom._scrape_interval_cache.clear()
+    _prom.configure_scrape_interval("10s")
+    with patch("src.prometheus.requests.get", side_effect=ConnectionError("down")) as g:
+        step, text = _logged(lambda: _prom.detect_scrape_interval(url))
+    _check("[scrape-cfg] set: the configured interval is returned", step, "10s")
+    _check("[scrape-cfg] set: no Prometheus call is made for detection", g.call_count, 0)
+    _check("[scrape-cfg] set: nothing is logged (no fallback warning)", text.strip(), "")
+    _check("[scrape-cfg] set: it is not parked in the detection cache", url in _prom._scrape_interval_cache, False)
+
+    def _fake(u, params=None, timeout=None, **kw):
+        m = MagicMock()
+        m.ok = True
+        m.status_code = 200
+        m.json.return_value = {"data": {"result": [{"value": [0, "0.5"]}]}}
+        return m
+
+    for c in (_prom._cache,):
+        c.clear()
+    with patch("src.prometheus.requests.get", side_effect=_fake) as g:
+        _prom.query_cpu_max_m(url, "acme", "web", "api", "7d")
+    queries = [(c.kwargs.get("params") or {}).get("query", "") for c in g.call_args_list]
+    _check("[scrape-cfg] set: the CPU limit subquery uses the configured step ([7d:10s])",
+           any("[7d:10s]" in q for q in queries), True)
+    _check("[scrape-cfg] set: and made no targets / status-config call",
+           any("/targets" in c.args[0] or "/status/config" in c.args[0] for c in g.call_args_list), False)
+
+    # prefetch resolves the step once, from the same source
+    _prom._scrape_interval_cache.clear()
+    with patch("src.prometheus.requests.get", side_effect=ConnectionError("down")) as g:
+        _prom.configure_scrape_interval("20s")
+        _check("[scrape-cfg] reconfiguring replaces the value", _prom.detect_scrape_interval(url), "20s")
+    _prom.configure_scrape_interval("")
+    _check("[scrape-cfg] clearing it restores detection (empty url -> fallback, no call)",
+           _prom.detect_scrape_interval(""), "15s")
+
+    # main wires it: every command that touches Prometheus goes through _configure_prometheus_access
+    import main as _main
+    cfg = _base_config()
+    cfg.prometheus_scrape_interval = "10s"
+    with patch("src.prometheus.requests.get", side_effect=ConnectionError("down")) as g:
+        _main._configure_prometheus_access(cfg)
+        _check("[scrape-cfg] main applies cfg.prometheus_scrape_interval at startup",
+               _prom.detect_scrape_interval(url), "10s")
+    _prom.configure_scrape_interval("")
+    _prom.configure_request_auth()
+    _prom._scrape_interval_cache.clear()
+
+    # ── chart: value, schema, ConfigMap ──────────────────────────────────
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if helm and os.path.isdir(chart_dir):
+        def _tpl(*sets):
+            args = [helm, "template", "kru", chart_dir, "--set", "config.prometheusUrl=http://p:9090",
+                    "--set", "config.writebackMode=direct", "--show-only", "templates/configmap.yaml"]
+            for x in sets:
+                args += ["--set-string", x]
+            r = subprocess.run(args, capture_output=True, text=True)
+            return r.returncode, r.stdout + r.stderr
+        rc, out = _tpl()
+        _check("[scrape-chart] default renders scrapeInterval empty (detect)",
+               (rc, 'scrapeInterval: ""' in out), (0, True))
+        rc, out = _tpl("config.scrapeInterval=10s")
+        _check("[scrape-chart] config.scrapeInterval=10s lands in the ConfigMap",
+               (rc, "scrapeInterval: 10s" in out), (0, True))
+        rc, out = _tpl("config.scrapeInterval=1m30s")
+        _check("[scrape-chart] a compound duration is accepted by the schema", rc, 0)
+        for bad in ("abc", "10", "10 s"):
+            rc, out = _tpl(f"config.scrapeInterval={bad}")
+            _check(f"[scrape-chart] schema rejects {bad!r}", rc != 0, True)
+        rc, out = _tpl("config.scrapeInterval=10s")
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write("config:\n  scrapeInterval: 10\n")
+            vf = f.name
+        try:
+            r = subprocess.run([helm, "template", "kru", chart_dir, "-f", vf,
+                                "--set", "config.prometheusUrl=http://p:9090",
+                                "--set", "config.writebackMode=direct"], capture_output=True, text=True)
+        finally:
+            os.unlink(vf)
+        _check("[scrape-chart] an unquoted number (YAML int) is rejected, not rendered", r.returncode != 0, True)
+    else:
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable")
+
+    # ── docs ─────────────────────────────────────────────────────────────
+    root = os.path.join(os.path.dirname(__file__), "..")
+    ref = open(os.path.join(root, "docs", "reference.md"), encoding="utf-8").read()
+    crd = open(os.path.join(root, "charts", "kube-resource-updater", "README.md"), encoding="utf-8").read()
+    vals = open(os.path.join(root, "charts", "kube-resource-updater", "values.yaml"), encoding="utf-8").read()
+    _check("[scrape-docs] reference.md documents scrapeInterval and its env",
+           ("`scrapeInterval`" in ref and "PROMETHEUS_SCRAPE_INTERVAL" in ref), True)
+    at = ref.find("scrapeInterval")
+    _check("[scrape-docs] reference.md says a set interval skips detection (next to the key)",
+           at >= 0 and "skips" in ref[at:at + 900] and "detection" in ref[at:at + 900], True)
+    _check("[scrape-docs] chart README table has a config.scrapeInterval row",
+           "| `config.scrapeInterval` |" in crd, True)
+    _check("[scrape-docs] values.yaml has the documented @param", "@param config.scrapeInterval" in vals, True)
+
+
 def section_delta_str_silent_swallow() -> None:
     """writeback._delta_str: bare except swallows parse failures silently.
 
@@ -14689,11 +14869,11 @@ def section_release_docs_consistency() -> None:
     m = re.search(r"^## Install from Git\n(.*?)(?=^## )", readme, re.S | re.M)
     sec = m.group(1) if m else ""
     tags = set(re.findall(r"v\d+\.\d+\.\d+", sec))
-    _check("[tag] every example pins the same tag, v0.3.0 (0.2.0 has no includeNamespaces)", tags, {"v0.3.0"})
+    _check("[tag] every example pins the same tag, v0.3.1 (0.2.0 has no includeNamespaces)", tags, {"v0.3.1"})
     _check("[tag] the section says the keys need >= 0.3.0", ">= 0.3.0" in sec, True)
 
     cl = open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8").read()
-    unreleased = cl.split("## 0.2.0")[0]
+    unreleased = cl.split("## 0.3.0")[1].split("## 0.2.0")[0]
     _check("[upgrade] the 0.3.0 entry opens with an Upgrade note",
            "Upgrade note" in unreleased[:1500], True)
     _check("[upgrade] names the opt-out (crds.install: false)", "crds.install: false" in unreleased, True)
@@ -19542,6 +19722,7 @@ def main() -> int:
     section_hpa_chart()
     section_integration_hpa_pipeline()
     section_release_review_fixes()
+    section_scrape_interval_config()
     section_pipeline_fuzz()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
