@@ -342,7 +342,7 @@ def _has_floor(anns):
     return any(k.startswith(W.OOM_FLOOR_PREFIX) for k in (anns or {}))
 
 
-def _viol_vs_live(cfg, entry, live, events, sig=None, bumped=False):
+def _viol_vs_live(cfg, entry, live, events, sig=None, bumped=False, floored=frozenset()):
     """growOnly / shrinkOnly / freeze / maxChangePercent against the live CR."""
     out = []
     if events:
@@ -350,8 +350,8 @@ def _viol_vs_live(cfg, entry, live, events, sig=None, bumped=False):
     rc0 = cfg.resource
     # A near-miss is a soft OOM: exempt from the change cap upward, like the kill it stands for.
     # The long peak floor and the throttle floor hold against the cap on the limit they guard.
-    cap_free = {("requests", "memory"): bool(sig and bumped),
-                ("limits", "memory"): bool(sig and (bumped or rc0.mem_peak_window)),
+    # (upward only: below, a decrease is always checked)
+    cap_free = {("limits", "memory"): bool(sig and (bumped or rc0.mem_peak_window)),
                 ("limits", "cpu"): bool(sig and rc0.cpu_throttle_threshold_percent)}
     rc = cfg.resource
     parse = {"cpu": _parse_cpu_m, "memory": _parse_memory_bytes}
@@ -368,6 +368,11 @@ def _viol_vs_live(cfg, entry, live, events, sig=None, bumped=False):
                 if sec == "limits" and pol[k] != "compute":
                     continue    # the limit policy decides these limits (documented)
                 a, b = parse[k](nv), parse[k](ov)
+                if sec == "requests" and k == "memory" and a > b and c["name"] in floored:
+                    # "OOM safety wins", upward only: the HPA step may raise the memory request of
+                    # a container with a fresh event or a sticky floor past growOnly / shrinkOnly /
+                    # maxChangePercent. It is never lowered past them (checked below for the rest).
+                    continue
                 if cfg.shrink_only and not cfg.grow_only and a > b:
                     out.append(("shrinkOnly violated", c["name"], sec, k, ov, nv))
                 if cfg.grow_only and not cfg.shrink_only and a < b:
@@ -375,7 +380,7 @@ def _viol_vs_live(cfg, entry, live, events, sig=None, bumped=False):
                 if cfg.shrink_only and cfg.grow_only and a != b:
                     out.append(("freeze violated", c["name"], sec, k, ov, nv))
                 pc = rc.max_change_percent
-                if pc and not cap_free.get((sec, k)) and abs(a - b) > b * pc / 100.0 * 1.02 + (1 if k == "cpu" else M):
+                if pc and not (cap_free.get((sec, k)) and a > b) and abs(a - b) > b * pc / 100.0 * 1.02 + (1 if k == "cpu" else M):
                     out.append(("maxChangePercent violated", c["name"], sec, k, ov, nv, pc))
     return out
 
@@ -517,9 +522,12 @@ def _one(seed, nsyncs=3, settle_syncs=6, safety=True):
         if state:
             # a recorded oom-floor (a near-miss leaves one, like a kill) is exempt from the change
             # cap upward, with every sync that follows it: the same exemption `events` gives
+            seen_anns = {**state["annotations"], **(e.oom_annotations or {})}
             v += _viol_vs_live(cfg, e, state["containers"], events, sig,
                                bumped=_has_floor(e.oom_annotations) or _has_floor(state["annotations"])
-                               or _hist_lines(e.oom_annotations) > _hist_lines(state["annotations"]))
+                               or _hist_lines(e.oom_annotations) > _hist_lines(state["annotations"]),
+                               floored={c["name"] for c in e.containers
+                                        if W.annotation_key(W.OOM_FLOOR_PREFIX, c["name"]) in seen_anns})
             # a workload the deadband holds keeps its live requests
             held = {x["container"] for x in records if x["outcome"] == "held" and x["reason"] == "apply_threshold"}
             for c in e.containers:
@@ -731,8 +739,14 @@ def regressions(check) -> None:
                        (316518, "a rounding step is not a cap (no 2-cycle)"),
                        # shrinkOnly bounded two containers below their plan share and nobody took the
                        # remainder: the pod request shrank for ten syncs
-                       (292661, "a bound-limited share is handed to the containers that can take it")):
+                       (292661, "a bound-limited share is handed to the containers that can take it"),
+                       (879621, "the HPA redistribution does not bound an OOM container's memory request")):
         check(f"[repro seed {seed}] {what}", [f[0] for f in one(seed, safety=False) if f[0] != "world"], [])
+    # worlds that need the 0.4.0 features on
+    for seed, what in ((836065, "the HPA redistribution does not bound an OOM container's memory request (held CR's request moved)"),
+                       (817717, "the HPA settle does not lower a request to a limit an OOM floor alone seeded "
+                                "(growOnly, raiseLimitsIfNeeded, no template limit)"),):
+        check(f"[repro seed {seed}] {what}", [f[0] for f in one(seed) if f[0] != "world"], [])
 
 
 DECAY_DAYS = 160

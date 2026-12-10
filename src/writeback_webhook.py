@@ -42,6 +42,7 @@ from src import runstats as _runstats
 from src.health import NOT_HELD, assess_container
 from src.limit_policy import (
     COMPUTE as _LP_COMPUTE,
+    RAISE as _LP_RAISE,
     apply_limit_policy,
     ensure_limit_covers_request,
 )
@@ -867,6 +868,14 @@ def _hpa_settle_container(entry: dict, bounds: ResourceBounds, *, rc, template: 
             res, cpu_policy=cpu_lp, memory_policy=mem_lp, raise_ratio=rc.limit_raise_ratio,
             live=live, template=template or {}, bounds=bounds, emit_cpu_limits=rc.emit_cpu_limits,
             oom_limit_bytes=seed_oom)
+        # A limit seeded only by an OOM floor (the template has none) can sit below a request the
+        # pipeline settled on. Under `raiseLimitsIfNeeded` the limit follows the request; letting the
+        # ceilings below lower the request to it would undo the pipeline (and break growOnly).
+        # `keepLimits` is the policy that clamps the request to the kept limit, and still does.
+        for key, parse, policy in (("cpu", _parse_cpu_m, cpu_lp), ("memory", _parse_memory_bytes, mem_lp)):
+            req, lim = res["requests"].get(key), res["limits"].get(key)
+            if policy == _LP_RAISE and req and lim and parse(lim) < parse(req):
+                res["limits"][key] = req
     res, _pre, passthrough, _notes = _finalize_resources(
         res, bounds=bounds, rc=rc, cpu_lp=cpu_lp, mem_lp=mem_lp,
         lp_live=live, lp_template=template or {}, oom_limit_bytes=oom_limit)
@@ -945,7 +954,9 @@ def _hpa_apply_moves(payload: list[dict], moves: dict, settle,
                 if add <= 0:
                     continue
                 value = intended[name][resource] + add
-                if bound is not None:
+                if bound is not None and not (resource == "memory" and name in oom_containers):
+                    # (an OOM container's memory is exempt from the bounds, as in the first pass:
+                    # the bound would cut it back to a fraction of its live / template request)
                     value = bound(name, resource, value)
                 ent = {**pre[name], "requests": dict(pre[name].get("requests") or {})}
                 ent["requests"][resource] = f"{value}m" if resource == "cpu" else _fmt_memory(str(value))

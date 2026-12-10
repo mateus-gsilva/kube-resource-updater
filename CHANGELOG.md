@@ -104,6 +104,12 @@ shrinks back, and the next peak is an OOM. No upgrade steps; the new annotations
   `[cpu-throttle-suppressed]`, and the decision record's `cpu_throttle_bump` / `mem_near_miss`
   stage is not FIRED, result `suppressed`); the `max*` ceilings cap them.
 - A real OOM event that was already handled no longer hides a newer near-miss.
+- Fix (found by the fuzz, pre-existing for sticky OOM floors): under `raiseLimitsIfNeeded` with no
+  template limit, the HPA step's re-settle seeded the limit from the OOM floor and the ceilings then
+  lowered the request to it (2000Mi to 320Mi under `growOnly`). The limit now follows the request
+  there; `keepLimits` still clamps the request to the kept limit. The fuzz models the HPA step's
+  "OOM safety wins" exactly: the memory request of a container with a fresh event or a floor may
+  go up past growOnly / shrinkOnly / maxChangePercent, never down past them.
 - The decay does not run in the sync of a new event, on cooldown / hold / cold-start values, with
   no event time on the CR, or under a `keepLimits` / `raiseLimitsIfNeeded` memory policy.
 

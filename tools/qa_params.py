@@ -21767,6 +21767,39 @@ def _fix_part_cost() -> None:
            (1, [], set()))
 
 
+def _fix_part_settle() -> None:
+    """The HPA settle must not lower a request to a limit that exists only because of an OOM floor."""
+    from src.writeback import ResourceBounds
+    from src.writeback_webhook import _hpa_settle_container
+    M = 1 << 20
+    rc = ResourceConfig(limit_policy="keepLimits", memory_limit_policy="raiseLimitsIfNeeded", limit_raise_ratio=2.0)
+    bounds = ResourceBounds.from_config(cpu_cap_mult=4.0, mem_cap_mult=1.0, rc=rc)
+    entry = {"name": "c1", "requests": {"cpu": "150m", "memory": "2000Mi"}, "limits": {"memory": "2000Mi"}}
+    out = _hpa_settle_container(entry, bounds, rc=rc, template={"requests": {"cpu": "100m"}}, live=None,
+                                oom_limit=320 * M)
+    _check("[settle] raiseLimitsIfNeeded, no template limit, an OOM floor of 320Mi: the 2000Mi request is "
+           "not lowered to the floor (a growOnly violation), the limit follows it",
+           (out["requests"]["memory"], out["limits"]["memory"]), ("2000Mi", "2000Mi"))
+    # the redistribution pass of the HPA step must not bound an OOM container's memory request either
+    from src.writeback_webhook import _hpa_apply_moves
+    pay = [{"name": "a", "requests": {"memory": "300Mi"}},
+           {"name": "b", "requests": {"memory": "2000Mi"}, "limits": {"memory": "2000Mi"}}]
+
+    def settle(e):
+        if e["name"] == "a":      # a is capped below its share by an invariant
+            return {**e, "requests": {**e["requests"], "memory": "300Mi"}}
+        return e
+    moved = _hpa_apply_moves(pay, {"a": {"memory": 600 * M}, "b": {"memory": 2500 * M}}, settle,
+                             oom_containers={"b"}, bound=lambda name, resource, value: 70 * M)
+    _check("[settle] the HPA redistribution does not cut an OOM container's memory request back to a bound "
+           "(2000Mi must not become 70Mi)", [e["requests"]["memory"] for e in moved if e["name"] == "b"][0] != "70Mi", True)
+    kept = ResourceConfig(limit_policy="keepLimits", memory_limit_policy="keepLimits")
+    out2 = _hpa_settle_container(entry, ResourceBounds.from_config(cpu_cap_mult=4.0, mem_cap_mult=1.0, rc=kept),
+                                 rc=kept, template={}, live=None, oom_limit=320 * M)
+    _check("[settle] keepLimits still clamps the request to the kept (OOM) limit, as documented",
+           (out2["requests"]["memory"], out2["limits"]["memory"]), ("320Mi", "320Mi"))
+
+
 def section_safety_review_fixes() -> None:
     _section("0.4.0 review fixes (keys, throttle cap, near-miss, decay, reset, cost)")
     _fix_part_keys()
@@ -21775,6 +21808,7 @@ def section_safety_review_fixes() -> None:
     _fix_part_decay()
     _fix_part_reset()
     _fix_part_cost()
+    _fix_part_settle()
 
 
 def main() -> int:
