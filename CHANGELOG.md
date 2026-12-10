@@ -17,8 +17,9 @@ Every `ResourceOverride` the tool writes now carries `kube-resource-updater.io/o
 passes both names through the ConfigMap (`releaseName` is new next to `releaseNamespace`), so
 chart and image must be upgraded together. A ConfigMap without `releaseName` (image bumped
 first, image-only bump, chart rollback) leaves the tool without an identity: it then deletes
-only CRs that carry no owner label, never deletes or relabels one that does, and logs one
-WARNING per run.
+only CRs that carry no owner label and only inside the namespaces it selects (never
+cluster-wide), never deletes or relabels one that carries an owner, and logs one WARNING per
+run.
 
 - **Keep the identity of a renamed, reinstalled or moved release.** The owner is derived from
   the release name and namespace, so renaming the release or moving it to another namespace

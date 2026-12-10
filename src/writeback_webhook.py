@@ -326,7 +326,7 @@ def write_back_webhook_all(
     `owner` is the release owner stamped on every CR (`kube-resource-updater.io/owner`,
     see src/owner.py); direct mode prunes only the CRs that carry it (or, for CRs
     written by <= 0.3.1, no owner inside the selected namespaces). With no owner
-    (release identity unknown) it prunes ownerless CRs only and keeps every owner
+    (release identity unknown) it prunes ownerless CRs inside the selection only and keeps every owner
     label it finds. `adopt_owners` are former identities whose CRs are adopted inside
     the selected namespaces.
 
@@ -360,7 +360,8 @@ def write_back_webhook_all(
     reset_owner_conflicts()
     if not owner:
         _log.warning("[owner] release identity unknown (releaseName missing): pruning restricted "
-                     "to ownerless CRs — CRs carrying an owner label are neither deleted nor relabelled")
+                     "to ownerless CRs inside the selection — CRs carrying an owner label are "
+                     "neither deleted nor relabelled")
 
     # Compute the CR payloads up front (no git I/O yet). This means dry-run can show
     # the full set of files that *would* be written without cloning anything.
@@ -3764,8 +3765,8 @@ def _prune_orphan_crs(
         selected namespaces, left alone (and reported) anywhere else.
     An adopted CR that is kept but has no entry this sync (held, no data) gets the
     owner by a label-only patch: no spec change, no Event.
-    With no `owner` (release identity unknown) only ownerless CRs are ever deleted,
-    and no owner label is added, changed or removed.
+    With no `owner` (release identity unknown) only ownerless CRs inside the selected
+    namespaces are ever deleted, and no owner label is added, changed or removed.
     """
     from kubernetes.client.rest import ApiException
 
@@ -3807,8 +3808,10 @@ def _prune_orphan_crs(
                 if (ns, name) not in keep:
                     not_ours += 1
                 continue  # written by <= 0.3.1, outside this release's selection
-        elif item_owner:
-            continue  # identity unknown: a CR carrying an owner is never ours to delete
+        elif item_owner or ns not in selected:
+            # Identity unknown: a CR carrying an owner is never ours to delete, and an
+            # ownerless one only inside the namespaces this release selects.
+            continue
         if (ns, name) in keep:
             # Kept. An adopted CR without an entry gets the owner by a label-only patch.
             if (owner and item_owner != owner and (ns, name) not in entry_keys

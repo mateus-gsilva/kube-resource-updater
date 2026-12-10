@@ -11770,11 +11770,11 @@ def section_writeback_direct_mode() -> None:
         core = _MM()
         return co, core
 
-    def _run(entries, state, *, dry=False, cluster_items=None, apply_result=None):
+    def _run(entries, state, *, dry=False, cluster_items=None, apply_result=None, owner=""):
         co, core = _apis(cluster_items, apply_result)
         with patch("src.writeback_webhook._utcnow", return_value=now):
             res = _apply_direct(entries, state_lookup=state, global_dry_run=dry,
-                                custom_objects_api=co, core_v1_api=core)
+                                custom_objects_api=co, core_v1_api=core, owner=owner)
         return res, co, core
 
     def _apply_calls(co):
@@ -11886,10 +11886,13 @@ def section_writeback_direct_mode() -> None:
 
     # ── Orphan deletion ─────────────────────────────────────────────────
     def _item(ns, name):
+        # Owned by this release: a CR in a namespace that stopped opting in is pruned
+        # through its owner label (an ownerless one only inside the selection).
         return {"metadata": {"namespace": ns, "name": name,
-                             "labels": {"app.kubernetes.io/managed-by": "kube-resource-updater"}}}
+                             "labels": {"app.kubernetes.io/managed-by": "kube-resource-updater",
+                                        "kube-resource-updater.io/owner": "rel.ops"}}}
     items = [_item("ns", "api"), _item("ns", "gone"), _item("old-ns", "x")]
-    res, co, _core = _run([_entry()], {}, cluster_items=items)
+    res, co, _core = _run([_entry()], {}, cluster_items=items, owner="rel.ops")
     lst = co.list_cluster_custom_object.call_args
     _check("[prune] orphan listing filters on the tool's managed-by label",
            (lst.kwargs or {}).get("label_selector") if lst else None,
@@ -12520,7 +12523,8 @@ def section_direct_prune_partial_failure() -> None:
     # ── Prune decisions ─────────────────────────────────────────────────
     def _item(ns, name):
         return {"metadata": {"namespace": ns, "name": name,
-                             "labels": {"app.kubernetes.io/managed-by": "kube-resource-updater"}}}
+                             "labels": {"app.kubernetes.io/managed-by": "kube-resource-updater",
+                                        "kube-resource-updater.io/owner": "rel.ops"}}}
     items = [_item("ns", "api"), _item("ns", "held"), _item("ns", "gone"),
              _item("ns", "skipped"), _item("ns-prom", "x"), _item("ns-broken", "y"),
              _item("old-ns", "z")]
@@ -12533,7 +12537,7 @@ def section_direct_prune_partial_failure() -> None:
     scope = PruneScope(keep={("ns", "api"), ("ns", "held")},
                        blocked_namespaces={"ns-prom", "ns-broken"})
     _apply_direct([entry], state_lookup={}, global_dry_run=False,
-                  custom_objects_api=co, core_v1_api=_MM(), prune_scope=scope)
+                  custom_objects_api=co, core_v1_api=_MM(), prune_scope=scope, owner="rel.ops")
     deleted = sorted((c.args[2], c.args[4]) for c in co.delete_namespaced_custom_object.call_args_list)
     _check("[prune] only genuinely-gone / opted-out / no-longer-opted-in CRs deleted",
            deleted, [("ns", "gone"), ("ns", "skipped"), ("old-ns", "z")])
@@ -17206,8 +17210,8 @@ def section_multi_release_owner() -> None:
     _check("[legacy] with the selection unknown, ownerless CRs outside the entries' namespaces survive",
            ("ns-c", "legacy-elsewhere") in deleted_none, False)
     _co, deleted_old = _run("", [_entry("ns-a")], legacy, keep={("ns-a", "api")}, state={("ns-a", "api"): _live()})
-    _check("[legacy] no owner configured (single release, no chart) → the 0.3.1 behaviour",
-           deleted_old, [("ns-a", "legacy-gone"), ("ns-c", "legacy-elsewhere")])
+    _check("[legacy] no identity: ownerless orphans are pruned inside the selection only, never cluster-wide",
+           deleted_old, [("ns-a", "legacy-gone")])
 
     # ── a live CR owned by another release is never overwritten ──────────
     co_f, _d = _run(A, [_entry("ns-a", owner=A)], [], selected={"ns-a"}, state={("ns-a", "api"): _live(B)})
@@ -17794,6 +17798,11 @@ def section_owner_identity_hardening() -> None:
                                     state={("ns-a", "api"): _live()})
     _check("[unknown] no identity: a CR carrying ANY owner label is never deleted; ownerless orphans are",
            deleted, [("ns-a", "legacy-gone")])
+    _co, _core, deleted_far, _log = _run("", [_entry("ns-a")], items + [_item("ns-c", "far")],
+                                         keep={("ns-a", "api")}, selected={"ns-a"},
+                                         state={("ns-a", "api"): _live()})
+    _check("[unknown] no identity: an ownerless CR outside the selection is never deleted",
+           deleted_far, [("ns-a", "legacy-gone")])
     body = _direct_apply_body(_entry("ns-a"), _live(B))
     _check("[unknown] no identity: an existing owner label is carried through the apply body",
            body["metadata"]["labels"].get(OWNER_LABEL), B)
@@ -17837,8 +17846,8 @@ def section_owner_identity_hardening() -> None:
                                    owner=owner)
         return [c.args[0] % c.args[1:] for c in log.warning.call_args_list]
     w = [m for m in _wba("") if "release identity unknown" in m]
-    _check("[unknown] one WARNING per run says pruning is restricted to ownerless CRs",
-           (len(w), "restricted to ownerless CRs" in (w[0] if w else "")), (1, True))
+    _check("[unknown] one WARNING per run says pruning is restricted to ownerless CRs inside the selection",
+           (len(w), "restricted to ownerless CRs inside the selection" in (w[0] if w else "")), (1, True))
     _check("[unknown] with an identity there is no such warning",
            [m for m in _wba(A) if "release identity unknown" in m], [])
 
