@@ -22,16 +22,18 @@ enabling GitOps-driven rightsizing without Kubernetes VPA.
 12. [Annotations reference](#annotations-reference)
 13. [Configuration reference](#configuration-reference)
 14. [OOM-aware bumps](#oom-aware-bumps)
-15. [Sample-quality gates](#sample-quality-gates)
-16. [HPA-aware rightsizing](#hpa-aware-rightsizing)
-17. [Credential resolution](#credential-resolution)
-18. [Effective config logging](#effective-config-logging)
-19. [Commands](#commands)
-20. [Kubernetes RBAC](#kubernetes-rbac)
-21. [Compatibility](#compatibility)
-22. [Helm chart reference](#helm-chart-reference)
-23. [Observability](#observability)
-24. [JSON log fields reference](#json-log-fields-reference)
+15. [Memory safety](#memory-safety)
+16. [Throttle-aware CPU](#throttle-aware-cpu)
+17. [Sample-quality gates](#sample-quality-gates)
+18. [HPA-aware rightsizing](#hpa-aware-rightsizing)
+19. [Credential resolution](#credential-resolution)
+20. [Effective config logging](#effective-config-logging)
+21. [Commands](#commands)
+22. [Kubernetes RBAC](#kubernetes-rbac)
+23. [Compatibility](#compatibility)
+24. [Helm chart reference](#helm-chart-reference)
+25. [Observability](#observability)
+26. [JSON log fields reference](#json-log-fields-reference)
 
 ---
 
@@ -706,6 +708,21 @@ max_over_time(
 
 **Default:** `MEM_LIMIT_WINDOW=7d`
 
+### Optional safety queries
+
+Off by default, each only when its knob is set; series names are the cAdvisor and
+kube-state-metrics ones, no vendor-specific metric. See [Memory safety](#memory-safety) and
+[Throttle-aware CPU](#throttle-aware-cpu) for what they decide.
+
+| Query kind | Knob | PromQL (per container, `pod=~"<workload>-.*"`) |
+|---|---|---|
+| `mem_peak`, `mem_peak_samples` | `memPeakWindow` | `max_over_time(max by(namespace, container)(container_memory_working_set_bytes{...})[<window>:<step>])`, and the same with `count_over_time` for the coverage. `<step>` is the [scrape interval](#scrape-interval) x 20 (5m at a 15s scrape), kept between 1m and 15m |
+| `mem_near_miss`, `mem_near_miss_time`, `mem_near_miss_limit` | `memNearMissPercent` | peak of `working_set / limit` per pod over `memRequestWindow` at the scrape-interval step, the limit read at the same step from `kube_pod_container_resource_limits{resource="memory"}` (else cAdvisor's `container_spec_memory_limit_bytes`); when the peak reaches the threshold, `max_over_time(timestamp(... >= threshold))` for the time of the last such step and the largest limit in force at those steps |
+| `cpu_limit_running`, `cpu_throttle`, `cpu_throttle_samples` | `cpuThrottleThresholdPercent` | the CPU limit the pods run with (`kube_pod_container_resource_limits{resource="cpu"}`, else cAdvisor's `container_spec_cpu_quota / container_spec_cpu_period`); `quantile_over_time(0.95, max by(namespace, container)(rate(container_cpu_cfs_throttled_periods_total[5m]) / on(namespace, pod, container) (rate(container_cpu_cfs_periods_total[5m]) > 0.1))[<cpuLimitWindow>:5m])` and its `count_over_time` |
+
+Every one of them is cached per process and fails soft: no series, or a failed query, means no
+signal for that container (logged, counted in `prometheus_queries`), never a failed sync.
+
 ---
 
 ## Resource computation
@@ -855,11 +872,23 @@ Each step feeds the next; later steps win over earlier ones:
 1. compute_from_prom()        — raw recommendation, with floors and ceilings
 1b. limit policy, seed        — keepLimits / raiseLimitsIfNeeded start the
                                  limit from the pod template's own limit
-2. apply_oom_bump()            — if fresh OOMKilled event detected
+2a. memNearMissPercent         — working set within X% of the limit = a soft
+                                 OOM event (memory safety, opt-in)
+2. apply_oom_bump()            — if fresh OOMKilled event (or near-miss) detected
+3a. oomFloorDecayDays          — the sticky floor steps down after a quiet
+                                 period (opt-in; never below 3b or the value
+                                 computed in step 1)
 3. apply_sticky_floor()        — prior OOM floor
+3b. memPeakWindow              — memory LIMIT never below the long-window peak
+                                 + margin (opt-in; the request is not touched)
+3c-e. cpuThrottle*             — throttled p95 above the threshold raises the CPU
+                                 limit; its sticky floor, and its decay
+                                 (opt-in; a computed CPU limit only)
 4. apply_grow_shrink(old_res)  — operator POLICY clamp vs apiserver-source CR
    (the value wanted for step 7 is taken here, before the cap)
-4b. maxChangePercent           — per-sync step cap; OOM memory growth exempt
+4b. maxChangePercent           — per-sync step cap; OOM memory growth exempt.
+                                 The 3b and 3c-e floors are put back after the
+                                 cap: it never takes the limit below them
 5. ceilings, then floors       — hard INVARIANTS (max*, then min*); values kept
                                  from the live CR are clamped to a lowered
                                  ceiling too, a limit ceiling below the
@@ -889,7 +918,11 @@ Each step feeds the next; later steps win over earlier ones:
                                  and is not compared) vs the live CR. No
                                  container reaching the thresholds → every
                                  container keeps its live CR values, which go
-                                 through the same 3-4 and 5-5b
+                                 through the same 3-4 (3b and 3c-e included)
+                                 and 5-5b. An OOM / near-miss bump, a sticky
+                                 floor, a memory-peak floor or a throttle bump
+                                 that raises the emitted value above the live
+                                 one is never held: it is a safety increase
 ```
 
 Steps 5-5b are one function in the code (`_finalize_resources`), shared by the
@@ -1133,7 +1166,7 @@ run normally, but no git (or, in direct mode, API) writes are performed. Compute
 | `kube-resource-updater.healthGateEnabled` | Namespace OR workload | Opt-out of the sample-quality gates (default `true` via helm). False = recompute the recommendation from the window even when the source pods were crash-looping or the percentile is backed by almost no samples. See [Sample-quality gates](#sample-quality-gates). |
 | `kube-resource-updater.oomDetectionEnabled` | Namespace OR workload | Opt-out of OOM-aware bumps for a specific workload (default `true` via helm). |
 | `kube-resource-updater.oomFloorEnabled` | Namespace OR workload | Makes OOM bumps **sticky** via `oom-floor.<container>` annotation on the CR (default `true`). False = one-shot bumps; the limit goes up this sync but no floor is recorded, so the next Prom-driven recommendation can drop the limit again. |
-| `kube-resource-updater.oomFloorReset` | Namespace OR workload | One-shot opt-in. `"true"` causes the next sync to clear `oom-floor.<c>` + `oom-last-event.<c>` + `oom-boost-history.<c>` for every container of every CR in scope. The tool does NOT auto-remove this annotation — operator deletes it manually after confirming the reset took effect. |
+| `kube-resource-updater.oomFloorReset` | Namespace OR workload | One-shot opt-in. `"true"` causes the next sync to clear `oom-floor.<c>` + `oom-last-event.<c>` + `oom-boost-history.<c>` (and, when present, `oom-decay-backoff.<c>` and the `throttle-*` annotations) for every container of every CR in scope. The tool does NOT auto-remove this annotation — operator deletes it manually after confirming the reset took effect. |
 | `kube-resource-updater.createMr` | Namespace OR workload | `"true"` (default) opens a Merge Request for this workload's diff; `"false"` pushes direct to the target branch; resolution follows the workload > namespace > helm hierarchy. A single sync can produce two parallel pushes per repo: one direct (workloads with `createMr=false`), one MR (workloads with `createMr=true`). |
 
 ### Config overrides (anything from the chart's `config:` block)
@@ -1156,6 +1189,14 @@ Every key in `config:` of [`values.yaml`](../charts/kube-resource-updater/values
 | `kube-resource-updater.growOnly` | bool | Only allow resources to increase this sync |
 | `kube-resource-updater.shrinkOnly` | bool | Only allow resources to decrease |
 | `kube-resource-updater.oomBumpFactor` | float | Multiplier applied to the limit at OOM time, default `"1.5"` |
+| `kube-resource-updater.memPeakWindow` | duration | Long window whose memory working-set peak (+ `memPeakMargin`) is a floor for the memory limit; `""` (default) = off. See [Memory safety](#memory-safety) |
+| `kube-resource-updater.memPeakMargin` | float | Headroom over that peak, `0`-`5`, default `"0.10"` |
+| `kube-resource-updater.memNearMissPercent` | float | Percent (`0`-`100`) of the memory limit the working set must reach to count as a near-miss (a soft OOM); `0` (default) = off |
+| `kube-resource-updater.oomFloorDecayDays` | float | Days without an OOM / near-miss before the sticky OOM floor may decay; `0` (default) = never |
+| `kube-resource-updater.oomFloorDecayStepPercent` | float | Largest step a floor takes down per sync, `1`-`100`, default `"10"`; also used by `cpuThrottleFloorDecayDays` |
+| `kube-resource-updater.cpuThrottleThresholdPercent` | float | Throttled share of CFS periods (p95) above which the CPU limit is raised; `0` (default) = off. See [Throttle-aware CPU](#throttle-aware-cpu) |
+| `kube-resource-updater.cpuThrottleBumpFactor` | float | Multiplier on the running CPU limit, `1`-`10`, default `"1.25"` |
+| `kube-resource-updater.cpuThrottleFloorDecayDays` | float | Days without a throttle bump before the throttle floor may decay; `0` (default) = never |
 | `kube-resource-updater.maxRestartsInWindow` | int | Restarts tolerated inside the widest request window before the recommendation is held. Default `3`; `0` disables the gate |
 | `kube-resource-updater.minSampleCoverage` | float | Fraction of the window's evaluation points that must carry data before a percentile is trusted. Default `"0.25"`; `0` disables the gate |
 | `kube-resource-updater.maxChangePercent` | float | Per-sync change cap in percent of the current value; `0` disables. See [Guardrails](#guardrails) |
@@ -1297,6 +1338,28 @@ Slow-path scans `pod.status.containerStatuses[*].lastState.terminated.reason == 
 | `oomFloorEnabled` | `OOM_FLOOR_ENABLED` | `true` | Make bumps **sticky** via `oom-floor.<container>` annotation on the CR. False = one-shot help; the limit goes up this sync but no floor recorded. Per-workload override. |
 
 The companion **`kube-resource-updater.oomFloorReset`** annotation (no helm default — explicit opt-in only) clears all OOM state for the next sync. See [Annotations reference](#annotations-reference).
+
+### Memory safety
+
+Opt-in; every default leaves behaviour as it was. Details in [Memory safety](#memory-safety).
+
+| Config key | Env var | Default | Description |
+|---|---|---|---|
+| `memPeakWindow` | `MEM_PEAK_WINDOW` | `""` (off) | Long window (e.g. `30d`). The emitted memory **limit** is never below `max_over_time(working_set[window]) x (1 + memPeakMargin)`. Per-workload override. |
+| `memPeakMargin` | `MEM_PEAK_MARGIN` | `0.10` | Headroom over that peak (`0`-`5`). Per-workload override. |
+| `memNearMissPercent` | `MEM_NEAR_MISS_PERCENT` | `0` (off) | A working set that reached this percent (`1`-`100`) of the memory limit the pods ran with, inside `memRequestWindow`, is a soft OOM: the OOM bump, no crash needed. Use a value above `100 / (1 + memLimitMargin)` (90.9% at the default margin): a limit this tool sized itself sits there (startup warning otherwise). Per-workload override. |
+| `oomFloorDecayDays` | `OOM_FLOOR_DECAY_DAYS` | `0` (never) | Days without an OOM or near-miss before the sticky `oom-floor` may step down. Per-workload override. |
+| `oomFloorDecayStepPercent` | `OOM_FLOOR_DECAY_STEP_PERCENT` | `10` | Largest step a floor takes down per sync (`1`-`100`); also the step of `cpuThrottleFloorDecayDays`. Per-workload override. |
+
+### Throttle-aware CPU
+
+Opt-in. Details in [Throttle-aware CPU](#throttle-aware-cpu).
+
+| Config key | Env var | Default | Description |
+|---|---|---|---|
+| `cpuThrottleThresholdPercent` | `CPU_THROTTLE_THRESHOLD_PERCENT` | `0` (off) | p95 of the throttled share of CFS periods, over `cpuLimitWindow`, above which the CPU limit is raised. Per-workload override. |
+| `cpuThrottleBumpFactor` | `CPU_THROTTLE_BUMP_FACTOR` | `1.25` | New limit = the limit the pods run with x this (`1`-`10`), recorded as the sticky `throttle-floor.<container>`. Per-workload override. |
+| `cpuThrottleFloorDecayDays` | `CPU_THROTTLE_FLOOR_DECAY_DAYS` | `0` (never) | Days without a throttle bump before the throttle floor may step down (same step percent, same 2x / 4x / 8x backoff as the OOM floor). Per-workload override. |
 
 ### Sample-quality gates
 
@@ -1472,6 +1535,155 @@ Then the bump path runs normally — the workload escapes the OOM loop on the fi
 - **`kube-resource-updater.oomDetectionEnabled: "false"`** — turn off OOM scanning for one workload that does its own memory management.
 - **`kube-resource-updater.oomFloorEnabled: "false"`** — keep detection on, but make bumps one-shot. Useful when Prometheus is the long-term source of truth and a sticky floor would block sizing-down after a code optimization.
 - **`kube-resource-updater.oomFloorReset: "true"`** — clear accumulated floor state once (e.g. after the workload was optimized). The tool does NOT auto-remove this annotation; the operator deletes it manually after confirming the reset took effect, otherwise every sync re-resets and blocks future bumps from accumulating.
+
+---
+
+## Memory safety
+
+The failure this section answers: a workload stabilises, the 7-day limit window forgets a peak
+(a monthly job, a quarterly report), the limit shrinks back, and the next peak is an OOM. The
+sticky OOM floor only protects what has already OOMed. Three opt-in features, all off by default,
+close the gap. Every key has a per-namespace / per-workload override, like the rest of the
+configuration.
+
+### Long peak window (`memPeakWindow`)
+
+With `memPeakWindow: 30d` the **memory limit** a sync emits is never below
+
+```
+bound = ceil_Mi( max_over_time(working_set[memPeakWindow]) x (1 + memPeakMargin) )     # margin default 0.10
+```
+
+The request is not touched (this is a limit floor, not an OOM floor, which scales the request).
+It is read on every sync and needs no annotation; it ends when the peak ages out of the window.
+
+- **Coverage.** The query is a subquery at the scrape interval x 20 (5m at a 15s scrape), a
+  coarser step than the 7-day limit query because the window is long. A window longer than the
+  Prometheus retention returns what exists; the decision record carries `samples`, `expected` and
+  `coverage` (the share of the window's steps that had data). Never a failure: no data means no floor.
+- **Ceilings win.** `maxMemoryLimitMi` caps it (the bound is clipped to it), exactly as it caps an
+  OOM bump. `shrinkOnly` is absolute, as for an OOM bump.
+- **Only a computed limit.** Under `keepLimits` / `raiseLimitsIfNeeded` for memory the limit is the
+  pod's own, and the stage reports not applicable.
+- **Safety increase.** The floor is put back after `maxChangePercent` (the cap never takes the
+  limit below it), and a raise it causes is never held by the [apply thresholds](#apply-thresholds);
+  the hold path applies it to the kept live values.
+
+### Near-miss (`memNearMissPercent`)
+
+A working set that reached `memNearMissPercent` of the **memory limit the pods ran with**, inside
+`memRequestWindow`, is treated as a soft OOM: the same bump (`oomBumpFactor` x the limit in force
+when it happened), the same sticky `oom-floor`, the same history (the entry ends in `near-miss`),
+the same runaway-bump cap, with no crash. It takes the OOM path in every respect: gated by
+`oomDetectionEnabled` (global and per workload) and `oomFloorEnabled`, taken back by `shrinkOnly`,
+capped by `maxMemoryLimitMi`, exempt from `maxChangePercent` and the apply thresholds upward.
+
+- **The ratio is per step.** `working_set / limit` is evaluated at each step against the limit the
+  pod ran with *at that step* (`kube_pod_container_resource_limits`, else cAdvisor's
+  `container_spec_memory_limit_bytes`), so a limit raised since does not make an old peak look
+  smaller. One of the two series has to exist; otherwise the result is `no_signal` and nothing
+  happens. (The pod template or the CR are not used for the limit: after a bump the CR runs ahead
+  of the pods until they roll, and a bump computed from it would compound.)
+- **Dedupe.** The near-miss time (the last step at or above the threshold) is written to
+  `oom-last-event.<container>`; it bumps only when newer than that. A kill and the near-miss that
+  led to it are one event: the later of the two times is stamped and the kill takes precedence. A
+  near-miss the sticky floor already covers (the same one seen again before the pods rolled to the
+  new limit) is logged `[oom-noop]` and adds no history line.
+- **Pick a threshold above `100 / (1 + memLimitMargin)`.** The tool sizes the limit at the 7-day
+  peak plus the margin, so a limit it sized itself sits at 90.9% of that peak by default; a
+  threshold at or under that makes every workload a near-miss once. A startup warning says so.
+- **Cost.** The ratio is a subquery over `memRequestWindow` at the scrape-interval step, about as
+  heavy as the CPU limit query. The time and limit queries run only when the ratio reaches the
+  threshold.
+
+### Floor decay (`oomFloorDecayDays`)
+
+The sticky `oom-floor` is permanent by default. With `oomFloorDecayDays: 14` it may step down by
+`oomFloorDecayStepPercent` (default 10) **per sync** once `oomFloorDecayDays x backoff` days have
+passed since its last OOM or near-miss (the `oom-last-event.<container>` time); each step is
+rounded up to a whole Mi.
+
+- **Never below** the long peak bound (`memPeakWindow`) nor the value this sync computed. A step
+  that would reach the higher of the two **removes** the floor: from there it is redundant, and
+  the emitted limit does not change.
+- **Backoff.** A new OOM or near-miss that raises the floor doubles the delay: the annotation
+  `oom-decay-backoff.<container>` holds the multiplier 2, 4, 8 and stays at 8 (the cap). It is
+  written only while the decay is enabled and is not reset by a removal, so a workload that keeps
+  coming back waits longer each time. `oomFloorReset` clears it.
+- **Only on a fresh recommendation and a computed limit.** No decay in the sync of a new event,
+  while the values come from a cooldown, a sample-quality hold or a cold start, with no event time
+  on the CR, or under a `keepLimits` / `raiseLimitsIfNeeded` memory policy (there the floor *is*
+  the kept limit and its request follows it).
+- Logged as `[floor-decay]`; the `oom_floor_decay` stage of the decision record says `waiting`
+  (with the age and the delay), `stepped`, `removed`, `no_event_time`, or not applicable.
+
+Annotations (per container, `kube-resource-updater.io/` prefix):
+
+| Key | Format | Written when |
+|---|---|---|
+| `oom-floor.<container>` | quantity | as before; a near-miss bump records it too; the decay lowers or removes it |
+| `oom-last-event.<container>` | RFC3339Z | as before; a near-miss records its own time |
+| `oom-boost-history.<container>` | lines | as before; near-miss entries end in `near-miss` |
+| `oom-decay-backoff.<container>` | `2`, `4` or `8` | an event raised the floor while `oomFloorDecayDays > 0` |
+
+---
+
+## Throttle-aware CPU
+
+A CPU limit is a hard quota: a container that wants more than its limit is throttled, not killed,
+and the latency shows it long before anything fails. With `cpuThrottleThresholdPercent: 10` the
+sync raises a CPU limit that keeps throttling. Off by default.
+
+**Signal.** The throttled share of CFS periods,
+`rate(container_cpu_cfs_throttled_periods_total[5m]) / rate(container_cpu_cfs_periods_total[5m])`,
+largest across the workload's pods, sampled every 5 minutes over `cpuLimitWindow` (default 7d). The
+decision uses its **p95 over that window**, compared to the threshold. Why p95 and not "the
+fraction of time above the threshold": the two are one test (p95 above T means more than 5% of the
+time above T), but p95 is in the unit an operator reasons in ("throttled 14% of periods"), takes one
+knob and is read straight off the decision record. A short burst (under 5% of the window, about 8
+hours of 7 days) does not move it, which keeps a bursty batch workload from being bumped. Two
+guards against noise: steps where the container ran in under 0.1 CFS periods per second (about 1%
+of the time) are dropped (one throttled period out of three would read 33%), and fewer than 12
+usable steps (an hour) is `insufficient_samples`, not a signal.
+
+**Bump.** `new_limit = ceil(running_limit x cpuThrottleBumpFactor)` (default 1.25), where
+`running_limit` is the CPU limit the pods run with (`kube_pod_container_resource_limits`, else
+cAdvisor's `container_spec_cpu_quota / container_spec_cpu_period`), not the limit in the CR, so a
+bump the pods have not rolled to yet is not compounded. The result is clipped to `maxCpuLimitM` and
+recorded as the sticky `throttle-floor.<container>` (`1250m`), with `throttle-last-event.<container>`
+(RFC3339Z, the decay clock). Later syncs never emit a CPU limit below the floor.
+
+**No re-bump on stale evidence.** With a floor in the CR, only the steps at which the pod's limit
+was at or above it count. Throttling seen under a lower limit has been acted on; counting it again
+would raise the limit every sync until the new limit rolled out and the window forgot the old
+samples. A floor of 1250m therefore asks "does it still throttle with 1250m or more?".
+
+**Not applicable** (the stage says why, nothing is queried, no floor is written) when no CPU limit
+is emitted: `emitCpuLimits: false`, a `cpuLimitPolicy` / `limitPolicy` other than `compute` (the
+limit is then the pod's own), or a container without a CPU limit. An existing `throttle-floor`
+stays in the CR and applies again once the limit is emitted.
+
+**Decay.** `cpuThrottleFloorDecayDays` (default 0 = never) works like the OOM floor decay: after
+that many days (times the `throttle-decay-backoff.<container>` multiplier 2, 4, 8, which a bump
+doubles) without a bump it steps down by `oomFloorDecayStepPercent` per sync, never below the CPU
+limit this sync computed, and is removed (with its `throttle-last-event`) when a step reaches it.
+
+**Guardrails.**
+- `maxChangePercent`: the cap never takes the limit below the floor, and the bump is not cut by
+  it. Decision: a throttle bump is exempt upward, like an OOM bump, because a container that is
+  throttled now cannot wait several syncs.
+- Apply thresholds: a bump or floor that raises the emitted CPU limit above the live one is never
+  held (`apply_threshold` reason `<container>: throttle-driven`); the hold path applies the floor
+  to the kept live values.
+- `shrinkOnly` takes the bump back: no floor is recorded, `[cpu-throttle-suppressed]` is logged
+  and the next sync tries again. `growOnly` is no conflict.
+- `oomFloorReset` clears the throttle annotations too; so does deleting them.
+
+| Key | Format | Written when |
+|---|---|---|
+| `throttle-floor.<container>` | millicores, e.g. `1250m` | a bump took effect |
+| `throttle-last-event.<container>` | RFC3339Z | a bump took effect |
+| `throttle-decay-backoff.<container>` | `2`, `4` or `8` | a bump took effect while `cpuThrottleFloorDecayDays > 0` |
 
 ---
 
@@ -2193,6 +2405,7 @@ Alert on staleness, not on a single failed run:
 | `resource_updater_sync_workloads` | gauge | `namespace`, `outcome`, `reason` | Workloads by outcome (updated \| unchanged \| held \| skipped \| error) and reason in the last run. |
 | `resource_updater_sync_hpa_workloads` | gauge | `namespace`, `outcome` | Workloads whose HPA-aware step ran, by outcome (`unchanged`, `adjusted`, `bounded`, `clamped`, `raised_for_headroom`, `saturated_increase`, `skipped`, `unusable`, `held_unknown`, `other`; a fixed vocabulary) in the last run. Workloads with no autoscaler in play are not counted. |
 | `resource_updater_sync_clamps_fired` | gauge | `namespace`, `stage` | Containers whose recommendation was changed by a guard/clamp stage in the last run. |
+| `resource_updater_sync_safety_signals` | gauge | `namespace`, `signal`, `result` | Containers an opt-in safety feature evaluated in the last run. `signal` is `mem_peak` (`raised`, `covered`, `no_data`, `not_applicable`), `near_miss` (`bumped`, `covered`, `below_threshold`, `deduplicated`, `superseded`, `no_signal`, `suppressed`, `not_applicable`), `oom_floor_decay` or `throttle_floor_decay` (`stepped`, `removed`, `waiting`, `no_event_time`, `not_applicable`), `cpu_throttle` (`bumped`, `covered`, `at_ceiling`, `below_threshold`, `insufficient_samples`, `no_signal`, `no_limit`, `suppressed`, `not_applicable`). A fixed vocabulary per signal; anything else counts as `other`. A feature that is off counts nothing. |
 | `resource_updater_sync_namespace_issues` | gauge | `namespace`, `issue` | Namespaces where discovery, the live-CR read or Prometheus queries failed in the last run. |
 | `resource_updater_sync_prometheus_queries` | gauge | `kind`, `result` | Prometheus instant queries issued in the last run. |
 | `resource_updater_sync_prometheus_query_duration_seconds` | histogram | `kind` | Prometheus instant query latency in the last run. |
@@ -2216,7 +2429,10 @@ covers `empty_resources` (the pipeline left a container with neither requests no
 limits). Guard stages
 counted by `clamps_fired` are the stage names of the decision record below.
 `prometheus_queries.kind` is `cpu_request`, `cpu_limit`, `mem_request`,
-`mem_limit`, `restarts`, `cpu_samples` or `mem_samples`; `result` is `ok`,
+`mem_limit`, `restarts`, `cpu_samples` or `mem_samples`, plus, only with the
+[safety features](#memory-safety) on, `mem_peak`, `mem_peak_samples`, `mem_near_miss`,
+`mem_near_miss_time`, `mem_near_miss_limit`, `cpu_limit_running`, `cpu_throttle` or
+`cpu_throttle_samples`; `result` is `ok`,
 `empty` (no series) or `error`. Git operations are named by subcommand
 (`clone`, `commit`, `push`, ...) plus `mr`; their arguments are never recorded.
 
@@ -2305,7 +2521,8 @@ for `cpu`, `By` (bytes) for `memory`.
 | `inputs.prometheus` | `raw`, `after_margin` and the `margins` applied |
 | `inputs.health` | The sample-quality gate's facts: `restarts`, `max_restarts`, `restart_window`, `restart_signal`, `cpu_samples`/`cpu_expected`, `mem_samples`/`mem_expected`, `min_sample_coverage` (sample coverage), and whether it `held` |
 | `inputs.current`, `inputs.template` | Live CR values; the pod template's values at discovery |
-| `inputs.oom` | `prior_floor_bytes`, the fresh `event` (trap limit, finished_at) and the `bump` applied (memory only) |
+| `inputs.oom` | `prior_floor_bytes`, the fresh `event` (trap limit, finished_at, `kind`: `oom` or `near-miss`) and the `bump` applied (memory only) |
+| `inputs.safety` | What the opt-in safety features measured and decided: `mem_peak` (window, margin, `peak_bytes`, `bound_bytes`, `samples` / `expected` / `coverage`, `result`) and `near_miss` (threshold, `ratio`, time, limit in force, `result`) on the memory record; `cpu_throttle` (threshold, `ratio_p95`, `samples`, `running_limit_m`, `target_m`, `result`) on the cpu record. Absent when none is on |
 | `inputs.queries` | The Prometheus queries behind this container: `kind`, `result`, `series`, `duration_ms` (the PromQL itself is on the trace span) |
 | `stages[]` | Every pipeline stage **in execution order**: `{stage, evaluated, fired, before, after, detail}`. `before`/`after` are `{request, limit}`. `evaluated: false` means the stage did not apply (feature off, or the path skipped it) |
 | `emitted` | The `{request, limit}` strings written to the CR, or `null` |
@@ -2316,9 +2533,13 @@ sample-quality gate), `source` (1, where the starting values came from:
 `prometheus`, `cooldown`, `health_hold`, `cold_start_oom` or `target`),
 `bounds_initial` (1, floors, ceilings and rounding applied to the Prometheus
 value), `limit_policy_seed` (1b, `keepLimits` / `raiseLimitsIfNeeded` start the
-limit from the pod template), `oom_bump` (2), `oom_floor` (3, sticky floor),
+limit from the pod template), `mem_near_miss` (2a, a soft OOM from a near-miss; `fired` is a verdict, memory only),
+`oom_bump` (2), `oom_floor_decay` (3a, the sticky floor stepping down; a verdict, memory only), `oom_floor` (3, sticky floor),
+`mem_peak_floor` (3b, the long peak window's floor on the memory limit), `cpu_throttle_bump` (3c, a throttle bump of the CPU limit),
+`cpu_throttle_decay` (3d, a verdict) and `cpu_throttle_floor` (3e, the sticky throttle floor), all opt-in and listed
+as not evaluated for the resource they do not concern,
 `grow_shrink` (4, `growOnly` / `shrinkOnly` against the live CR), `max_change`
-(4b, `maxChangePercent`), `ceilings_final` and `floors_final` (5, ceilings then
+(4b, `maxChangePercent`; `detail.safety_floors_kept` when a peak or throttle floor held against the cap), `ceilings_final` and `floors_final` (5, ceilings then
 floors re-applied, also to values kept from the live CR; hard invariants win over
 policy), `limit_policy` (5a, the limit policy's last word on the limit),
 `limit_covers_request` (5a', `limit >= request`), `cpu_limit_policy` (5b,
