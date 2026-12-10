@@ -338,6 +338,7 @@ def _viol_vs_live(cfg, entry, live, events, sig=None, bumped=False):
     if events:
         return out          # an OOM bump is exempt (and raises the limit) by design
     rc0 = cfg.resource
+    hpa_on = rc0.hpa_mode != "ignore"
     # A near-miss is a soft OOM: exempt from the change cap upward, like the kill it stands for.
     # The long peak floor and the throttle floor hold against the cap on the limit they guard.
     cap_free = {("requests", "memory"): bool(sig and bumped),
@@ -358,6 +359,8 @@ def _viol_vs_live(cfg, entry, live, events, sig=None, bumped=False):
                 if sec == "limits" and pol[k] != "compute":
                     continue    # the limit policy decides these limits (documented)
                 a, b = parse[k](nv), parse[k](ov)
+                if sec == "requests" and k == "memory" and sig and bumped and hpa_on:
+                    continue    # the HPA step lets an OOM container's memory request grow (documented)
                 if cfg.shrink_only and not cfg.grow_only and a > b:
                     out.append(("shrinkOnly violated", c["name"], sec, k, ov, nv))
                 if cfg.grow_only and not cfg.shrink_only and a < b:
