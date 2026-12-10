@@ -61,7 +61,7 @@ Guardrails that apply in both modes: `maxChangePercent` (per-sync change cap, OO
 
 ```bash
 helm install kube-resource-updater \
-  oci://ghcr.io/mateus-gsilva/charts/kube-resource-updater --version 0.1.1 \
+  oci://ghcr.io/mateus-gsilva/charts/kube-resource-updater --version 0.4.0 \
   --namespace kube-resource-updater --create-namespace \
   --set config.prometheusUrl=http://prometheus-operated.monitoring.svc.cluster.local:9090 \
   --set git.token=$GIT_TOKEN \
@@ -90,7 +90,7 @@ Prefer config over annotations? List namespaces (exact names or `*` / `?` globs)
 ## Install from Git
 
 The chart installs straight from this repository, no registry needed: pin a release
-tag (`v<version>`, e.g. `v0.3.2`) and point your tool at `charts/kube-resource-updater`.
+tag (`v<version>`, e.g. `v0.4.0`) and point your tool at `charts/kube-resource-updater`.
 The `common` subchart is vendored and committed under
 `charts/kube-resource-updater/charts/` (locked in `Chart.lock`), so a fresh clone renders
 with no `helm dependency build` and no registry access for it. Keep that archive in git.
@@ -114,7 +114,7 @@ spec:
   project: default
   sources:
     - repoURL: https://github.com/mateus-gsilva/kube-resource-updater.git
-      targetRevision: v0.3.2            # a release tag: v<version>
+      targetRevision: v0.4.0            # a release tag: v<version>
       path: charts/kube-resource-updater
       helm:
         releaseName: kube-resource-updater
@@ -171,7 +171,7 @@ spec:
   interval: 30m
   url: https://github.com/mateus-gsilva/kube-resource-updater.git
   ref:
-    tag: v0.3.2                         # a release tag: v<version>
+    tag: v0.4.0                         # a release tag: v<version>
 ---
 apiVersion: helm.toolkit.fluxcd.io/v2
 kind: HelmRelease
@@ -208,7 +208,7 @@ Keep the values in a `ConfigMap` and reference it with `valuesFrom` if you prefe
 No controller at all: clone a tag and install the directory.
 
 ```bash
-git clone --depth 1 --branch v0.3.2 https://github.com/mateus-gsilva/kube-resource-updater.git
+git clone --depth 1 --branch v0.4.0 https://github.com/mateus-gsilva/kube-resource-updater.git
 helm install kube-resource-updater ./kube-resource-updater/charts/kube-resource-updater \
   --namespace kube-resource-updater --create-namespace \
   --values my-values.yaml
@@ -238,6 +238,19 @@ new_limit = trap × oomBumpFactor   (default 1.5)
 Per-container annotations on the CR record the floor (sticky), last-event timestamp (dedupe), and human-readable history (audit). Convergence example: `100Mi → 150 → 225 → 338 → 507 → 760 Mi` in 5 syncs.
 
 Latency is bounded by `cronjob.schedule` (default 6h). Operators on OOM-heavy clusters crank to `*/10 * * * *` and either enable GitLab auto-merge or set `config.createMr: false`. See [docs/reference.md#oom-aware-bumps](docs/reference.md#oom-aware-bumps).
+
+## Memory safety and throttle-aware CPU
+
+Opt-in (every default leaves behaviour as it was), for the case the OOM floor cannot cover: a workload stabilises, the 7-day window forgets a peak, the limit shrinks back, and the next peak is an OOM.
+
+| Key | What it does |
+|---|---|
+| `memPeakWindow: 30d` (+ `memPeakMargin`) | The memory **limit** is never below the peak of that window plus the margin. A window longer than the Prometheus retention uses what exists. |
+| `memNearMissPercent: 95` | A working set that came within 95% of the limit counts as a soft OOM: the OOM bump and sticky floor, without a crash (history entry tagged `near-miss`, deduplicated by time). |
+| `oomFloorDecayDays: 14` | The sticky `oom-floor` steps down (10% per sync) after 14 quiet days, never below the peak bound or the computed value; each new OOM or near-miss doubles the delay, up to 8x. |
+| `cpuThrottleThresholdPercent: 10` | p95 of the throttled share of CFS periods above 10% raises the CPU limit by `cpuThrottleBumpFactor` (1.25) as a sticky `throttle-floor`; only where a CPU limit is emitted. `cpuThrottleFloorDecayDays` decays it. |
+
+All of them are safety increases: never held by the apply thresholds, never cut by `maxChangePercent`; `shrinkOnly` and the `max*` ceilings still win. Each has a decision-record stage (`explain` shows it) and a counter in `resource_updater_sync_safety_signals`. See [Memory safety](docs/reference.md#memory-safety) and [Throttle-aware CPU](docs/reference.md#throttle-aware-cpu).
 
 ## Per-workload overrides
 

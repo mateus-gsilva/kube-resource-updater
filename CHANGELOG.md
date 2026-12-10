@@ -4,6 +4,89 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## 0.4.0 — Memory safety and throttle-aware CPU (2026-12-10)
+
+Everything below is opt-in and off by default: a bare upgrade renders the same ResourceOverrides.
+The failure it answers: a workload stabilises, the 7-day limit window forgets a peak, the limit
+shrinks back, and the next peak is an OOM. No upgrade steps; the new annotations
+(`oom-decay-backoff.*`, `throttle-*`) are written only by the features that own them, and
+`oomFloorReset` now clears them too.
+
+### Added
+
+- **`memPeakWindow`** (env `MEM_PEAK_WINDOW`, default `""` = off, e.g. `30d`) and
+  **`memPeakMargin`** (env `MEM_PEAK_MARGIN`, default `0.10`): the emitted memory **limit** is
+  never below `max_over_time(working_set[memPeakWindow]) x (1 + memPeakMargin)`. The request is
+  not touched. The query is a subquery at the scrape interval x 20, so a 30-day sweep stays
+  cheap; a window longer than the Prometheus retention uses the history that exists and the
+  decision record reports the coverage; no data means no floor, never a failed sync. Only for a
+  computed limit (not under `keepLimits` / `raiseLimitsIfNeeded`); `maxMemoryLimitMi` and
+  `shrinkOnly` still win.
+- **`memNearMissPercent`** (env `MEM_NEAR_MISS_PERCENT`, default `0` = off, e.g. `95`): a working
+  set that reached that share of the memory limit the pods ran with, inside `memRequestWindow`,
+  is a soft OOM and takes the OOM bump: the same `oomBumpFactor`, the same sticky `oom-floor`, an
+  `oom-boost-history` line tagged `near-miss`, the same runaway-bump cap, no crash needed. The
+  ratio is evaluated step by step against the limit in force at that step
+  (`kube_pod_container_resource_limits`, else cAdvisor's `container_spec_memory_limit_bytes`).
+  The time of the last step at or above the threshold is the dedupe key in `oom-last-event`, so
+  one near-miss bumps once; a kill and its near-miss are one event; a near-miss the sticky floor
+  already covers adds nothing. A startup warning fires for a threshold at or under
+  `100 / (1 + memLimitMargin)`, where a limit this tool sized itself already sits.
+- **`oomFloorDecayDays`** (env `OOM_FLOOR_DECAY_DAYS`, default `0` = never) and
+  **`oomFloorDecayStepPercent`** (env `OOM_FLOOR_DECAY_STEP_PERCENT`, default `10`): after that
+  many days without an OOM or near-miss the sticky `oom-floor` steps down by at most that
+  percentage per sync, never below the long peak bound nor the value the sync computed (a step
+  that would reach it removes the floor). Each new OOM or near-miss doubles the delay, stored as
+  `oom-decay-backoff.<container>` (2, 4, 8; capped at 8x).
+- **`cpuThrottleThresholdPercent`** (env `CPU_THROTTLE_THRESHOLD_PERCENT`, default `0` = off, e.g.
+  `10`), **`cpuThrottleBumpFactor`** (env `CPU_THROTTLE_BUMP_FACTOR`, default `1.25`) and
+  **`cpuThrottleFloorDecayDays`** (env `CPU_THROTTLE_FLOOR_DECAY_DAYS`, default `0`): when the p95
+  over `cpuLimitWindow` of `rate(container_cpu_cfs_throttled_periods_total) /
+  rate(container_cpu_cfs_periods_total)` exceeds the threshold and a CPU limit is emitted, the CPU
+  limit is raised by the factor from the limit the pods run with, as a sticky
+  `throttle-floor.<container>` (with `throttle-last-event` and, when the decay is on,
+  `throttle-decay-backoff`). p95 rather than "time above the threshold" because they are the same
+  test, in the unit operators read (documented). Throttling seen under a lower limit than the
+  floor is not counted again, so a bump the pods have not rolled to is not compounded. Not
+  applicable (reported, nothing queried) when no CPU limit is emitted (`emitCpuLimits: false`, a
+  CPU limit policy other than `compute`).
+- Every key above: ConfigMap key and env var, chart value (`values.yaml`, `values.schema.json`,
+  chart README), per-namespace and per-workload annotation
+  (`kube-resource-updater.<key>`, malformed values ignored with a warning), an `[override]` log
+  entry, and the startup validation.
+- **Decision records:** six stages in the clamp order, `mem_near_miss` (2a), `oom_floor_decay`
+  (3a), `mem_peak_floor` (3b), `cpu_throttle_bump` (3c), `cpu_throttle_decay` (3d) and
+  `cpu_throttle_floor` (3e), shown by `explain` with what they measured and decided; a new
+  `inputs.safety` object; `inputs.oom.event.kind` (`oom` or `near-miss`).
+- **`resource_updater_sync_safety_signals{namespace, signal, result}`**: what each feature did for
+  how many containers in the last run, a fixed vocabulary per signal. Log tags `[mem-peak]`,
+  `[floor-decay]`, `[cpu-throttle]`, `[cpu-throttle-suppressed]`; the existing `[oom-bump]` line
+  says `near-miss at N% of the limit` when it was one.
+
+### Behaviour of the new safety increases
+
+- Placed in the one clamp order (docs/reference.md): near-miss before the OOM bump, decay before
+  the sticky floor, the peak and throttle floors after it, all before `growOnly` / `shrinkOnly`.
+- Never held by the apply thresholds (reason `<container>: memory-peak-driven`, `throttle-driven`,
+  or `OOM-driven` for a near-miss), including the hold path, which applies the peak and throttle
+  floors to the kept live values.
+- Never cut by `maxChangePercent`: a near-miss bump is exempt upward like an OOM bump; the peak
+  and throttle floors are put back after the cap.
+- `shrinkOnly` takes a near-miss or throttle bump back (no floor, `[oom-bump-suppressed]` /
+  `[cpu-throttle-suppressed]`); the `max*` ceilings cap them.
+- The decay does not run in the sync of a new event, on cooldown / hold / cold-start values, with
+  no event time on the CR, or under a `keepLimits` / `raiseLimitsIfNeeded` memory policy.
+
+### QA
+
+- New section `section_memory_safety_and_throttle` (PromQL shapes, each stage, hold and deadband
+  semantics, decay sequences, backoff, annotations, records, explain, metrics, chart); the seeded
+  fuzz draws the new knobs and signals from a stream of their own (older seeds keep their world) and
+  asserts the floors against what the CR records, near-miss deduplication, and a 160-day decay world
+  per ten seeds (floors only go down, never below the bound, no oscillation, a fixed point).
+
+---
+
 ## 0.3.2 — Multi-release safety (2026-12-10)
 
 Fixes found while designing a two-release install on one cluster (one dry-run release for some
