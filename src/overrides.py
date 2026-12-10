@@ -31,6 +31,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+import re
 from typing import Any
 from collections.abc import Mapping
 
@@ -165,6 +166,39 @@ def _parse_percent_threshold(s: str) -> float:
     v = _parse_nonneg_float(s)
     if v > 100:
         raise ValueError(f"must be within 0-100 (the change percent never exceeds 100), got {v:g}")
+    return v
+
+
+def _parse_bounded_float(low: float, high: float, what: str):
+    """Parser for a finite float within [low, high]; the caller drops anything else
+    with a warning, so the inherited value stays in force."""
+    def parse(s: str) -> float:
+        v = _parse_float(s)
+        if not low <= v <= high:
+            raise ValueError(f"{what} must be within {low:g}-{high:g}, got {v:g}")
+        return v
+    return parse
+
+
+def _parse_near_miss_signal(s: str) -> str:
+    v = (s or "").strip().lower()
+    if v not in ("rss", "working_set"):
+        raise ValueError(f"expected rss or working_set, got {s!r}")
+    return v
+
+
+def _parse_max_bumps(s: str) -> int:
+    v = int(s)
+    if not 1 <= v <= 20:
+        raise ValueError(f"cpuThrottleMaxBumps must be within 1-20, got {v}")
+    return v
+
+
+def _parse_peak_window(s: str) -> str:
+    """`memPeakWindow`: "" (off) or a non-zero Prometheus duration (e.g. 30d)."""
+    v = (s or "").strip()
+    if v and not (re.fullmatch(r"(\d+(s|m|h|d|w|y))+", v) and re.search(r"[1-9]", v)):
+        raise ValueError(f"expected a non-zero Prometheus duration such as 30d (or \"\" to turn it off), got {s!r}")
     return v
 
 
@@ -359,6 +393,20 @@ _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
     # docs/reference.md but was absent from this map, so its annotation was
     # silently dropped — same bug class as the coldStartCpuFloorM gap above.
     "oomBumpFactor":         ("resource", "oom_bump_factor",         _parse_float),
+    # Memory safety (long peak window, near-miss, sticky-floor decay) and
+    # throttle-aware CPU. All off at their defaults (0 / ""); resolved like every
+    # value-bearing key (helm < namespace < workload).
+    "memPeakWindow":         ("resource", "mem_peak_window",         _parse_peak_window),
+    "memPeakMargin":         ("resource", "mem_peak_margin",         _parse_bounded_float(0.0, 5.0, "memPeakMargin")),
+    "memNearMissPercent":    ("resource", "mem_near_miss_percent",   _parse_bounded_float(0.0, 100.0, "memNearMissPercent")),
+    "memNearMissSignal":     ("resource", "mem_near_miss_signal",    _parse_near_miss_signal),
+    "oomFloorDecayStepIntervalHours": ("resource", "oom_floor_decay_step_interval_hours", _parse_bounded_float(0.0, 8760.0, "oomFloorDecayStepIntervalHours")),
+    "cpuThrottleMaxBumps":   ("resource", "cpu_throttle_max_bumps",  _parse_max_bumps),
+    "oomFloorDecayDays":     ("resource", "oom_floor_decay_days",    _parse_bounded_float(0.0, 3650.0, "oomFloorDecayDays")),
+    "oomFloorDecayStepPercent": ("resource", "oom_floor_decay_step_percent", _parse_bounded_float(1.0, 100.0, "oomFloorDecayStepPercent")),
+    "cpuThrottleThresholdPercent": ("resource", "cpu_throttle_threshold_percent", _parse_bounded_float(0.0, 100.0, "cpuThrottleThresholdPercent")),
+    "cpuThrottleBumpFactor": ("resource", "cpu_throttle_bump_factor", _parse_bounded_float(1.0, 10.0, "cpuThrottleBumpFactor")),
+    "cpuThrottleFloorDecayDays": ("resource", "cpu_throttle_floor_decay_days", _parse_bounded_float(0.0, 3650.0, "cpuThrottleFloorDecayDays")),
     # Sample-quality gate thresholds. Value-bearing (unlike the
     # `healthGateEnabled` marker), so they ride the normal _KEY_SPEC path
     # onto ResourceConfig via `apply`.

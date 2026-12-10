@@ -241,6 +241,63 @@ def _pair(d: dict | None, resource: str) -> str:
     return f"request {_fmt(d.get('request'), resource)}  limit {_fmt(d.get('limit'), resource)}"
 
 
+# The opt-in memory-safety / throttle stages (docs/reference.md "Memory safety" and
+# "Throttle-aware CPU"): each says what it measured and what it decided.
+_SAFETY_STAGES = ("mem_near_miss", "oom_floor_decay", "mem_peak_floor",
+                  "cpu_throttle_bump", "cpu_throttle_decay", "cpu_throttle_floor")
+
+
+def _pct(v: Any) -> str:
+    return "—" if v is None else f"{v * 100:.1f}%"
+
+
+def _safety_line(st: dict, name: str, resource: str) -> str:
+    d = st.get("detail") or {}
+    stage, res = st["stage"], d.get("result")
+    moves = []
+    b, a = st.get("before") or {}, st.get("after") or {}
+    for field in ("request", "limit"):
+        if b.get(field) != a.get(field):
+            moves.append(f"{field} {_fmt(b.get(field), resource)} -> {_fmt(a.get(field), resource)}")
+    moved = ("  " + "; ".join(moves)) if moves else ""
+    if stage == "mem_near_miss":
+        if res == "no_signal":
+            why = "no limit series (kube_pod_container_resource_limits / container_spec_memory_limit_bytes) or no timestamp"
+            return f"      {name} no signal ({why})"
+        return (f"      {name} {res}: peak {_pct(d.get('ratio'))} of the limit over {d.get('window')} "
+                f"(threshold {d.get('threshold_percent'):g}%"
+                + (f", at {d['at']}, limit {_fmt(d.get('limit_bytes'), 'memory')}" if d.get("at") else "") + ")")
+    if stage == "oom_floor_decay" or stage == "cpu_throttle_decay":
+        unit = "memory" if stage == "oom_floor_decay" else "cpu"
+        if d.get("reason") and not res:
+            return f"      {name} not applicable ({d['reason']})"
+        frm, to = d.get("floor_from"), d.get("floor_to")
+        text = f"{res}: floor {_fmt(frm, unit)}" + (f" -> {_fmt(to, unit)}" if res == "stepped" else
+                                                    " -> removed" if res == "removed" else "")
+        age = f", {d['age_days']:g}d of {d['delay_days']:g}d ({d['days']:g}d x backoff {d['backoff']})" \
+            if d.get("age_days") is not None else ""
+        return f"      {name} {text}{age}"
+    if stage == "mem_peak_floor":
+        if d.get("reason"):
+            return f"      {name} not applicable ({d['reason']})"
+        if res == "no_data":
+            return f"      {name} no data for the {d.get('window')} window"
+        cov = f", {d['coverage'] * 100:.0f}% of the window had data" if d.get("coverage") is not None else ""
+        text = (f"{d.get('window')} peak {_fmt(d.get('peak_bytes'), 'memory')} +{d['margin'] * 100:g}% = "
+                f"{_fmt(d.get('bound_bytes'), 'memory')}{cov}")
+        return f"      {name} {'FIRED' if st['fired'] else 'covered'}: {text}{moved}"
+    if stage == "cpu_throttle_bump":
+        if d.get("reason"):
+            return f"      {name} not applicable ({d['reason']})"
+        base = (f"p95 throttled {_pct(d.get('ratio_p95'))} over {d.get('window')} "
+                f"({d.get('samples')} samples, threshold {d.get('threshold_percent'):g}%, "
+                f"running limit {_fmt(d.get('running_limit_m'), 'cpu')})")
+        return f"      {name} {'FIRED' if st['fired'] else res}: {base}{moved}"
+    # cpu_throttle_floor
+    return (f"      {name} {'FIRED' if st['fired'] else 'no change'}: sticky floor "
+            f"{_fmt(d.get('floor_m'), 'cpu')}{moved}")
+
+
 def _stage_line(st: dict, resource: str) -> str:
     name = f"{st['stage']:<21}"
     if not st["evaluated"]:
@@ -261,6 +318,8 @@ def _stage_line(st: dict, resource: str) -> str:
         if st["fired"]:
             return f"      {name} HELD (apply_threshold): {detail.get('reason')}; {_pair(st.get('after'), resource)}"
         return f"      {name} written ({detail.get('reason')})"
+    if st["stage"] in _SAFETY_STAGES:
+        return _safety_line(st, name, resource)
     b, a = st.get("before") or {}, st.get("after") or {}
     if not st["fired"]:
         return f"      {name} no change"

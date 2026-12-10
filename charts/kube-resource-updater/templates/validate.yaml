@@ -323,6 +323,7 @@ syntactically; runtime `Config.validate` rejects them; we mirror here.
     "memRequestWindow" (.Values.config.memRequestWindow | default "")
     "cpuLimitWindow"   (.Values.config.cpuLimitWindow | default "")
     "memLimitWindow"   (.Values.config.memLimitWindow | default "")
+    "memPeakWindow"    (.Values.config.memPeakWindow | default "")
 }}
   {{- if $val }}
     {{- $hasNonzero := regexMatch "[1-9]" $val }}

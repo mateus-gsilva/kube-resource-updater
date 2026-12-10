@@ -10,7 +10,12 @@ that must hold for EVERY world, whichever features are on:
   * growOnly / shrinkOnly / freeze / maxChangePercent respected, the HPA step included;
   * a workload the apply thresholds hold keeps its live requests;
   * identical inputs produce an identical CR on sync 3 as on sync 2 (nothing is
-    rewritten on every run) when no change cap, cooldown or OOM event is in play.
+    rewritten on every run) when no change cap, cooldown or OOM event is in play;
+  * the memory-safety and throttle features (long peak window, near-miss, floor decay,
+    throttle floor), each with random signals: the emitted limit is never below a floor
+    or peak bound the CR records (unless the operator's ceiling or shrinkOnly says
+    otherwise), a near-miss is bumped once, a decaying floor only goes down and never
+    below the bound, and the safety increases are never held by the deadband.
 
 Bounded to a few seconds. A failing seed is printed with its description so it can be
 replayed: `python3 tools/qa_fuzz.py <seed>`.
@@ -35,6 +40,7 @@ from src import hpa as H  # noqa: E402
 import src.writeback_webhook as W  # noqa: E402
 from src.config import Config, CrWritebackConfig, ResourceConfig  # noqa: E402
 from src.health import NOT_HELD  # noqa: E402
+from src import prometheus as _prom  # noqa: E402
 from src.workload import ContainerRecommendation, WorkloadRecommendation  # noqa: E402
 from src.writeback import PromValues, _parse_cpu_m, _parse_memory_bytes  # noqa: E402
 
@@ -86,6 +92,67 @@ def rand_cfg(r):
     rc.hpa_target_deadband = ch([0, 2, 5])
     return cfg
 
+def rand_safety(cfg, nc, seed):
+    """The 0.4.0 knobs and their signals, from a stream of their own so every older seed keeps
+    the world it reproduced: `(cfg, sig)` with `sig = {container: {peak, nm, thr}}`."""
+    r = random.Random(seed * 7919 + 17)
+    rc, ch = cfg.resource, r.choice
+    if r.random() < .4:
+        rc.mem_peak_window = "30d"
+        rc.mem_peak_margin = ch([0.0, 0.1, 0.3])
+    if r.random() < .4:
+        rc.mem_near_miss_percent = ch([92.0, 95.0, 99.0])
+    if r.random() < .3:
+        rc.oom_floor_decay_days = ch([3, 7, 14])
+        rc.oom_floor_decay_step_percent = ch([5.0, 10.0, 50.0])
+    if r.random() < .4:
+        rc.cpu_throttle_threshold_percent = ch([5.0, 10.0, 25.0])
+        rc.cpu_throttle_bump_factor = ch([1.1, 1.25, 2.0])
+    if r.random() < .25:
+        rc.cpu_throttle_floor_decay_days = ch([3, 7])
+    rc.cpu_throttle_max_bumps = ch([1, 3, 3])
+    rc.mem_near_miss_signal = ch(["rss", "working_set"])
+    rc.oom_floor_decay_step_interval_hours = ch([0.0, 24.0])
+    sig = {}
+    for i in range(nc):
+        d = {"peak": None, "nm": _prom.NearMiss("no_signal"), "thr": _prom.Throttle("no_signal")}
+        if r.random() < .7:
+            d["peak"] = _prom.MemPeak(peak_bytes=r.randint(50, 6000) * M, samples=r.randint(1, 700),
+                                      expected=720, window="30d", step="300s")
+        if r.random() < .7:
+            d["nm"] = _prom.NearMiss("ok", ratio=r.uniform(0.8, 1.0), last_ts=int(
+                (datetime(2026, 12, 9, tzinfo=timezone.utc) - timedelta(hours=r.randint(1, 120))).timestamp()),
+                trap_bytes=r.choice([128, 256, 512, 1024]) * M, metric="x")
+        if r.random() < .7:
+            d["thr"] = _prom.Throttle("ok", ratio_p95=r.uniform(0.0, 0.5), samples=r.choice([5, 50, 500, 500]),
+                                      running_limit_m=r.choice([200, 500, 1000, 2000]), metric="x",
+                                      usage_ratio=r.choice([0.3, 0.85, 0.95]))
+        sig[f"c{i}"] = d
+    return sig
+
+
+def _sig_patches(sig):
+    """Stand-ins for the three safety queries, answering from `sig`. The throttle one honours the
+    eligibility rule of the real query: with a sticky floor only steps whose limit was at or above
+    it count, and the running limit never exceeds the floor the sync itself wrote."""
+    sig = sig or {}
+
+    def peak(url, ns, container, target, window):
+        return (sig.get(container) or {}).get("peak")
+
+    def near(url, ns, container, target, window, threshold, signal="rss"):
+        return (sig.get(container) or {}).get("nm") or _prom.NearMiss("no_signal")
+
+    def thr(url, ns, container, target, window, floor_m=0, min_ratio=0.0):
+        t = (sig.get(container) or {}).get("thr") or _prom.Throttle("no_signal")
+        if floor_m and t.running_limit_m and floor_m > t.running_limit_m:
+            return _prom.Throttle("no_signal", running_limit_m=t.running_limit_m)
+        return t
+    return (patch.object(_prom, "query_mem_peak", side_effect=peak),
+            patch.object(_prom, "query_mem_near_miss", side_effect=near),
+            patch.object(_prom, "query_cpu_throttle", side_effect=thr))
+
+
 def rand_world(r, nc):
     conts = []; prom = {}
     for i in range(nc):
@@ -133,7 +200,7 @@ _capture = _Capture()
 _TRIGGERS = (("src", "was changed from"), ("sanity", "not within"), ("composition", "container composition changed"))
 
 
-def run_sync(cfg, conts, prom, state, events, autoscalers, pod_requests, now, failed=()):
+def run_sync(cfg, conts, prom, state, events, autoscalers, pod_requests, now, failed=(), sig=None):
     _capture.messages = []
     rec = WorkloadRecommendation(name="web", namespace="ns", target_kind="Deployment", target_name="web",
                                  containers=copy.deepcopy(conts), annotations={})
@@ -142,10 +209,12 @@ def run_sync(cfg, conts, prom, state, events, autoscalers, pod_requests, now, fa
     def _prom(c, _rec, _url, _rc):
         v = prom[c.container_name]
         return PromValues(**v) if v else None
+    p_peak, p_near, p_thr = _sig_patches(sig)
     with patch("src.writeback_webhook.assess_container", return_value=NOT_HELD), \
          patch("src.writeback_webhook._query_prom_values", side_effect=_prom), \
          patch("src.writeback_webhook._hpa_query_usage", return_value=None), \
          patch("src.writeback_webhook._utcnow", return_value=now), \
+         p_peak, p_near, p_thr, \
          _decisions.capture() as sink:
         W.reset_workload_build_errors()
         entries, _held = W._build_entries(
@@ -220,11 +289,70 @@ def _viol(cfg, conts, entry):
     return out
 
 
-def _viol_vs_live(cfg, entry, live, events):
+def _viol_safety(cfg, entry, sig):
+    """The memory-safety and throttle floors, against what the entry emits.
+
+    Whatever else is in play (thresholds, change cap, cooldown, an autoscaler), the memory limit is
+    not below the long peak bound nor below an `oom-floor` the CR records, and the CPU limit is not
+    below a recorded `throttle-floor`: those are safety increases. Three things legitimately win:
+    the operator's own ceiling (`maxMemoryLimitMi` / `maxCpuLimitM`), `shrinkOnly` (policy beats
+    the signal, as it beats an OOM bump) and a limit policy that does not compute the limit."""
+    out = []
+    rc = cfg.resource
+    if cfg.shrink_only:
+        return out
+    anns = entry.oom_annotations or {}
+    ceil_m = rc.max_memory_limit_mi * M if rc.max_memory_limit_mi else None
+    ceil_c = rc.max_cpu_limit_m or None
+    for c in entry.containers:
+        n = c["name"]
+        lim = c.get("limits") or {}
+        mlim, clim = lim.get("memory"), lim.get("cpu")
+        peak = (sig.get(n) or {}).get("peak")
+        if rc.mem_peak_window and peak and rc.effective_memory_limit_policy == "compute" and mlim:
+            bound = -(-int(peak.peak_bytes * (1.0 + rc.mem_peak_margin)) // M) * M
+            if ceil_m:
+                bound = min(bound, ceil_m)
+            if _parse_memory_bytes(mlim) < bound:
+                out.append(("memory limit below the long peak bound", n, mlim, bound // M))
+        fl = anns.get(W.floor_annotation_key(n))
+        if fl and rc.effective_memory_limit_policy == "compute" and mlim:
+            f = min(_parse_memory_bytes(fl), ceil_m) if ceil_m else _parse_memory_bytes(fl)
+            if _parse_memory_bytes(mlim) < f:
+                out.append(("memory limit below its recorded oom-floor", n, mlim, fl))
+        nb = anns.get(W.annotation_key(W.THROTTLE_BUMPS_PREFIX, n))
+        if nb and int(nb) > rc.cpu_throttle_max_bumps:
+            out.append(("throttle bumps past the cap", n, nb, rc.cpu_throttle_max_bumps))
+        for key in anns:
+            if key.startswith("kube-resource-updater.io/") and len(key.split("/", 1)[1]) > 63:
+                out.append(("annotation key too long", key))
+        tf = anns.get(W.THROTTLE_FLOOR_PREFIX + n)
+        if tf and rc.emit_cpu_limits and rc.effective_cpu_limit_policy == "compute" and clim:
+            f = min(_parse_cpu_m(tf), ceil_c) if ceil_c else _parse_cpu_m(tf)
+            if _parse_cpu_m(clim) < f:
+                out.append(("cpu limit below its recorded throttle-floor", n, clim, tf))
+    return out
+
+
+def _hist_lines(anns):
+    return sum(len(v.splitlines()) for k, v in (anns or {}).items() if k.startswith(W.OOM_BOOST_HISTORY_PREFIX))
+
+
+def _has_floor(anns):
+    return any(k.startswith(W.OOM_FLOOR_PREFIX) for k in (anns or {}))
+
+
+def _viol_vs_live(cfg, entry, live, events, sig=None, bumped=False, floored=frozenset()):
     """growOnly / shrinkOnly / freeze / maxChangePercent against the live CR."""
     out = []
     if events:
         return out          # an OOM bump is exempt (and raises the limit) by design
+    rc0 = cfg.resource
+    # A near-miss is a soft OOM: exempt from the change cap upward, like the kill it stands for.
+    # The long peak floor and the throttle floor hold against the cap on the limit they guard.
+    # (upward only: below, a decrease is always checked)
+    cap_free = {("limits", "memory"): bool(sig and (bumped or rc0.mem_peak_window)),
+                ("limits", "cpu"): bool(sig and rc0.cpu_throttle_threshold_percent)}
     rc = cfg.resource
     parse = {"cpu": _parse_cpu_m, "memory": _parse_memory_bytes}
     pol = {"cpu": rc.effective_cpu_limit_policy, "memory": rc.effective_memory_limit_policy}
@@ -240,6 +368,11 @@ def _viol_vs_live(cfg, entry, live, events):
                 if sec == "limits" and pol[k] != "compute":
                     continue    # the limit policy decides these limits (documented)
                 a, b = parse[k](nv), parse[k](ov)
+                if sec == "requests" and k == "memory" and a > b and c["name"] in floored:
+                    # "OOM safety wins", upward only: the HPA step may raise the memory request of
+                    # a container with a fresh event or a sticky floor past growOnly / shrinkOnly /
+                    # maxChangePercent. It is never lowered past them (checked below for the rest).
+                    continue
                 if cfg.shrink_only and not cfg.grow_only and a > b:
                     out.append(("shrinkOnly violated", c["name"], sec, k, ov, nv))
                 if cfg.grow_only and not cfg.shrink_only and a < b:
@@ -247,7 +380,7 @@ def _viol_vs_live(cfg, entry, live, events):
                 if cfg.shrink_only and cfg.grow_only and a != b:
                     out.append(("freeze violated", c["name"], sec, k, ov, nv))
                 pc = rc.max_change_percent
-                if pc and abs(a - b) > b * pc / 100.0 * 1.02 + (1 if k == "cpu" else M):
+                if pc and not (cap_free.get((sec, k)) and a > b) and abs(a - b) > b * pc / 100.0 * 1.02 + (1 if k == "cpu" else M):
                     out.append(("maxChangePercent violated", c["name"], sec, k, ov, nv, pc))
     return out
 
@@ -262,17 +395,21 @@ def state_from_entry(e, prev_state):
     return W.fetch_oom_state(api, ["ns"])[("ns", e.cr_name)], body
 
 
-def describe(cfg, conts, prom, events, asc):
+def describe(cfg, conts, prom, events, asc, sig=None):
     rc = cfg.resource
     return {"rc": {k: v for k, v in vars(rc).items() if v not in (0, None, "", False, {}, 0.0)},
             "grow_only": cfg.grow_only, "shrink_only": cfg.shrink_only,
             "min_cpu_limit_m": cfg.min_cpu_limit_m, "min_memory_limit_mi": cfg.min_memory_limit_mi,
             "template": {c.container_name: c.template_resources for c in conts}, "prom": prom,
             "events": {k: (v.finished_at, v.trap_limit_bytes // M) for k, v in events.items()},
-            "hpa": asc and (asc.metrics, asc.min_replicas, asc.max_replicas)}
+            "hpa": asc and (asc.metrics, asc.min_replicas, asc.max_replicas),
+            "safety": sig and {k: {"peak": v["peak"] and v["peak"].peak_bytes // M,
+                                   "nm": (v["nm"].status, v["nm"].ratio, v["nm"].trap_bytes),
+                                   "thr": (v["thr"].status, v["thr"].ratio_p95, v["thr"].samples,
+                                           v["thr"].running_limit_m)} for k, v in sig.items()}}
 
 
-def one(seed, nsyncs=3, settle_syncs=6):
+def one(seed, nsyncs=3, settle_syncs=6, safety=True):
     """Run one world with the pipeline's INFO log captured silently (the re-anchor triggers are
     asserted on it), whatever logging configuration the caller had."""
     root = logging.getLogger()
@@ -280,7 +417,7 @@ def one(seed, nsyncs=3, settle_syncs=6):
     logging.disable(logging.NOTSET)
     root.handlers, root.level = [_capture], logging.INFO
     try:
-        return _one(seed, nsyncs, settle_syncs)
+        return _one(seed, nsyncs, settle_syncs, safety)
     finally:
         root.handlers, root.level = saved
         logging.disable(disabled)
@@ -302,11 +439,15 @@ def _bounds_conflict(cfg) -> bool:
     return any(lo and hi and lo > hi for lo, hi in pairs)
 
 
-def _one(seed, nsyncs=3, settle_syncs=6):
-    """Run one world; returns a list of (kind, detail) failures (empty = clean)."""
+def _one(seed, nsyncs=3, settle_syncs=6, safety=True):
+    """Run one world; returns a list of (kind, detail) failures (empty = clean).
+
+    `safety` adds the 0.4.0 knobs and their signals from a stream of their own, so the world
+    every older seed names is the same one with the features switched on (or off, `safety=False`)."""
     r = random.Random(seed)
     cfg = rand_cfg(r)
     conts, prom = rand_world(r, r.choice([1, 1, 2, 3]))
+    sig = rand_safety(cfg, len(conts), seed) if safety else None
     asc = mk_autoscaler(r) if cfg.resource.hpa_mode != "ignore" and r.random() < .8 else None
     lookup = {("ns", "Deployment", "web"): [asc]} if asc else {}
     pod_requests = None
@@ -321,18 +462,20 @@ def _one(seed, nsyncs=3, settle_syncs=6):
                                                       r.choice([128, 256, 512, 1024]) * M)
     t0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
     rc = cfg.resource
-    stable_inputs = not (rc.max_change_percent or rc.cooldown_hours or events)
+    decay_on = bool(rc.oom_floor_decay_days or rc.cpu_throttle_floor_decay_days)
+    stable_inputs = not (rc.max_change_percent or rc.cooldown_hours or events or decay_on)
     # With an autoscaler the sizing is anchored on the running pods' requests, so those worlds
     # run longer and must have settled (two consecutive syncs agree) by the last one.
     nsyncs = settle_syncs if (asc and stable_inputs) else nsyncs
     state, hist, fails = None, [], []
     prev_sps = None
+    nm_hist = None
     k = -1
     while k + 1 < nsyncs:
         k += 1
         now = t0 + timedelta(minutes=10 * k)
         try:
-            entries, records = run_sync(cfg, conts, prom, state, events, lookup, pod_requests, now)
+            entries, records = run_sync(cfg, conts, prom, state, events, lookup, pod_requests, now, sig=sig)
         except Exception:
             return [("exception", traceback.format_exc()[-600:])]
         if W.workload_build_errors():
@@ -365,10 +508,26 @@ def _one(seed, nsyncs=3, settle_syncs=6):
             v_anchor = None
         prev_sps = sps
         v = _viol(cfg, conts, e)
+        if sig:
+            v += _viol_safety(cfg, e, sig)
+            n_hist = sum(len(x.splitlines()) for key, x in (e.oom_annotations or {}).items()
+                         if key.startswith(W.OOM_BOOST_HISTORY_PREFIX))
+            if not events and nm_hist is None:
+                nm_hist = n_hist
+            elif not events and not rc.cooldown_hours and n_hist > nm_hist:
+                # the same near-miss on a later sync is deduplicated: it must not bump again
+                v.append(("near-miss bumped again for the same event", nm_hist, n_hist))
         if v_anchor:
             v.append(v_anchor)
         if state:
-            v += _viol_vs_live(cfg, e, state["containers"], events)
+            # a recorded oom-floor (a near-miss leaves one, like a kill) is exempt from the change
+            # cap upward, with every sync that follows it: the same exemption `events` gives
+            seen_anns = {**state["annotations"], **(e.oom_annotations or {})}
+            v += _viol_vs_live(cfg, e, state["containers"], events, sig,
+                               bumped=_has_floor(e.oom_annotations) or _has_floor(state["annotations"])
+                               or _hist_lines(e.oom_annotations) > _hist_lines(state["annotations"]),
+                               floored={c["name"] for c in e.containers
+                                        if W.annotation_key(W.OOM_FLOOR_PREFIX, c["name"]) in seen_anns})
             # a workload the deadband holds keeps its live requests
             held = {x["container"] for x in records if x["outcome"] == "held" and x["reason"] == "apply_threshold"}
             for c in e.containers:
@@ -404,7 +563,7 @@ def _one(seed, nsyncs=3, settle_syncs=6):
                          for i in range(len(seq)) for j in range(i + 1, len(seq))):
                     fails.append(("not idempotent: the sizing around an autoscaler oscillates", seq, None))
     if fails:
-        fails.append(("world", describe(cfg, conts, prom, events, asc)))
+        fails.append(("world", describe(cfg, conts, prom, events, asc, sig)))
     return fails
 
 
@@ -412,6 +571,13 @@ _CLASSES = (
     ("exception", "no exception"),
     ("isolated workload error", "no workload failed to compute"),
     ("placeholder entry", "no workload fell back to a placeholder"),
+    ("throttle bumps past the cap", "a container never gets more than cpuThrottleMaxBumps throttle bumps in a row"),
+    ("annotation key too long", "every annotation key the sync writes is a valid key"),
+    ("long peak bound", "memPeakWindow: the memory limit is never below the long peak bound"),
+    ("recorded oom-floor", "the memory limit is never below an oom-floor the CR records (near-miss floors included)"),
+    ("recorded throttle-floor", "the CPU limit is never below a throttle-floor the CR records"),
+    ("near-miss bumped again", "the same near-miss is bumped once (deduplicated on later syncs)"),
+    ("floor decay", "a decaying floor only goes down, never below the bound, and converges"),
     ("limit < request", "limit >= request on every container"),
     ("ceiling", "max* ceilings respected (requests; emitted limits)"),
     ("floor", "min* floors respected"),
@@ -573,8 +739,100 @@ def regressions(check) -> None:
                        (316518, "a rounding step is not a cap (no 2-cycle)"),
                        # shrinkOnly bounded two containers below their plan share and nobody took the
                        # remainder: the pod request shrank for ten syncs
-                       (292661, "a bound-limited share is handed to the containers that can take it")):
+                       (292661, "a bound-limited share is handed to the containers that can take it"),
+                       (879621, "the HPA redistribution does not bound an OOM container's memory request")):
+        check(f"[repro seed {seed}] {what}", [f[0] for f in one(seed, safety=False) if f[0] != "world"], [])
+    # worlds that need the 0.4.0 features on
+    for seed, what in ((836065, "the HPA redistribution does not bound an OOM container's memory request (held CR's request moved)"),
+                       (817717, "the HPA settle does not lower a request to a limit an OOM floor alone seeded "
+                                "(growOnly, raiseLimitsIfNeeded, no template limit)"),):
         check(f"[repro seed {seed}] {what}", [f[0] for f in one(seed) if f[0] != "world"], [])
+
+
+DECAY_DAYS = 160
+
+
+def decay_one(seed):
+    """One decaying-floor world: an OOM and a throttle bump on day 0, then DECAY_DAYS daily syncs with no new
+    event and the same signals. Returns failures labelled `floor decay ...`.
+
+    The floors only go down, by at most the step per sync; the emitted limits never fall below the
+    computed value or the long peak bound on the way (a ceiling or a limit policy aside, which this world
+    leaves out); the sequence of CRs ends at a fixed point (no oscillation: nothing moves for the
+    last syncs); and a floor that has gone is not written back."""
+    r = random.Random(seed * 104729 + 3)
+    cfg = base_cfg()
+    rc = cfg.resource
+    rc.oom_floor_decay_days = r.choice([2, 3, 7])
+    rc.oom_floor_decay_step_percent = r.choice([5.0, 10.0, 50.0])
+    rc.oom_bump_factor = r.choice([1.25, 1.5, 2.0])
+    rc.memory_limit_multiplier = r.choice([1.0, 1.5, 3.0])
+    if r.random() < .6:
+        rc.cpu_throttle_threshold_percent, rc.cpu_throttle_bump_factor = 10.0, r.choice([1.25, 2.0])
+        rc.cpu_throttle_floor_decay_days = r.choice([2, 3, 7])
+    if r.random() < .5:
+        rc.mem_peak_window, rc.mem_peak_margin = "30d", r.choice([0.0, 0.1])
+    cfg.grow_only = r.random() < .15
+    cpu_req, mem_req = r.randint(20, 800), r.randint(30, 800) * M
+    cont = ContainerRecommendation(container_name="c0", template_resources={})
+    prom = {"c0": dict(cpu_request_m=cpu_req, memory_request_bytes=mem_req, cpu_limit_m=cpu_req * 3,
+                       memory_limit_bytes=int(mem_req * 1.5), observed_cpu_m=cpu_req, observed_memory_bytes=mem_req)}
+    sig = {"c0": {"peak": (_prom.MemPeak(r.randint(20, 1500) * M, 100, 100, "30d", "300s")
+                           if r.random() < .6 else None),
+                  "nm": _prom.NearMiss("no_signal"),
+                  "thr": _prom.Throttle("ok", ratio_p95=0.4, samples=500, running_limit_m=r.choice([500, 1000, 2000]),
+                                        usage_ratio=0.95)}}
+    t0 = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    ev = {"c0": W.OomEvent("ns", "web", "c0", t0.strftime("%Y-%m-%dT%H:%M:%SZ"), r.choice([128, 256, 512, 1024]) * M)}
+    state, mem_lims, cpu_lims, floors, tfloors, entries = None, [], [], [], [], []
+    root = logging.getLogger()
+    saved = (root.handlers[:], root.level)
+    root.handlers, root.level = [_capture], logging.INFO
+    try:
+        for day in range(DECAY_DAYS):
+            now = t0 + timedelta(days=day)
+            try:
+                es, _recs = run_sync(cfg, [cont], prom, state, ev if day == 0 else {}, {}, None, now, sig=sig)
+            except Exception:
+                return [("floor decay: exception", seed, traceback.format_exc()[-400:])]
+            if not es or not es[0].containers:
+                return [("floor decay: no entry", seed, day)]
+            e = es[0]
+            lim = e.containers[0].get("limits") or {}
+            mem_lims.append(_parse_memory_bytes(lim.get("memory", "0")))
+            cpu_lims.append(_parse_cpu_m(lim.get("cpu", "0m")))
+            floors.append(W.parse_oom_floors_from_annotations(e.oom_annotations).get("c0"))
+            tfloors.append(W.parse_throttle_floors_from_annotations(e.oom_annotations).get("c0"))
+            entries.append(norm(e))
+            with patch("src.writeback_webhook._utcnow", return_value=now):
+                state, _body = state_from_entry(e, state)
+            if day == 0:
+                # the bump cured the throttling: from here on the same container reads calm
+                t = sig["c0"]["thr"]
+                sig["c0"]["thr"] = _prom.Throttle("ok", ratio_p95=0.0, samples=t.samples,
+                                                  running_limit_m=t.running_limit_m, metric="x",
+                                                  usage_ratio=0.5)
+    finally:
+        root.handlers, root.level = saved
+    fails = []
+    step = rc.oom_floor_decay_step_percent / 100.0
+    for name, seq, unit in (("oom-floor", floors, M), ("throttle-floor", tfloors, 1)):
+        for a, b in zip(seq[1:], seq[2:]):   # day 0 is the bump; the decay starts after it
+            if a is None:
+                if b is not None:
+                    fails.append((f"floor decay: the {name} came back without an event", seed, a, b))
+                    break
+            elif b is not None and (b > a or (not cfg.grow_only and b < int(a * (1 - step)) - unit)):
+                fails.append((f"floor decay: the {name} moved {a} -> {b}, more than a step down or up", seed))
+                break
+    # the emitted limits never go below the value they converge to without the floor, and never up
+    if not cfg.grow_only:
+        for name, seq in (("memory", mem_lims[1:]), ("cpu", cpu_lims[1:])):
+            if any(b > a for a, b in zip(seq, seq[1:])):
+                fails.append((f"floor decay: the {name} limit went up with no new event", seed, seq[:12]))
+    if entries[-1] != entries[-2] or entries[-2] != entries[-3]:
+        fails.append((f"floor decay: no fixed point after {DECAY_DAYS} days", seed, floors[-3:], tfloors[-3:]))
+    return fails
 
 
 def run(seeds: int = SEEDS) -> int:
@@ -593,6 +851,9 @@ def run(seeds: int = SEEDS) -> int:
                         bad[_classify(v[0])].append((seed, v))
                 else:
                     bad[_classify(f[0])].append((seed, f[1:]))
+        for seed in range(seeds // 10):
+            for f in decay_one(seed):
+                bad["floor decay"].append((seed, f[1:]))
     finally:
         root.handlers, root.level = saved
     failures = 0

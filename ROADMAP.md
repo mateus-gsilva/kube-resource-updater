@@ -17,7 +17,7 @@ None open.
 | | Item |
 |---|---|
 | 🟢 | **GitHub assignees.** The `GitHubProvider` accepts `mr.assignees` but does not yet apply them (needs a PATCH to the Issues API); reviewer requests work. GitLab applies assignees, reviewers, and labels. TODO in `src/git_provider.py`. |
-| 🔴 | **Integration test suite.** The offline QA suite (~3,300 asserts) is comprehensive at the unit/render layer, but cluster-based integration tests (real apiserver + webhook + kubelet sequencing, failure injection, scale, upgrade path) are not yet automated. |
+| 🔴 | **Integration test suite.** The offline QA suite (~3,550 asserts) is comprehensive at the unit/render layer, but cluster-based integration tests (real apiserver + webhook + kubelet sequencing, failure injection, scale, upgrade path) are not yet automated. |
 
 ## Planned features
 
@@ -25,7 +25,8 @@ None open.
 
 | | Item |
 |---|---|
-| 🔴 | **CPU-throttle-aware bump (mirrors OOM-aware)** — driven by `container_cpu_cfs_throttled_seconds_total / container_cpu_cfs_periods_total`. Bump path `new_limit = current_limit × cpuBumpFactor` (default 1.25), per-container sticky floors and history annotations mirroring the OOM design. Open design questions: continuous-signal trap semantics (OOM is binary, throttling isn't), false positives on bursty batch workloads, latency expectations, interaction with the multiplier-based limit. |
+| 🟡 | **Floor decay and throttle bumps under a kept-limit policy** — `oomFloorDecayDays` does not run, and `cpuThrottleThresholdPercent` reports not applicable, while a limit is the pod's own (`keepLimits` / `raiseLimitsIfNeeded`, `emitCpuLimits: false`): there the floor *is* the limit and its request follows it. A throttled container with a kept limit could be surfaced in the decision record or an alert instead of ignored. |
+| 🟡 | **Per-replica view of the throttle and near-miss signals** — both take the largest value across the workload's pods, so one unhealthy replica can raise the limit for all of them. An option to use a quantile across replicas would trade that for a slower reaction. |
 | 🟡 | **Limit policy for other resources** — `limitPolicy` manages `cpu` and `memory` limits only; other keys in a template's `limits` (e.g. `ephemeral-storage`) are dropped whenever a CR emits any limit, because the webhook replaces the whole `limits` sub-tree. A per-key merge in the webhook would let a kept limit stay un-pinned. |
 
 ### Write-back modes

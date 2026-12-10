@@ -331,6 +331,48 @@ class ResourceConfig:
     # immediate CPU throttle and readiness failure on restart.
     # Configurable via env COLD_START_CPU_FLOOR_M or ConfigMap coldStartCpuFloorM.
     cold_start_cpu_floor_m: int = 10
+    # ── Memory safety (all off by default; see docs/reference.md "Memory safety") ──
+    # Long peak window. "" = off. With e.g. "30d" the emitted memory LIMIT is never
+    # below max_over_time(working_set[window]) x (1 + mem_peak_margin), so a peak that
+    # left the 7d limit window (a monthly job) cannot be shrunk away. The request is
+    # not touched. Uses whatever history exists when the window is longer than the
+    # retention; never fails the sync.
+    mem_peak_window: str = ""
+    mem_peak_margin: float = 0.10
+    # Near-miss: a working set that reached this percent of the memory limit the pods
+    # ran with, inside the memory request window, counts as a soft OOM and takes the
+    # OOM bump path (same factor, same sticky floor, history entry tagged `near-miss`).
+    # 0 = off. Fractions are percent (95 = 95%).
+    mem_near_miss_percent: float = 0.0
+    # What the near-miss ratio is measured on: `rss` (default; page cache is reclaimable and
+    # never OOMs, a cache-heavy working set would otherwise ratchet the floor) or `working_set`.
+    mem_near_miss_signal: str = "rss"
+    # Floor decay (opt-in). After this many days without an OOM / near-miss the sticky
+    # `oom-floor` may step down by `oom_floor_decay_step_percent` per sync, never below
+    # the long peak bound or the computed recommendation. A new event doubles the
+    # delay (`oom-decay-backoff`), capped at 8x. 0 = never decay.
+    oom_floor_decay_days: float = 0.0
+    oom_floor_decay_step_percent: float = 10.0
+    # Once the decay delay has passed, a floor steps down at most once per this many hours
+    # (measured from the `oom-floor-decayed-at` stamp), however often the sync runs. 0 = every sync.
+    oom_floor_decay_step_interval_hours: float = 24.0
+    # ── Throttle-aware CPU (off by default) ──
+    # p95 of throttled_periods / periods over the CPU limit window above this percent
+    # raises the CPU limit by `cpu_throttle_bump_factor` from the limit the pods run
+    # with, as a sticky `throttle-floor`. 0 = off.
+    cpu_throttle_threshold_percent: float = 0.0
+    cpu_throttle_bump_factor: float = 1.25
+    # Bumps in a row, without the throttling clearing, before the sync stops raising the CPU limit
+    # and flags the container `throttle-investigation-required` (a limit that does not cure the
+    # throttling is not the problem).
+    cpu_throttle_max_bumps: int = 3
+    # Days without a throttle bump before the throttle floor may decay (same step
+    # percent as the OOM floor). 0 = never decay.
+    cpu_throttle_floor_decay_days: float = 0.0
+    # Time budget (seconds) of the whole safety-query phase of a sync: the long peak, near-miss and
+    # throttle queries. When it runs out the remaining containers get no signal (one warning), and
+    # the sync carries on. 0 = no budget. Global only.
+    safety_query_budget_seconds: int = 600
     # Sample-quality gates (see src/health.py). When a workload's pods were
     # crash-looping during the sample window, or the percentile is backed by
     # too few points, the recommendation is NOT recomputed and the values
@@ -506,6 +548,18 @@ class ResourceConfig:
             ),
             oom_floor_enabled=_bool(
                 os.environ.get("OOM_FLOOR_ENABLED", "true"), default=True),
+            mem_peak_window=str(d.get("memPeakWindow") or "").strip(),
+            mem_peak_margin=_float_or(d.get("memPeakMargin"), 0.10),
+            mem_near_miss_percent=float(d.get("memNearMissPercent", 0) or 0),
+            mem_near_miss_signal=str(d.get("memNearMissSignal") or "rss").strip(),
+            oom_floor_decay_days=float(d.get("oomFloorDecayDays", 0) or 0),
+            oom_floor_decay_step_percent=_float_or(d.get("oomFloorDecayStepPercent"), 10.0),
+            oom_floor_decay_step_interval_hours=_float_or(d.get("oomFloorDecayStepIntervalHours"), 24.0),
+            cpu_throttle_threshold_percent=float(d.get("cpuThrottleThresholdPercent", 0) or 0),
+            cpu_throttle_bump_factor=_float_or(d.get("cpuThrottleBumpFactor"), 1.25),
+            cpu_throttle_max_bumps=int(float(d.get("cpuThrottleMaxBumps") or 3)),
+            cpu_throttle_floor_decay_days=float(d.get("cpuThrottleFloorDecayDays", 0) or 0),
+            safety_query_budget_seconds=int(float(_float_or(d.get("safetyQueryBudgetSeconds"), 600))),
             cold_start_cpu_floor_m=_int_bound(d.get("coldStartCpuFloorM", 10), default=10, field="coldStartCpuFloorM"),
             health_gate_enabled=_bool(d.get("healthGateEnabled", True), default=True),
             max_restarts_in_window=_int_bound(
@@ -577,6 +631,19 @@ class ResourceConfig:
                 1.0,
             ),
             oom_floor_enabled=os.environ.get("OOM_FLOOR_ENABLED", "true").lower() in ("1", "true", "yes"),
+            mem_peak_window=os.environ.get("MEM_PEAK_WINDOW", "").strip(),
+            mem_peak_margin=_float_or(os.environ.get("MEM_PEAK_MARGIN") or None, 0.10),
+            mem_near_miss_percent=float(os.environ.get("MEM_NEAR_MISS_PERCENT", "0") or 0),
+            mem_near_miss_signal=(os.environ.get("MEM_NEAR_MISS_SIGNAL") or "rss").strip(),
+            oom_floor_decay_days=float(os.environ.get("OOM_FLOOR_DECAY_DAYS", "0") or 0),
+            oom_floor_decay_step_percent=_float_or(os.environ.get("OOM_FLOOR_DECAY_STEP_PERCENT") or None, 10.0),
+            oom_floor_decay_step_interval_hours=_float_or(
+                os.environ.get("OOM_FLOOR_DECAY_STEP_INTERVAL_HOURS") or None, 24.0),
+            cpu_throttle_threshold_percent=float(os.environ.get("CPU_THROTTLE_THRESHOLD_PERCENT", "0") or 0),
+            cpu_throttle_bump_factor=_float_or(os.environ.get("CPU_THROTTLE_BUMP_FACTOR") or None, 1.25),
+            cpu_throttle_max_bumps=int(float(os.environ.get("CPU_THROTTLE_MAX_BUMPS") or 3)),
+            cpu_throttle_floor_decay_days=float(os.environ.get("CPU_THROTTLE_FLOOR_DECAY_DAYS", "0") or 0),
+            safety_query_budget_seconds=int(float(os.environ.get("SAFETY_QUERY_BUDGET_SECONDS") or 600)),
             cold_start_cpu_floor_m=int(os.environ.get("COLD_START_CPU_FLOOR_M", "10")),
             health_gate_enabled=os.environ.get("HEALTH_GATE_ENABLED", "true").lower() in ("1", "true", "yes"),
             max_restarts_in_window=int(os.environ.get("MAX_RESTARTS_IN_WINDOW", "3")),
@@ -1017,6 +1084,51 @@ class Config:
                 f"use 0 to disable the cooldown"
             )
 
+        # Memory safety / throttle-aware CPU knobs. Each is off at its default (0 / "").
+        for attr, label, low, high in [
+            ("mem_peak_margin",               "config.memPeakMargin",               0.0, 5.0),
+            ("mem_near_miss_percent",         "config.memNearMissPercent",          0.0, 100.0),
+            ("oom_floor_decay_days",          "config.oomFloorDecayDays",           0.0, 3650.0),
+            ("oom_floor_decay_step_percent",  "config.oomFloorDecayStepPercent",    0.0, 100.0),
+            ("cpu_throttle_threshold_percent", "config.cpuThrottleThresholdPercent", 0.0, 100.0),
+            ("cpu_throttle_bump_factor",      "config.cpuThrottleBumpFactor",       1.0, 10.0),
+            ("cpu_throttle_floor_decay_days", "config.cpuThrottleFloorDecayDays",   0.0, 3650.0),
+            ("oom_floor_decay_step_interval_hours", "config.oomFloorDecayStepIntervalHours", 0.0, 8760.0),
+            ("cpu_throttle_max_bumps",        "config.cpuThrottleMaxBumps",         1, 20),
+            ("safety_query_budget_seconds",   "config.safetyQueryBudgetSeconds",    0, 86400),
+        ]:
+            val = getattr(rc, attr)
+            if not (low <= val <= high):
+                errors.append(
+                    f"{label} = {val} is out of expected range [{low}, {high}]")
+        if (rc.oom_floor_decay_days or rc.cpu_throttle_floor_decay_days) \
+                and rc.oom_floor_decay_step_percent <= 0:
+            errors.append(
+                "config.oomFloorDecayStepPercent must be above 0 while a floor decay is enabled "
+                "(a step of 0 would never lower the floor); set oomFloorDecayDays / "
+                "cpuThrottleFloorDecayDays to 0 to disable the decay")
+        if rc.mem_near_miss_signal not in ("rss", "working_set"):
+            errors.append(
+                f"config.memNearMissSignal = {rc.mem_near_miss_signal!r} is not valid. "
+                "Allowed values: rss, working_set.")
+        if rc.mem_near_miss_percent > 0 and not rc.max_memory_limit_mi:
+            _log.warning(
+                "[config] config.memNearMissPercent is set and maxMemoryLimitMi is 0 (unbounded): "
+                "every near-miss raises the memory limit by oomBumpFactor with nothing above it. "
+                "Set maxMemoryLimitMi to the most a container may be given.")
+        if rc.cpu_throttle_threshold_percent > 0 and not rc.max_cpu_limit_m:
+            _log.warning(
+                "[config] config.cpuThrottleThresholdPercent is set and maxCpuLimitM is 0 (unbounded): "
+                "a CPU limit raised for throttling has nothing above it but cpuThrottleMaxBumps. "
+                "Set maxCpuLimitM to the most a container may be given.")
+        if 0 < rc.mem_near_miss_percent <= 100.0 / (1.0 + rc.effective_mem_limit_margin) + 0.05:
+            _log.warning(
+                "[config] config.memNearMissPercent = %g is not above 100/(1+memLimitMargin) = %.1f%%: "
+                "a limit this tool sized itself sits at that share of the window peak, so every "
+                "workload would count as a near-miss and take the OOM bump once. Use a value above it "
+                "(for example 95 with the default 10%% margin).",
+                rc.mem_near_miss_percent, 100.0 / (1.0 + rc.effective_mem_limit_margin))
+
         # nan / inf pass every `<` / `>` check above and below; a nan
         # threshold or cap would hold or unbound workloads forever.
         for f in fields(rc):
@@ -1096,6 +1208,7 @@ class Config:
             ("mem_request_window", "config.memRequestWindow"),
             ("cpu_limit_window",   "config.cpuLimitWindow"),
             ("mem_limit_window",   "config.memLimitWindow"),
+            ("mem_peak_window",    "config.memPeakWindow"),
         ]:
             val = getattr(rc, attr)
             if val and not prom_duration_re.match(val):

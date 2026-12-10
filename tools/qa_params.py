@@ -157,6 +157,8 @@ Run:
 #   section_multi_release_docs                     docs — two releases in one cluster, owner-label upgrade note
 #   section_owner_identity_hardening               owner identity — unknown, renamed, adopted; label-only stamping
 #   section_rollout_marker_union                   autoRollout — marker is a per-CR generation map
+#   section_memory_safety_and_throttle             0.4.0 memory safety (peak window, near-miss, floor decay) + throttle-aware CPU
+#   section_safety_review_fixes                    0.4.0 review fixes: keys, throttle cap, near-miss, decay, reset, cost
 #   section_pipeline_fuzz                          Seeded pipeline fuzz + regressions (tools/qa_fuzz.py — bridged)
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
@@ -14880,7 +14882,7 @@ def section_release_docs_consistency() -> None:
     m = re.search(r"^## Install from Git\n(.*?)(?=^## )", readme, re.S | re.M)
     sec = m.group(1) if m else ""
     tags = set(re.findall(r"v\d+\.\d+\.\d+", sec))
-    _check("[tag] every example pins the same tag, v0.3.2 (0.2.0 has no includeNamespaces)", tags, {"v0.3.2"})
+    _check("[tag] every example pins the same tag, v0.4.0 (0.2.0 has no includeNamespaces)", tags, {"v0.4.0"})
     _check("[tag] the section says the keys need >= 0.3.0", ">= 0.3.0" in sec, True)
 
     cl = open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8").read()
@@ -20624,6 +20626,1191 @@ def section_hpa_chart() -> None:
     _check("[validate] every documented mode renders", rc, 0)
 
 
+def _safety_kit(container="app"):
+    """Harness shared by the 0.4.0 safety sections: a one-container workload whose Prometheus
+    values and safety signals are stubbed. `build(cfg, state=, events=, peak=, nm=, thr=, now=, ...)`
+    returns `(entry, annotations, decision records, spies)`; `nxt(entry, annotations)` is the live-CR
+    state the next sync reads back."""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from src import decisions as _dec
+    from src import prometheus as _P
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback import PromValues
+    import src.writeback_webhook as _W
+
+    M = 1 << 20
+    T0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+
+    # ── pipeline harness ────────────────────────────────────────────────────
+    def prom_values(mem_lim=400, cpu_lim=800, cpu_req=200, mem_req=200):
+        return PromValues(cpu_request_m=cpu_req, memory_request_bytes=mem_req * M,
+                          cpu_limit_m=cpu_lim, memory_limit_bytes=mem_lim * M,
+                          raw={"memory_limit": mem_lim * M, "cpu_limit": cpu_lim})
+
+    def mk_cfg(**kw):
+        cfg = _base_config()
+        cfg.prometheus_url = "http://prom:9090"
+        for k, v in kw.items():
+            if k in ("grow_only", "shrink_only"):
+                setattr(cfg, k, v)
+            else:
+                setattr(cfg.resource, k, v)
+        return cfg
+
+    NO_NM = _P.NearMiss("no_signal")
+    NO_THR = _P.Throttle("no_signal")
+
+    def build(cfg, *, state=None, events=None, peak=None, nm=NO_NM, thr=NO_THR, now=T0,
+              pv=None, template=None, reset=False, floor_enabled=True, eligible=True, hpa_step=None,
+              container=container):
+        rec = _WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                    containers=[_CRec(container_name=container, template_resources=template or {})])
+        spies = {"peak": MagicMock(return_value=peak), "nm": MagicMock(return_value=nm),
+                 "thr": MagicMock(return_value=thr)}
+        with _no_health_gate(), \
+                patch("src.writeback_webhook._query_prom_values", return_value=pv or prom_values()), \
+                patch("src.writeback_webhook._utcnow", return_value=now), \
+                patch.object(_P, "query_mem_peak", spies["peak"]), \
+                patch.object(_P, "query_mem_near_miss", spies["nm"]), \
+                patch.object(_P, "query_cpu_throttle", spies["thr"]), \
+                _dec.capture() as sink:
+            payload, anns, _held = _W._build_containers_payload(
+                rec, cfg, oom_state=state, oom_events=events or {}, oom_eligible=eligible,
+                oom_floor_enabled=floor_enabled, oom_floor_reset=reset, health_gate_enabled=False,
+                hpa_step=hpa_step)
+        return payload[0] if payload else {}, anns, list(sink), spies
+
+    def nxt(entry, anns, live_anns=None, created=None):
+        """The live-CR state the next sync reads back: the real `fetch_oom_state` over a CR that
+        carries the entry's annotations and values (`created` = its creationTimestamp)."""
+        merged = {**(live_anns or {}), **anns}
+        item = {"metadata": {"name": "api", "annotations": merged, "labels": {},
+                             **({"creationTimestamp": created} if created else {})},
+                "spec": {"containers": [{k: dict(v) if isinstance(v, dict) else v
+                                         for k, v in entry.items() if k in ("name", "requests", "limits")}]}}
+        api = MagicMock()
+        api.list_namespaced_custom_object.return_value = {"items": [item]}
+        return _W.fetch_oom_state(api, ["ns"])[("ns", "api")]
+
+    def stage(records, name, resource="memory"):
+        r = next(x for x in records if x["resource"] == resource)
+        return next(s for s in r["stages"] if s["stage"] == name)
+
+    def ml(entry):
+        return (entry.get("limits") or {}).get("memory")
+
+    def cl(entry):
+        return (entry.get("limits") or {}).get("cpu")
+
+    return SimpleNamespace(M=M, T0=T0, prom_values=prom_values, mk_cfg=mk_cfg, NO_NM=NO_NM, NO_THR=NO_THR,
+                           build=build, nxt=nxt, stage=stage, ml=ml, cl=cl, W=_W, P=_P)
+
+
+def _metrics_catalog_labels(name: str):
+    from src import metrics as _m
+    return tuple(_m.SPECS[name].labels) if name in _m.SPECS else None
+
+
+def section_memory_safety_and_throttle() -> None:
+    """0.4.0: long memory peak window, near-miss, sticky-floor decay, throttle-aware CPU.
+
+    Fail-first: every assert below needs the new config keys, query helpers, annotations
+    and stages. Covers the knobs (config / env / annotation), the PromQL shapes, each
+    pipeline stage, the hold and deadband semantics (safety increases are never held),
+    the unified clamp order, the decision records, explain and the metrics vocabulary.
+    """
+    _section("memory safety (long peak, near-miss, floor decay) and throttle-aware CPU")
+
+    from datetime import datetime, timedelta, timezone
+    from src import decisions as _dec
+    from src import prometheus as _P
+    from src import runstats as _rs
+    from src.explain import render as _render
+    from src.overrides import KNOWN_KEYS
+    from src.workload import WorkloadRecommendation as _WRec
+    from src.writeback import _parse_memory_bytes
+    import src.writeback_webhook as _W
+
+    M = 1 << 20
+    P = "kube-resource-updater."
+    T0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+
+    def rfc(dt):
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # ── knobs: defaults, config, env, annotation, validation ────────────────
+    rc0 = ResourceConfig()
+    _check("[default] every new knob is off / inert", (
+        rc0.mem_peak_window, rc0.mem_peak_margin, rc0.mem_near_miss_percent, rc0.oom_floor_decay_days,
+        rc0.oom_floor_decay_step_percent, rc0.cpu_throttle_threshold_percent,
+        rc0.cpu_throttle_bump_factor, rc0.cpu_throttle_floor_decay_days),
+        ("", 0.10, 0.0, 0.0, 10.0, 0.0, 1.25, 0.0))
+    d = ResourceConfig.from_dict({
+        "memPeakWindow": "30d", "memPeakMargin": "0.2", "memNearMissPercent": "95",
+        "oomFloorDecayDays": "14", "oomFloorDecayStepPercent": "5",
+        "cpuThrottleThresholdPercent": "10", "cpuThrottleBumpFactor": "1.5",
+        "cpuThrottleFloorDecayDays": "7"})
+    _check("[config] ConfigMap keys parsed", (
+        d.mem_peak_window, d.mem_peak_margin, d.mem_near_miss_percent, d.oom_floor_decay_days,
+        d.oom_floor_decay_step_percent, d.cpu_throttle_threshold_percent,
+        d.cpu_throttle_bump_factor, d.cpu_throttle_floor_decay_days),
+        ("30d", 0.2, 95.0, 14.0, 5.0, 10.0, 1.5, 7.0))
+    env = {"MEM_PEAK_WINDOW": "30d", "MEM_PEAK_MARGIN": "0.2", "MEM_NEAR_MISS_PERCENT": "95",
+           "OOM_FLOOR_DECAY_DAYS": "14", "OOM_FLOOR_DECAY_STEP_PERCENT": "5",
+           "CPU_THROTTLE_THRESHOLD_PERCENT": "10", "CPU_THROTTLE_BUMP_FACTOR": "1.5",
+           "CPU_THROTTLE_FLOOR_DECAY_DAYS": "7"}
+    with patch.dict(os.environ, env):
+        e = ResourceConfig.from_env()
+    _check("[env] the same keys from environment variables", (
+        e.mem_peak_window, e.mem_peak_margin, e.mem_near_miss_percent, e.oom_floor_decay_days,
+        e.oom_floor_decay_step_percent, e.cpu_throttle_threshold_percent,
+        e.cpu_throttle_bump_factor, e.cpu_throttle_floor_decay_days),
+        ("30d", 0.2, 95.0, 14.0, 5.0, 10.0, 1.5, 7.0))
+    _check("[annotation] every key is a known per-namespace / per-workload override", sorted(
+        k for k in ("memPeakWindow", "memPeakMargin", "memNearMissPercent", "oomFloorDecayDays",
+                    "oomFloorDecayStepPercent", "cpuThrottleThresholdPercent", "cpuThrottleBumpFactor",
+                    "cpuThrottleFloorDecayDays") if k not in KNOWN_KEYS), [])
+    eff = resolve_for_workload(
+        _base_config(),
+        {P + "memPeakWindow": "30d", P + "memNearMissPercent": "90", P + "cpuThrottleBumpFactor": "2"},
+        {P + "memNearMissPercent": "97", P + "oomFloorDecayDays": "21", P + "memPeakMargin": "0.3"}).resource
+    _check("[annotation] workload beats namespace beats helm", (
+        eff.mem_peak_window, eff.mem_near_miss_percent, eff.cpu_throttle_bump_factor,
+        eff.oom_floor_decay_days, eff.mem_peak_margin), ("30d", 97.0, 2.0, 21.0, 0.3))
+    bad = resolve_for_workload(
+        _base_config(), {}, {P + "memNearMissPercent": "150", P + "memPeakWindow": "0d",
+                             P + "cpuThrottleBumpFactor": "0.5", P + "oomFloorDecayStepPercent": "0"}).resource
+    _check("[annotation] malformed / out-of-range values fall through to the inherited value", (
+        bad.mem_near_miss_percent, bad.mem_peak_window, bad.cpu_throttle_bump_factor,
+        bad.oom_floor_decay_step_percent), (0.0, "", 1.25, 10.0))
+    for attr, val in (("mem_peak_window", "0d"), ("mem_peak_window", "30 days"), ("mem_peak_margin", -1.0),
+                      ("mem_near_miss_percent", 101.0), ("oom_floor_decay_days", -1.0),
+                      ("cpu_throttle_threshold_percent", 120.0), ("cpu_throttle_bump_factor", 0.9)):
+        cfg_bad = _base_config()
+        setattr(cfg_bad.resource, attr, val)
+        try:
+            cfg_bad.validate()
+            rejected = False
+        except SystemExit:
+            rejected = True
+        _check(f"[validate] {attr} = {val!r} rejected at startup", rejected, True)
+    cfg_step = _base_config()
+    cfg_step.resource.oom_floor_decay_days = 7
+    cfg_step.resource.oom_floor_decay_step_percent = 0
+    try:
+        cfg_step.validate()
+        rejected = False
+    except SystemExit:
+        rejected = True
+    _check("[validate] a decay with a 0% step is rejected (it could never lower the floor)", rejected, True)
+    cfg_ok = _base_config()
+    cfg_ok.resource.mem_near_miss_percent = 90
+    with patch("src.config._log") as _lg:
+        try:
+            cfg_ok.validate()
+        except SystemExit:
+            pass
+    _check("[validate] a near-miss threshold at or under 100/(1+memLimitMargin) warns",
+           any("memNearMissPercent" in str(c) for c in _lg.warning.call_args_list), True)
+
+    # ── PromQL shapes ───────────────────────────────────────────────────────
+    def run_queries(responses, fn, scrape="15s"):
+        calls = []
+
+        def fake(url, query, kind, ns, container):
+            calls.append((kind, query))
+            return responses.get(kind, [])
+        _P.reset_safety_cache()
+        with patch.object(_P, "_instant_query", side_effect=fake), \
+                patch.object(_P, "detect_scrape_interval", return_value=scrape):
+            out = fn()
+        return out, calls
+
+    def vec(v):
+        return [{"metric": {}, "value": [0, str(v)]}]
+
+    _check("[window] w and y units read", (_P.window_seconds("30d"), _P.window_seconds("2w"),
+                                           _P.window_seconds("1h30m"), _P.window_seconds("junk")),
+           (30 * 86400, 14 * 86400, 5400, 0))
+    mp, calls = run_queries({"mem_peak": vec(1000 * M), "mem_peak_samples": vec(6480)},
+                            lambda: _P.query_mem_peak("http://p", "acme", "app", "api", "30d"))
+    _check("[mem-peak] one max_over_time subquery per container at scrape x 20 (15s -> 300s)",
+           calls[0], ("mem_peak", 'max_over_time(max by(namespace, container)(container_memory_working_set_bytes'
+                      '{namespace="acme",container="app",pod=~"api-.*"})[30d:300s])'))
+    _check("[mem-peak] peak, coverage (samples over the window's steps) and step",
+           (mp.peak_bytes, mp.coverage, mp.step), (1000 * M, 0.75, "300s"))
+    mp, _c = run_queries({"mem_peak": vec(1000 * M)},
+                         lambda: _P.query_mem_peak("http://p", "acme", "app", "api", "30d"))
+    _check("[mem-peak] a failed coverage query still returns the peak (use what exists)",
+           (mp.peak_bytes, mp.coverage), (1000 * M, None))
+    mp, _c = run_queries({}, lambda: _P.query_mem_peak("http://p", "acme", "app", "api", "30d"))
+    _check("[mem-peak] no data is None, never an exception", mp, None)
+    with patch.object(_P, "_instant_query", side_effect=RuntimeError("boom")), \
+            patch.object(_P, "detect_scrape_interval", return_value="15s"):
+        _P.reset_safety_cache()
+        _check("[mem-peak] a query error is None, never an exception",
+               _P.query_mem_peak("http://p", "acme", "app", "api", "30d"), None)
+    _check("[mem-peak] step is clamped to 1m..15m",
+           [(lambda: run_queries({}, lambda: _P.peak_step("http://p"), scrape=s)[0])() for s in ("5s", "120s")],
+           ["100s", "900s"])
+
+    nm, calls = run_queries(
+        {"mem_near_miss": vec(0.97), "mem_near_miss_time": vec(1_765_000_000), "mem_near_miss_limit": vec(400 * M)},
+        lambda: _P.query_mem_near_miss("http://p", "acme", "app", "api", "8d", 0.95))
+    _check("[near-miss] ratio, time of the last step at or above the threshold, limit in force then",
+           (nm.status, nm.ratio, nm.last_ts, nm.trap_bytes, nm.metric),
+           ("ok", 0.97, 1_765_000_000, 400 * M, "kube_pod_container_resource_limits"))
+    q_ratio = calls[0][1]
+    _check("[near-miss] ratio is working set over the limit AT THAT STEP, per pod, from kube-state-metrics",
+           ("container_memory_rss" in q_ratio, "kube_pod_container_resource_limits" in q_ratio,
+            'resource="memory"' in q_ratio, "on(namespace, pod, container)" in q_ratio, "> 0" in q_ratio,
+            "[8d:60s]" in q_ratio), (True,) * 6)
+    _check("[near-miss] the time query keeps the steps at or above the threshold",
+           ("timestamp(" in calls[1][1] and ">= 0.95" in calls[1][1]), True)
+    _check("[near-miss] the limit query reads the limit series only where the ratio is at or above it",
+           ("and on(namespace, pod, container)" in calls[2][1] and ">= 0.95" in calls[2][1]), True)
+    nm, calls = run_queries(
+        {"mem_near_miss": vec(0.5)}, lambda: _P.query_mem_near_miss("http://p", "acme", "app", "api", "8d", 0.95))
+    _check("[near-miss] below the threshold: no time / limit query", ([k for k, _q in calls], nm.ratio),
+           (["mem_near_miss"], 0.5))
+    seq = iter([[], vec(0.96)])
+
+    def _fallback():
+        calls2 = []
+
+        def fake(url, query, kind, ns, container):
+            calls2.append((kind, query))
+            if kind == "mem_near_miss":
+                return next(seq)
+            return vec(1_765_000_000) if kind == "mem_near_miss_time" else vec(400 * M)
+        _P.reset_safety_cache()
+        with patch.object(_P, "_instant_query", side_effect=fake), \
+                patch.object(_P, "detect_scrape_interval", return_value="15s"):
+            return _P.query_mem_near_miss("http://p", "acme", "app", "api", "8d", 0.95), calls2
+    nm, calls = _fallback()
+    _check("[near-miss] no kube-state-metrics series: falls back to cAdvisor's container_spec_memory_limit_bytes",
+           (nm.metric, "container_spec_memory_limit_bytes" in calls[1][1]), ("container_spec_memory_limit_bytes", True))
+    nm, _c = run_queries({}, lambda: _P.query_mem_near_miss("http://p", "acme", "app", "api", "8d", 0.95))
+    _check("[near-miss] neither limit series: no_signal", nm.status, "no_signal")
+
+    th, calls = run_queries(
+        {"cpu_limit_running": vec(1.0), "cpu_throttle": vec(0.2), "cpu_throttle_samples": vec(300)},
+        lambda: _P.query_cpu_throttle("http://p", "acme", "app", "api", "7d"))
+    _check("[throttle] p95 of the throttled/total period ratio, the limit pods run with, the sample count",
+           (th.status, th.ratio_p95, th.samples, th.running_limit_m), ("ok", 0.2, 300, 1000))
+    q = dict(calls)["cpu_throttle"]
+    _check("[throttle] quantile_over_time(0.95) over 5m rate ratios, max across pods, idle steps dropped",
+           (q.startswith("quantile_over_time(0.95, max by(namespace, container)("),
+            "container_cpu_cfs_throttled_periods_total" in q and "container_cpu_cfs_periods_total" in q,
+            "> 0.1" in q, "[7d:5m]" in q, " and on(" in q), (True, True, True, True, False))
+    th, calls = run_queries(
+        {"cpu_limit_running": vec(1.25), "cpu_throttle": vec(0.2), "cpu_throttle_samples": vec(300)},
+        lambda: _P.query_cpu_throttle("http://p", "acme", "app", "api", "7d", floor_m=1250))
+    q = dict(calls)["cpu_throttle"]
+    _check("[throttle] with a sticky floor only steps whose limit was at or above it count",
+           (" and on(namespace, pod, container)" in q, ">= 1.25" in q), (True, True))
+    th, _c = run_queries({}, lambda: _P.query_cpu_throttle("http://p", "acme", "app", "api", "7d"))
+    _check("[throttle] no CPU limit running: no_limit", th.status, "no_limit")
+
+    K = _safety_kit()
+    prom_values, mk_cfg, NO_NM, build, nxt, stage, ml, cl = (
+        K.prom_values, K.mk_cfg, K.NO_NM, K.build, K.nxt, K.stage, K.ml, K.cl)
+
+    PEAK = _P.MemPeak(peak_bytes=1000 * M, samples=700, expected=720, window="30d", step="300s")
+    base_entry, base_anns, _r, _s = build(mk_cfg())
+    _check("[baseline] nothing on: the plain recommendation, no annotation", (ml(base_entry), cl(base_entry), base_anns),
+           ("400Mi", "800m", {}))
+
+    # ── off by default: not a single query, no stage fires ──────────────────
+    entry, anns, recs, spies = build(mk_cfg(), peak=PEAK, nm=_P.NearMiss("ok", 0.99, 1_765_000_000, 400 * M),
+                                     thr=_P.Throttle("ok", 0.9, 500, 1000, usage_ratio=0.95))
+    _check("[off] defaults: no safety query is ever made",
+           [s.called for s in spies.values()], [False, False, False])
+    _check("[off] defaults: the result equals the baseline and every new stage is not evaluated",
+           ((entry, anns), [stage(recs, n)["evaluated"] for n in (
+               "mem_near_miss", "oom_floor_decay", "mem_peak_floor", "cpu_throttle_bump",
+               "cpu_throttle_decay", "cpu_throttle_floor")]), ((base_entry, base_anns), [False] * 6))
+
+    # ── A1: long peak window ────────────────────────────────────────────────
+    entry, anns, recs, spies = build(mk_cfg(mem_peak_window="30d"), peak=PEAK)
+    _check("[peak] the memory limit rises to max_over_time(working set) x 1.10",
+           (ml(entry), entry["requests"]["memory"]), ("1100Mi", "200Mi"))
+    _check("[peak] the request is not touched and nothing is stamped on the CR", anns, {})
+    _check("[peak] queried once, for the configured window",
+           spies["peak"].call_args.args[-1], "30d")
+    st = stage(recs, "mem_peak_floor")
+    _check("[peak] the stage fired with the peak, bound and coverage",
+           (st["evaluated"], st["fired"], st["detail"]["peak_bytes"], st["detail"]["bound_bytes"],
+            st["detail"]["coverage"], st["before"]["limit"], st["after"]["limit"]),
+           (True, True, 1000 * M, 1100 * M, 0.9722, 400 * M, 1100 * M))
+    entry, _a, recs, _s = build(mk_cfg(mem_peak_window="30d", mem_peak_margin=0.0), peak=PEAK)
+    _check("[peak] memPeakMargin applies", ml(entry), "1000Mi")
+    entry, _a, recs, _s = build(mk_cfg(mem_peak_window="30d"), peak=_P.MemPeak(100 * M, 5, 720, "30d", "300s"))
+    _check("[peak] a peak under the computed limit changes nothing (covered)",
+           (ml(entry), stage(recs, "mem_peak_floor")["fired"], stage(recs, "mem_peak_floor")["detail"]["result"]),
+           ("400Mi", False, "covered"))
+    entry, _a, recs, _s = build(mk_cfg(mem_peak_window="30d"), peak=None)
+    _check("[peak] no data: unchanged, never a failure",
+           (ml(entry), stage(recs, "mem_peak_floor")["detail"]["result"]), ("400Mi", "no_data"))
+    entry, _a, _r, _s = build(mk_cfg(mem_peak_window="30d", max_memory_limit_mi=1024), peak=PEAK)
+    _check("[peak] maxMemoryLimitMi still caps it", ml(entry), "1Gi")
+    entry, _a, recs, spies = build(mk_cfg(mem_peak_window="30d", memory_limit_policy="keepLimits"), peak=PEAK,
+                                   template={"requests": {"memory": "64Mi"}, "limits": {"memory": "512Mi"}})
+    _check("[peak] a policy-managed memory limit is not touched, and nothing is queried for it",
+           (spies["peak"].called, stage(recs, "mem_peak_floor")["detail"].get("reason")),
+           (False, "memory limit policy is keepLimits"))
+    live = {"containers": {"app": {"requests": {"cpu": "200m", "memory": "200Mi"},
+                                   "limits": {"cpu": "800m", "memory": "400Mi"}}},
+            "floor": {}, "last_event": {}, "history": {}, "annotations": {}}
+    thr_cfg = dict(min_cpu_change_m=100000, min_cpu_change_percent=100.0,
+                   min_memory_change_mi=100000, min_memory_change_percent=100.0)
+    entry, _a, recs, _s = build(mk_cfg(mem_peak_window="30d", **thr_cfg), state=live, peak=PEAK)
+    _check("[peak] a deadband that holds everything else never holds the peak floor",
+           (ml(entry), stage(recs, "apply_threshold")["detail"]["reason"]), ("1100Mi", "app: memory-peak-driven"))
+    entry, _a, recs, _s = build(mk_cfg(mem_peak_window="30d", **thr_cfg), state=live,
+                                peak=_P.MemPeak(100 * M, 5, 720, "30d", "300s"))
+    _check("[peak] ...and with the peak under the limit the deadband still holds (control)",
+           (ml(entry), stage(recs, "apply_threshold")["fired"]), ("400Mi", True))
+    held_live = {**live, "containers": {"app": {"requests": {"cpu": "200m", "memory": "200Mi"},
+                                                "limits": {"cpu": "800m", "memory": "300Mi"}}}}
+    entry, _a, _r, _s = build(mk_cfg(mem_peak_window="30d", min_cpu_change_m=100000, min_cpu_change_percent=100.0,
+                                     min_memory_change_mi=100000, min_memory_change_percent=100.0),
+                              state=held_live, peak=PEAK)
+    _check("[peak] a hold that does write (peak above the live limit) writes the floor, not the live 300Mi",
+           ml(entry), "1100Mi")
+    PEAK350 = _P.MemPeak(350 * M, 100, 100, "30d", "300s")
+    entry, _a, recs, _s = build(mk_cfg(mem_peak_window="30d", mem_peak_margin=0.0, **thr_cfg), state=held_live, peak=PEAK350)
+    _check("[peak] the hold path applies the floor too: held values are never below the peak bound (300Mi -> 350Mi)",
+           (ml(entry), stage(recs, "apply_threshold")["fired"]), ("350Mi", True))
+    entry, _a, _r, _s = build(mk_cfg(mem_peak_window="30d", max_change_percent=10), state=live, peak=PEAK)
+    _check("[peak] exempt from maxChangePercent on the way up (like the sticky OOM floor)", ml(entry), "1100Mi")
+    entry, _a, _r, _s = build(mk_cfg(mem_peak_window="30d", shrink_only=True), state=live, peak=PEAK)
+    _check("[peak] shrinkOnly is absolute (policy beats the floor, as it beats an OOM bump)", ml(entry), "400Mi")
+    entry, _a, _r, _s = build(mk_cfg(mem_peak_window="30d"), peak=PEAK,
+                              state={"floor": {"app": 1500 * M}, "last_event": {}, "history": {}, "annotations": {}})
+    _check("[peak] the sticky OOM floor and the peak floor combine (the higher wins)", ml(entry), "1500Mi")
+    t_now = T0 + timedelta(days=1)
+    entry2, _a, _r, _s = build(mk_cfg(mem_peak_window="30d"), peak=PEAK, now=t_now)
+    _check("[peak] stateless: the same answer on the next sync", ml(entry2), ml(build(mk_cfg(mem_peak_window="30d"), peak=PEAK)[0]))
+
+    # ── A2: near-miss ───────────────────────────────────────────────────────
+    NM_TS = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+    nm_sig = _P.NearMiss("ok", 0.97, int(NM_TS.timestamp()), 400 * M, "kube_pod_container_resource_limits")
+    cfg_nm = mk_cfg(mem_near_miss_percent=95)
+    entry, anns, recs, spies = build(cfg_nm, nm=nm_sig)
+    _check("[near-miss] treated as a soft OOM: limit = limit in force x oomBumpFactor (400Mi x 1.5)",
+           (ml(entry), entry["requests"]["memory"]), ("600Mi", "200Mi"))
+    _check("[near-miss] sticky floor, dedupe key (the near-miss time) and a tagged history entry", (
+        anns[_W.floor_annotation_key("app")], anns[_W.last_event_annotation_key("app")],
+        anns[_W.history_annotation_key("app")].endswith("400Mi→600Mi (×1.5) near-miss")),
+        ("600Mi", rfc(NM_TS), True))
+    _check("[near-miss] queried with the request window and the threshold as a fraction",
+           spies["nm"].call_args.args[-2:], ("8d", 0.95))
+    st = stage(recs, "mem_near_miss")
+    _check("[near-miss] stage: fired, with ratio, threshold and time", (
+        st["evaluated"], st["fired"], st["detail"]["result"], st["detail"]["ratio"],
+        st["detail"]["threshold_percent"], st["detail"]["at"]), (True, True, "bumped", 0.97, 95.0, rfc(NM_TS)))
+    _check("[near-miss] the oom_bump stage records the bump with kind near-miss",
+           (stage(recs, "oom_bump")["fired"], stage(recs, "oom_bump")["detail"]["kind"]), (True, "near-miss"))
+    state1 = nxt(entry, anns)
+    entry2, anns2, recs2, _s = build(cfg_nm, state=state1, nm=nm_sig, now=T0 + timedelta(hours=6))
+    _check("[near-miss] the same near-miss on the next sync is deduplicated: no second bump, history unchanged",
+           (stage(recs2, "mem_near_miss")["detail"]["result"], ml(entry2),
+            anns2[_W.history_annotation_key("app")] == anns[_W.history_annotation_key("app")]),
+           ("deduplicated", "600Mi", True))
+    later = _P.NearMiss("ok", 0.96, int((NM_TS + timedelta(days=2)).timestamp()), 600 * M, "x")
+    entry3, anns3, recs3, _s = build(cfg_nm, state=nxt(entry2, anns2), nm=later, now=T0 + timedelta(days=2))
+    _check("[near-miss] a newer near-miss against the new limit bumps again (600Mi x 1.5)",
+           (ml(entry3), anns3[_W.floor_annotation_key("app")]), ("900Mi", "900Mi"))
+    entry4, anns4, recs4, _s = build(cfg_nm, state={**state1, "floor": {"app": 900 * M}},
+                                     nm=_P.NearMiss("ok", 0.97, int((NM_TS + timedelta(hours=3)).timestamp()),
+                                                    400 * M, "x"), now=T0 + timedelta(hours=6))
+    _check("[near-miss] a floor that already carries the bump covers it: no history line, time advanced",
+           (stage(recs4, "mem_near_miss")["detail"]["result"], ml(entry4),
+            anns4[_W.history_annotation_key("app")] == anns[_W.history_annotation_key("app")],
+            anns4[_W.last_event_annotation_key("app")]), ("covered", "900Mi", True, rfc(NM_TS + timedelta(hours=3))))
+    entry5, anns5, recs5, _s = build(cfg_nm, nm=_P.NearMiss("ok", 0.80, int(NM_TS.timestamp()), 400 * M, "x"))
+    _check("[near-miss] below the threshold: nothing happens",
+           (ml(entry5), anns5, stage(recs5, "mem_near_miss")["detail"]["result"]), ("400Mi", {}, "below_threshold"))
+    entry5, anns5, recs5, _s = build(cfg_nm, nm=NO_NM)
+    _check("[near-miss] no limit series: no signal, nothing happens",
+           (ml(entry5), anns5, stage(recs5, "mem_near_miss")["detail"]["result"]), ("400Mi", {}, "no_signal"))
+    ev = _W.OomEvent("ns", "api", "app", "2026-12-08T11:00:00Z", 400 * M)
+    entry6, anns6, recs6, _s = build(cfg_nm, nm=nm_sig, events={"app": ev})
+    _check("[near-miss] a real OOM of the same container takes precedence; one event, the later time is stamped",
+           (stage(recs6, "mem_near_miss")["detail"]["result"], ml(entry6),
+            anns6[_W.last_event_annotation_key("app")], anns6[_W.history_annotation_key("app")].count("\n"),
+            "near-miss" in anns6[_W.history_annotation_key("app")]),
+           ("superseded", "600Mi", "2026-12-08T11:00:00Z", 0, False))
+    cfg_off = mk_cfg(mem_near_miss_percent=95, oom_detection_enabled=False)
+    _e, _a, recs7, spies = build(cfg_off, nm=nm_sig)
+    _check("[near-miss] oomDetectionEnabled=false (or a workload opt-out) switches it off with the rest of the OOM path",
+           (spies["nm"].called, stage(recs7, "mem_near_miss")["evaluated"]), (False, False))
+    _e, _a, _r, spies = build(cfg_nm, nm=nm_sig, eligible=False)
+    _check("[near-miss] per-workload oomDetectionEnabled=false: not queried", spies["nm"].called, False)
+    entry8, anns8, recs8, _s = build(cfg_nm, nm=nm_sig, floor_enabled=False)
+    _check("[near-miss] oomFloorEnabled=false: a one-shot bump, no sticky floor (as for an OOM)",
+           (ml(entry8), _W.floor_annotation_key("app") in anns8), ("600Mi", False))
+    entry9, anns9, recs9, _s = build(mk_cfg(mem_near_miss_percent=95, shrink_only=True), state=live, nm=nm_sig)
+    _check("[near-miss] shrinkOnly takes the bump back: no floor, no history, time advanced, result suppressed",
+           (ml(entry9), _W.floor_annotation_key("app") in anns9, _W.history_annotation_key("app") in anns9,
+            anns9[_W.last_event_annotation_key("app")], stage(recs9, "mem_near_miss")["detail"]["result"]),
+           ("400Mi", False, False, rfc(NM_TS), "suppressed"))
+    entry10, _a, recs10, _s = build(mk_cfg(mem_near_miss_percent=95, **thr_cfg), state=live, nm=nm_sig)
+    _check("[near-miss] never held by the apply thresholds, like an OOM bump",
+           (ml(entry10), stage(recs10, "apply_threshold")["detail"]["reason"]), ("600Mi", "app: OOM-driven"))
+    entry11, _a, _r, _s = build(mk_cfg(mem_near_miss_percent=95, max_change_percent=10), state=live, nm=nm_sig)
+    _check("[near-miss] exempt from maxChangePercent upward", ml(entry11), "600Mi")
+    entry12, _a, _r, _s = build(mk_cfg(mem_near_miss_percent=95, max_memory_limit_mi=500), nm=nm_sig)
+    _check("[near-miss] maxMemoryLimitMi caps the bump", ml(entry12), "500Mi")
+    hist = "\n".join(f"2026-11-0{i}T00:00:00Z 100Mi→150Mi (×1.5)" for i in range(1, 6))
+    entry13, anns13, _r, _s = build(cfg_nm, nm=nm_sig, state={"floor": {"app": 300 * M}, "last_event": {},
+                                                              "history": {"app": hist}, "annotations": {}})
+    _check("[near-miss] the runaway-bump cap applies: investigation flag, no further bump",
+           (anns13.get(_W.investigation_annotation_key("app")), ml(entry13)), ("true", "400Mi"))
+    rst_entry, rst_anns, _r, _s = build(cfg_nm, nm=nm_sig, reset=True, state={
+        "floor": {"app": 600 * M}, "last_event": {"app": "2026-12-01T00:00:00Z"}, "history": {"app": "x"},
+        "decay_backoff": {"app": 4}, "throttle_floor": {"app": 1250}, "throttle_last_event": {"app": "t"},
+        "throttle_backoff": {"app": 2}, "annotations": {}})
+    _check("[reset] oomFloorReset clears the decay backoff and the throttle state too, and the near-miss from before it does not rebuild them (only the reset stamp stays)",
+           (sorted(k.split("/")[1] for k in rst_anns)),
+           ["oom-reset-at"])
+
+    # ── A3: floor decay ─────────────────────────────────────────────────────
+    OLD = rfc(T0 - timedelta(days=20))
+    fl = {"floor": {"app": 800 * M}, "last_event": {"app": OLD}, "history": {"app": "x"}, "annotations": {}}
+    cfg_dec = mk_cfg(oom_floor_decay_days=14, oom_floor_decay_step_interval_hours=0)
+    entry, anns, recs, _s = build(cfg_dec, state=fl)
+    _check("[decay] 20 days after the last event with a 14-day delay: one 10% step (800Mi -> 720Mi)",
+           (ml(entry), anns[_W.floor_annotation_key("app")]), ("720Mi", "720Mi"))
+    st = stage(recs, "oom_floor_decay")
+    _check("[decay] stage: stepped, with age, delay and backoff",
+           (st["detail"]["result"], st["detail"]["floor_from"], st["detail"]["floor_to"],
+            st["detail"]["delay_days"], st["detail"]["backoff"]), ("stepped", 800 * M, 720 * M, 14, 1))
+    _check("[decay] the request follows the floor (floor / memoryLimitMultiplier)", entry["requests"]["memory"], "240Mi")
+    entry, anns, recs, _s = build(mk_cfg(oom_floor_decay_days=0), state=fl)
+    _check("[decay] off by default: the floor is permanent", (ml(entry), anns[_W.floor_annotation_key("app")]),
+           ("800Mi", "800Mi"))
+    entry, anns, recs, _s = build(cfg_dec, state={**fl, "last_event": {"app": rfc(T0 - timedelta(days=5))}})
+    _check("[decay] before the delay: waiting, floor unchanged",
+           (stage(recs, "oom_floor_decay")["detail"]["result"], ml(entry)), ("waiting", "800Mi"))
+    entry, anns, recs, _s = build(cfg_dec, state={**fl, "decay_backoff": {"app": 2}})
+    _check("[decay] a backoff of 2 doubles the delay (28 days): 20 days is still waiting",
+           (stage(recs, "oom_floor_decay")["detail"]["result"], stage(recs, "oom_floor_decay")["detail"]["delay_days"],
+            ml(entry)), ("waiting", 28, "800Mi"))
+    entry, anns, recs, _s = build(cfg_dec, state={**fl, "last_event": {}})
+    _check("[decay] a floor with no event time has no clock: no decay",
+           (stage(recs, "oom_floor_decay")["detail"]["result"], ml(entry)), ("no_event_time", "800Mi"))
+    # the sequence: monotone, at most 10% per sync, never below the computed value, ends removed
+    state, seq, removed_at, lim_seq = fl, [], None, []
+    for i in range(30):
+        entry, anns, recs, _s = build(cfg_dec, state=state)
+        lim_seq.append(_parse_memory_bytes(ml(entry)))
+        fl_now = _W.parse_oom_floors_from_annotations(anns).get("app")
+        seq.append(fl_now)
+        if fl_now is None:
+            removed_at = i
+            break
+        state = nxt(entry, anns, live_anns=state["annotations"])
+        state["last_event"] = {"app": OLD}
+    vals = [v for v in seq if v]
+    _check("[decay] the floor only goes down, by at most 10% (rounded up to a Mi) per sync",
+           all(b < a and b >= int(a * 0.9) - M for a, b in zip([800 * M] + vals, vals)), True)
+    _check("[decay] it ends REMOVED once a step would reach the computed recommendation (400Mi)",
+           (removed_at is not None, ml(entry), _W.floor_annotation_key("app") in anns), (True, "400Mi", False))
+    _check("[decay] the emitted limit never went below the computed recommendation on the way",
+           min(lim_seq) >= 400 * M, True)
+    cfg_dp = mk_cfg(oom_floor_decay_days=14, mem_peak_window="30d", mem_peak_margin=0.0,
+                    oom_floor_decay_step_interval_hours=0)
+    PEAK700 = _P.MemPeak(700 * M, 100, 100, "30d", "300s")
+    state, lims, anns_seen = fl, [], []
+    for _i in range(6):
+        entry, anns, recs, _s = build(cfg_dp, state=state, peak=PEAK700)
+        lims.append(ml(entry))
+        anns_seen.append(_W.parse_oom_floors_from_annotations(anns).get("app"))
+        state = nxt(entry, anns, live_anns=state["annotations"])
+        state["last_event"] = {"app": OLD}
+    _check("[decay] never below the long peak bound: the limit stays at or above 700Mi on every sync",
+           all(_parse_memory_bytes(x) >= 700 * M for x in lims), True)
+    _check("[decay] ...and the floor is removed when a step reaches that bound", anns_seen[:3], [720 * M, None, None])
+    cool_state = {**fl, "containers": {"app": {"requests": {"cpu": "200m", "memory": "240Mi"},
+                                               "limits": {"cpu": "800m", "memory": "800Mi"}}},
+                  "annotations": {_W.LAST_CHANGED_ANNOTATION: rfc(T0 - timedelta(hours=1))}}
+    entry, anns, recs, _s = build(mk_cfg(oom_floor_decay_days=14, cooldown_hours=24), state=cool_state)
+    _check("[decay] only on a fresh recommendation: not while the values come from a cooldown",
+           (stage(recs, "oom_floor_decay")["detail"].get("result"), ml(entry), anns[_W.floor_annotation_key("app")]),
+           ("not_applicable", "800Mi", "800Mi"))
+    # backoff doubling
+    cfg_bk = mk_cfg(oom_floor_decay_days=14, mem_near_miss_percent=95)
+    state, backs = {"floor": {}, "last_event": {}, "history": {}, "annotations": {}}, []
+    for i in range(5):
+        ts = int((NM_TS + timedelta(days=i)).timestamp())
+        entry, anns, recs, _s = build(cfg_bk, state=state, nm=_P.NearMiss("ok", 0.97, ts, (400 + 200 * i) * M, "x"),
+                                      now=T0 + timedelta(days=i))
+        backs.append(anns.get(_W.OOM_DECAY_BACKOFF_PREFIX + "app"))
+        state = nxt(entry, anns, live_anns=state["annotations"])
+    _check("[decay] each new OOM / near-miss doubles the delay (annotation oom-decay-backoff), capped at 8x",
+           backs, ["2", "4", "8", "8", "8"])
+    entry, anns, _r, _s = build(mk_cfg(mem_near_miss_percent=95), nm=nm_sig)
+    _check("[decay] with the decay off the backoff annotation is never written (default CRs unchanged)",
+           _W.OOM_DECAY_BACKOFF_PREFIX + "app" in anns, False)
+
+    # ── B: throttle-aware CPU ───────────────────────────────────────────────
+    THR = _P.Throttle("ok", ratio_p95=0.20, samples=300, running_limit_m=1000, metric="kube_pod_container_resource_limits",
+                  usage_ratio=0.95)
+    cfg_t = mk_cfg(cpu_throttle_threshold_percent=10)
+    entry, anns, recs, spies = build(cfg_t, thr=THR)
+    _check("[throttle] p95 above the threshold raises the CPU limit x1.25 from the limit the pods run with",
+           (cl(entry), entry["requests"]["cpu"]), ("1250m", "200m"))
+    _check("[throttle] sticky floor, the time of the bump", (
+        anns[_W.THROTTLE_FLOOR_PREFIX + "app"], anns[_W.THROTTLE_LAST_EVENT_PREFIX + "app"],
+        _W.THROTTLE_BACKOFF_PREFIX + "app" in anns), ("1250m", rfc(T0), False))
+    _check("[throttle] queried with the CPU limit window and no floor yet",
+           (spies["thr"].call_args.kwargs["floor_m"], spies["thr"].call_args.args[4]), (0, "7d"))
+    st = stage(recs, "cpu_throttle_bump", "cpu")
+    _check("[throttle] stage: fired with p95, samples, running limit and target", (
+        st["evaluated"], st["fired"], st["detail"]["result"], st["detail"]["ratio_p95"], st["detail"]["samples"],
+        st["detail"]["running_limit_m"], st["detail"]["target_m"], st["before"]["limit"], st["after"]["limit"]),
+        (True, True, "bumped", 0.2, 300, 1000, 1250, 800, 1250))
+    s1 = nxt(entry, anns)
+    low = _P.Throttle("ok", ratio_p95=0.01, samples=300, running_limit_m=1250, metric="x", usage_ratio=0.95)
+    entry2, anns2, recs2, spies = build(cfg_t, state=s1, thr=low, now=T0 + timedelta(days=1))
+    _check("[throttle] the floor sticks: a calm sync keeps the limit at 1250m, queried with the floor as eligibility",
+           (cl(entry2), spies["thr"].call_args.kwargs["floor_m"], anns2[_W.THROTTLE_FLOOR_PREFIX + "app"]),
+           ("1250m", 1250, "1250m"))
+    _check("[throttle] ...and the stage says why nothing was bumped", (
+        stage(recs2, "cpu_throttle_bump", "cpu")["detail"]["result"], stage(recs2, "cpu_throttle_floor", "cpu")["fired"]),
+        ("below_threshold", True))
+    high = _P.Throttle("ok", ratio_p95=0.30, samples=300, running_limit_m=1250, metric="x", usage_ratio=0.95)
+    entry3, anns3, _r, _s = build(cfg_t, state=s1, thr=high, now=T0 + timedelta(days=1))
+    _check("[throttle] still throttled under the floor: bumps again from the running limit (1250m x 1.25 = 1563m)",
+           (cl(entry3), anns3[_W.THROTTLE_FLOOR_PREFIX + "app"]), ("1563m", "1563m"))
+    entry4, anns4, recs4, _s = build(cfg_t, state=s1, thr=_P.Throttle("ok", 0.30, 300, 1000, "x", usage_ratio=0.95))
+    _check("[throttle] a floor that already covers the bump: result covered, no new stamp",
+           (stage(recs4, "cpu_throttle_bump", "cpu")["detail"]["result"],
+            anns4[_W.THROTTLE_LAST_EVENT_PREFIX + "app"] == anns[_W.THROTTLE_LAST_EVENT_PREFIX + "app"]),
+           ("covered", True))
+    for label, kw, sig, reason in (
+            ("emitCpuLimits=false", dict(emit_cpu_limits=False), THR, "no CPU limit is emitted"),
+            ("cpuLimitPolicy=keepLimits", dict(cpu_limit_policy="keepLimits"), THR, "the CPU limit policy is keepLimits"),
+            ("raiseLimitsIfNeeded", dict(limit_policy="raiseLimitsIfNeeded"), THR, "the CPU limit policy is raiseLimitsIfNeeded")):
+        entry5, anns5, recs5, spies = build(mk_cfg(cpu_throttle_threshold_percent=10, **kw), thr=sig,
+                                            template={"requests": {"cpu": "100m"}, "limits": {"cpu": "500m"}})
+        st = stage(recs5, "cpu_throttle_bump", "cpu")
+        _check(f"[throttle] {label}: not applicable (stage not evaluated, reason given, no query, no floor)",
+               (st["evaluated"], spies["thr"].called, anns5), (False, False, {}))
+    _e, _a, recs6, _s = build(cfg_t, thr=_P.Throttle("ok", 0.2, 5, 1000, "x"))
+    _check("[throttle] fewer than an hour of samples is not acted on",
+           (stage(recs6, "cpu_throttle_bump", "cpu")["detail"]["result"], cl(_e)), ("insufficient_samples", "800m"))
+    _e, _a, recs6, _s = build(cfg_t, thr=_P.Throttle("no_limit"))
+    _check("[throttle] no CPU limit running: no_limit, nothing happens",
+           (stage(recs6, "cpu_throttle_bump", "cpu")["detail"]["result"], cl(_e)), ("no_limit", "800m"))
+    entry7, anns7, recs7, _s = build(mk_cfg(cpu_throttle_threshold_percent=10, max_cpu_limit_m=1100), thr=THR)
+    _check("[throttle] maxCpuLimitM caps the bump (and the recorded floor)",
+           (cl(entry7), anns7[_W.THROTTLE_FLOOR_PREFIX + "app"]), ("1100m", "1100m"))
+    entry7, anns7, recs7, _s = build(mk_cfg(cpu_throttle_threshold_percent=10, max_cpu_limit_m=1000), thr=THR)
+    _check("[throttle] at the ceiling already: at_ceiling, nothing recorded",
+           (stage(recs7, "cpu_throttle_bump", "cpu")["detail"]["result"], anns7), ("at_ceiling", {}))
+    entry8, anns8, recs8, _s = build(mk_cfg(cpu_throttle_threshold_percent=10, shrink_only=True), state=live, thr=THR)
+    _check("[throttle] shrinkOnly takes it back: no floor recorded, result suppressed",
+           (cl(entry8), anns8, stage(recs8, "cpu_throttle_bump", "cpu")["detail"].get("result")), ("800m", {}, "suppressed"))
+    entry9, _a, recs9, _s = build(mk_cfg(cpu_throttle_threshold_percent=10, **thr_cfg), state=live, thr=THR)
+    _check("[throttle] never held by the apply thresholds on the way up",
+           (cl(entry9), stage(recs9, "apply_threshold")["detail"]["reason"]), ("1250m", "app: throttle-driven"))
+    entry9, _a, recs9, _s = build(mk_cfg(cpu_throttle_threshold_percent=10, max_change_percent=10), state=live, thr=THR)
+    _check("[throttle] exempt from maxChangePercent upward (decision: like an OOM bump)", cl(entry9), "1250m")
+    held_state = {**s1, "containers": {"app": {"requests": {"cpu": "200m", "memory": "200Mi"},
+                                               "limits": {"cpu": "1000m", "memory": "400Mi"}}}}
+    entry9, _a, recs9, _s = build(mk_cfg(cpu_throttle_threshold_percent=10, **thr_cfg), state=held_state, thr=low,
+                                  pv=prom_values(cpu_lim=1300))
+    _check("[throttle] the hold path applies the floor too: held values are never below it (1000m -> 1250m)",
+           (cl(entry9), stage(recs9, "apply_threshold")["fired"]), ("1250m", True))
+    OLD_T = rfc(T0 - timedelta(days=20))
+    ts_state = {"throttle_floor": {"app": 1250}, "throttle_last_event": {"app": OLD_T}, "annotations": {},
+                "floor": {}, "last_event": {}, "history": {}}
+    entry10, anns10, recs10, _s = build(mk_cfg(cpu_throttle_threshold_percent=10, cpu_throttle_floor_decay_days=14),
+                                        state=ts_state, thr=low)
+    _check("[throttle] decay (cpuThrottleFloorDecayDays): one 10% step after the delay (1250m -> 1125m)",
+           (cl(entry10), anns10[_W.THROTTLE_FLOOR_PREFIX + "app"],
+            stage(recs10, "cpu_throttle_decay", "cpu")["detail"]["result"]), ("1125m", "1125m", "stepped"))
+    entry10, anns10, _r, _s = build(mk_cfg(cpu_throttle_threshold_percent=10), state=ts_state, thr=low)
+    _check("[throttle] decay is off by default: the floor is permanent", cl(entry10), "1250m")
+    state = ts_state
+    for _i in range(40):
+        entry10, anns10, recs10, _s = build(mk_cfg(cpu_throttle_floor_decay_days=14, oom_floor_decay_step_interval_hours=0), state=state)
+        if _W.THROTTLE_FLOOR_PREFIX + "app" not in anns10:
+            break
+        state = nxt(entry10, anns10, live_anns=state["annotations"])
+        state["throttle_last_event"] = {"app": OLD_T}
+    _check("[throttle] the decayed floor ends removed (with its clock) once it reaches the computed limit",
+           (cl(entry10), _W.THROTTLE_FLOOR_PREFIX + "app" in anns10, _W.THROTTLE_LAST_EVENT_PREFIX + "app" in anns10),
+           ("800m", False, False))
+    _e, anns11, _r, _s = build(cfg_t, thr=THR)
+    _check("[throttle] the backoff annotation is written only when the throttle decay is on",
+           _W.THROTTLE_BACKOFF_PREFIX + "app" in anns11, False)
+    _e, anns11, _r, _s = build(mk_cfg(cpu_throttle_threshold_percent=10, cpu_throttle_floor_decay_days=14), thr=THR)
+    _check("[throttle] with the decay on the backoff doubles on a bump",
+           anns11.get(_W.THROTTLE_BACKOFF_PREFIX + "app"), "2")
+
+    # ── annotations ─────────────────────────────────────────────────────────
+    _check("[annotations] the new families are tool-owned (dropped from a re-rendered doc, removed on apply)",
+           [_W._is_oom_annotation(k) for k in (
+               _W.OOM_DECAY_BACKOFF_PREFIX + "app", _W.THROTTLE_FLOOR_PREFIX + "app",
+               _W.THROTTLE_LAST_EVENT_PREFIX + "app", _W.THROTTLE_BACKOFF_PREFIX + "app")], [True] * 4)
+    _check("[annotations] parsers read what the sync writes and drop garbage", (
+        _W.parse_decay_backoff_from_annotations({_W.OOM_DECAY_BACKOFF_PREFIX + "a": "4", _W.OOM_DECAY_BACKOFF_PREFIX + "b": "9",
+                                                 _W.OOM_DECAY_BACKOFF_PREFIX + "c": "x"}),
+        _W.parse_throttle_floors_from_annotations({_W.THROTTLE_FLOOR_PREFIX + "a": "1250m", _W.THROTTLE_FLOOR_PREFIX + "b": "0m"})),
+        ({"a": 4}, {"a": 1250}))
+    api = MagicMock()
+    api.list_namespaced_custom_object.return_value = {"items": [{
+        "metadata": {"name": "api", "annotations": {
+            _W.OOM_DECAY_BACKOFF_PREFIX + "app": "2", _W.THROTTLE_FLOOR_PREFIX + "app": "1250m",
+            _W.THROTTLE_LAST_EVENT_PREFIX + "app": OLD_T, _W.THROTTLE_BACKOFF_PREFIX + "app": "4"}, "labels": {}},
+        "spec": {"containers": []}}]}
+    st_live = _W.fetch_oom_state(api, ["ns"])[("ns", "api")]
+    _check("[annotations] fetch_oom_state carries them into the next sync", (
+        st_live["decay_backoff"], st_live["throttle_floor"], st_live["throttle_last_event"], st_live["throttle_backoff"]),
+        ({"app": 2}, {"app": 1250}, {"app": OLD_T}, {"app": 4}))
+
+    # ── decision records, explain, metrics ──────────────────────────────────
+    order = list(_dec.STAGES)
+    want = ["limit_policy_seed", "mem_near_miss", "oom_bump", "oom_floor_decay", "oom_floor", "mem_peak_floor",
+            "cpu_throttle_bump", "cpu_throttle_decay", "cpu_throttle_floor", "grow_shrink", "max_change"]
+    _check("[stages] new stages sit in the clamp order: after the limit-policy seed and the OOM bump, before growOnly / shrinkOnly",
+           [s for s in order if s in want], want)
+    entry, anns, recs, _s = build(mk_cfg(mem_peak_window="30d", mem_near_miss_percent=95, oom_floor_decay_days=14,
+                                         cpu_throttle_threshold_percent=10, cpu_throttle_floor_decay_days=14),
+                                  peak=PEAK, nm=nm_sig, thr=THR, state=fl)
+    mem_rec = next(r for r in recs if r["resource"] == "memory")
+    cpu_rec = next(r for r in recs if r["resource"] == "cpu")
+    _check("[stages] a record lists every stage in STAGES order",
+           [s["stage"] for s in mem_rec["stages"]], order)
+    _check("[inputs] the record carries the safety facts per resource",
+           (sorted(mem_rec["inputs"]["safety"]), sorted(cpu_rec["inputs"]["safety"])),
+           (["mem_peak", "near_miss"], ["cpu_throttle"]))
+    text = _render(_WRec(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                         containers=[]), None, recs, [], live=True)
+    _check("[explain] every new stage is rendered with its verdict", [
+        "% of the limit over 8d" in text, "peak" in text, "p95 throttled" in text,
+        "stepped" in text or "waiting" in text or "removed" in text], [True] * 4)
+    for stg in ("mem_near_miss", "oom_floor_decay", "mem_peak_floor", "cpu_throttle_bump", "cpu_throttle_decay",
+                "cpu_throttle_floor"):
+        _check(f"[explain] stage {stg} is shown", stg in text, True)
+    _e, _a, recs_f, _s = build(mk_cfg(mem_peak_window="30d", mem_near_miss_percent=95), peak=PEAK, nm=nm_sig)
+    fired = [s["stage"] for s in next(r for r in recs_f if r["resource"] == "memory")["stages"] if s["fired"]]
+    _check("[stages] fired verdicts feed clamps_fired", {"mem_near_miss", "oom_bump", "mem_peak_floor"} <= set(fired), True)
+    _check("[metrics] the catalog has the safety gauge with fixed labels",
+           _metrics_catalog_labels("resource_updater_sync_safety_signals"), ("namespace", "signal", "result"))
+    stats = _rs.RunStats(run_id="qa")
+    with patch.object(_rs, "_current", stats):
+        _rs.safety_signal("acme", "near_miss", "bumped")
+        _rs.safety_signal("acme", "near_miss", "made_up")
+        _rs.safety_signal("acme", "nonsense", "bumped")
+        _rs.safety_signal("acme", "mem_peak", "raised")
+    _check("[metrics] unknown results are counted as other, unknown signals are dropped", dict(stats.safety),
+           {("acme", "near_miss", "bumped"): 1, ("acme", "near_miss", "other"): 1, ("acme", "mem_peak", "raised"): 1})
+    _check("[metrics] every signal's vocabulary is a fixed tuple", all(isinstance(v, tuple) for v in _rs.SAFETY_SIGNALS.values()), True)
+
+    # ── chart ───────────────────────────────────────────────────────────────
+    probe = _webhook_chart_tpl([], "templates/configmap.yaml")
+    if probe is None:
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable")
+    else:
+        rc_, out = _webhook_chart_tpl(
+            ["config.memPeakWindow=30d", "config.memNearMissPercent=95", "config.oomFloorDecayDays=14",
+             "config.cpuThrottleThresholdPercent=10", "config.cpuThrottleBumpFactor=1.5",
+             "config.crWriteback.repoUrl=https://x", "config.crWriteback.path=o"], "templates/configmap.yaml")
+        _check("[chart] the knobs reach the ConfigMap", (rc_, all(f in out for f in (
+            "memPeakWindow: 30d", "memNearMissPercent: 95", "oomFloorDecayDays: 14",
+            "cpuThrottleThresholdPercent: 10", 'cpuThrottleBumpFactor: "1.5"'))), (0, True))
+        rc_, out = _webhook_chart_tpl(["config.memPeakWindow=forever"], "templates/configmap.yaml")
+        _check("[chart] a malformed memPeakWindow is rejected by the schema", rc_ != 0, True)
+        rc_, out = _webhook_chart_tpl(["config.memPeakWindow=0d"], "templates/configmap.yaml")
+        _check("[chart] a zero-length memPeakWindow is rejected at render time", rc_ != 0, True)
+        import yaml as _yaml
+        vals = _yaml.safe_load(open(os.path.join(_chart_dir(), "values.yaml")))["config"]
+        _check("[chart] values.yaml carries every knob at its off / default value", (
+            vals["memPeakWindow"], str(vals["memPeakMargin"]), str(vals["memNearMissPercent"]),
+            str(vals["oomFloorDecayDays"]), str(vals["oomFloorDecayStepPercent"]),
+            str(vals["cpuThrottleThresholdPercent"]), str(vals["cpuThrottleBumpFactor"]),
+            str(vals["cpuThrottleFloorDecayDays"])), ("", "0.10", "0", "0", "10", "0", "1.25", "0"))
+
+
+
+def _fx():
+    """Shared fixtures for the 0.4.0 review-fix sections."""
+    import re
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    K = _safety_kit()
+    P, W, M, T0 = K.P, K.W, K.M, K.T0
+
+    def rfc(dt):
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def thr(ratio=0.2, usage=0.95, running=1000, samples=300):
+        return P.Throttle("ok", ratio_p95=ratio, samples=samples, running_limit_m=running, metric="x",
+                          usage_ratio=usage)
+
+    def nm_at(dt, ratio=0.97, trap=400):
+        return P.NearMiss("ok", ratio, int(dt.timestamp()), trap * M, "x")
+
+    return SimpleNamespace(K=K, P=P, W=W, M=M, T0=T0, rfc=rfc, thr=thr, nm_at=nm_at, re=re,
+                           timedelta=timedelta, datetime=datetime, timezone=timezone)
+
+
+def _fix_part_keys() -> None:
+    """9 — every per-container annotation key stays a valid key (<= 63 characters of name)."""
+    F = _fx()
+    name = "api-worker-sidecar-container-with-a-very-long-name-012345678"
+    assert len(name) == 60
+    K = _safety_kit(container=name)
+    W, M, T0 = K.W, K.M, K.T0
+    cfg = K.mk_cfg(mem_near_miss_percent=95, oom_floor_decay_days=14, cpu_throttle_threshold_percent=10,
+                   cpu_throttle_floor_decay_days=14)
+    entry, anns, _recs, _s = K.build(cfg, nm=F.nm_at(T0 - F.timedelta(days=1)), thr=F.thr())
+    names = [k.split("/", 1)[1] for k in anns if k.startswith("kube-resource-updater.io/")]
+    valid = all(len(n) <= 63 and F.re.fullmatch(r"[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?", n) for n in names)
+    _check("[keys] a 60-character container name: every annotation key the sync writes is a valid key", valid, True)
+    fams = {n.split(".")[0] for n in names}
+    _check("[keys] ...and every family is there (floor, event, history, backoff, throttle ones)", sorted(fams), sorted([
+        "oom-floor", "oom-last-event", "oom-boost-history", "oom-decay-backoff",
+        "throttle-floor", "throttle-last-event", "throttle-decay-backoff", "throttle-bumps"]))
+    state = K.nxt(entry, anns)
+    _check("[keys] read back by the next sync under the container's own name", (
+        state["floor"].get(name), state["throttle_floor"].get(name), name in state["last_event"],
+        name in state["decay_backoff"], name in state["throttle_bumps"]), (600 * M, 1250, True, True, True))
+    entry2, _a2, recs2, _s = K.build(cfg, state=state, nm=F.nm_at(T0 - F.timedelta(days=1)), thr=F.thr(ratio=0.01),
+                                     now=T0 + F.timedelta(hours=6))
+    _check("[keys] ...so the same near-miss is deduplicated, not bumped again",
+           K.stage(recs2, "mem_near_miss")["detail"]["result"], "deduplicated")
+    hist = "\n".join(f"2026-11-0{i}T00:00:00Z 100Mi→150Mi (×1.5)" for i in range(1, 6))
+    _e, anns3, _r, _s = K.build(cfg, nm=F.nm_at(T0 - F.timedelta(days=1)), state={
+        "floor": {name: 300 * M}, "last_event": {}, "history": {name: hist}, "annotations": {}})
+    names3 = [k.split("/", 1)[1] for k in anns3]
+    _check("[keys] the investigation key is valid too", (
+        any(n.startswith("oom-investigation-required.") for n in names3), all(len(n) <= 63 for n in names3)),
+        (True, True))
+    short = "app"
+    _e, anns4, _r, _s = _safety_kit().build(cfg, nm=F.nm_at(T0 - F.timedelta(days=1)), thr=F.thr())
+    _check("[keys] a short name keeps the historical key, unhashed",
+           "kube-resource-updater.io/oom-floor.app" in anns4 and short == "app", True)
+    mid = "m" * 40
+    _e, anns5, _r, _s = _safety_kit(container=mid).build(cfg, nm=F.nm_at(T0 - F.timedelta(days=1)))
+    _check("[keys] a name that fits keeps the historical key (reads of old CRs keep working)",
+           f"kube-resource-updater.io/oom-floor.{mid}" in anns5, True)
+    a, b = name[:-1] + "A", name[:-1] + "B"
+    _check("[keys] two long names that differ only at the end do not collide",
+           W.annotation_key(W.OOM_FLOOR_PREFIX, a) != W.annotation_key(W.OOM_FLOOR_PREFIX, b), True)
+    _check("[keys] legacy unhashed annotations of a name that fits are read as before",
+           W.parse_oom_floors_from_annotations({f"{W.OOM_FLOOR_PREFIX}{mid}": "512Mi"}), {mid: 512 * M})
+
+
+def _fix_part_throttle() -> None:
+    """1, 7, 8 — throttle bump cap, usage check, took-effect rule, stage verdict."""
+    F = _fx()
+    K, W, P, T0 = F.K, F.W, F.P, F.T0
+    cfg = K.mk_cfg(cpu_throttle_threshold_percent=10, max_cpu_limit_m=0)
+    _check("[throttle-cap] cpuThrottleMaxBumps defaults to 3", ResourceConfig().cpu_throttle_max_bumps, 3)
+    _check("[throttle-cap] config / annotation parse it", (
+        ResourceConfig.from_dict({"cpuThrottleMaxBumps": "5"}).cpu_throttle_max_bumps,
+        resolve_for_workload(_base_config(), {}, {"kube-resource-updater.cpuThrottleMaxBumps": "2"}
+                             ).resource.cpu_throttle_max_bumps), (5, 2))
+    # item 1(c): startup warning
+    c1 = _base_config()
+    c1.resource.cpu_throttle_threshold_percent = 10
+    with patch("src.config._log") as lg:
+        try:
+            c1.validate()
+        except SystemExit:
+            pass
+    _check("[throttle-cap] cpuThrottleThresholdPercent without maxCpuLimitM warns at startup",
+           any("maxCpuLimitM" in str(c) for c in lg.warning.call_args_list), True)
+    # item 1(a): the ratchet stops at 3 bumps (pods roll to every bump)
+    state, floors, lims, anns = None, [], [], {}
+    for i in range(16):
+        running = int(lims[-1][:-1]) if lims else 800
+        entry, anns, recs, _s = K.build(cfg, state=state, thr=F.thr(running=running),
+                                        now=T0 + F.timedelta(days=i))
+        lims.append(K.cl(entry))
+        floors.append(W.parse_throttle_floors_from_annotations(anns).get("app"))
+        state = K.nxt(entry, anns, live_anns=(state or {}).get("annotations"))
+    bumps = len({f for f in floors if f})
+    _check("[throttle-cap] 16 syncs with the pods rolling and the throttle never clearing: 3 bumps, then stop",
+           (bumps, lims[-1]), (3, "1563m"))
+    _check("[throttle-cap] the investigation flag is stamped (and the stage says capped)", (
+        anns.get(W.annotation_key(W.THROTTLE_INVESTIGATION_PREFIX, "app")),
+        K.stage(recs, "cpu_throttle_bump", "cpu")["detail"]["result"]), ("true", "capped"))
+    _check("[throttle-cap] the count is on the CR", anns.get(W.annotation_key(W.THROTTLE_BUMPS_PREFIX, "app")), "3")
+    _e, _a, recs_r, spies_r = K.build(cfg, state=state, thr=P.Throttle("no_signal"), reset=True,
+                                      now=T0 + F.timedelta(days=20))
+    _check("[throttle-cap] oomFloorReset clears the flag, the count and the floor (and the evidence window "
+           "restarts at the reset)", ([k for k in _a if "throttle" in k], spies_r["thr"].call_args.args[4]),
+           ([], "1h"))
+    # the count restarts when the throttle clears
+    s2 = None
+    for i in range(2):
+        e2, a2, _r, _s = K.build(cfg, state=s2, thr=F.thr(running=800 if i == 0 else 1000), now=T0 + F.timedelta(days=i))
+        s2 = K.nxt(e2, a2, live_anns=(s2 or {}).get("annotations"))
+    _check("[throttle-cap] two bumps are counted", s2["throttle_bumps"], {"app": 2})
+    e3, a3, _r3, _s = K.build(cfg, state=s2, thr=F.thr(ratio=0.01, running=1250), now=T0 + F.timedelta(days=3))
+    _check("[throttle-cap] a sync where it no longer throttles resets the count",
+           W.annotation_key(W.THROTTLE_BUMPS_PREFIX, "app") in a3, False)
+    # item 1(b): usage
+    e4, a4, r4, _s = K.build(cfg, thr=F.thr(usage=0.3))
+    _check("[throttle-usage] throttled with low usage is a quota / burst artifact: no bump, nothing recorded", (
+        K.cl(e4), a4, K.stage(r4, "cpu_throttle_bump", "cpu")["detail"]["result"],
+        K.stage(r4, "cpu_throttle_bump", "cpu")["detail"]["usage_ratio"]), ("800m", {}, "low_usage", 0.3))
+    e5, a5, r5, _s = K.build(cfg, thr=F.thr(usage=0.8))
+    _check("[throttle-usage] usage at 80% of the running limit bumps", K.cl(e5), "1250m")
+    th, calls = None, []
+
+    def fake(url, query, kind, ns, c):
+        calls.append((kind, query))
+        return {"cpu_limit_running": [{"value": [0, "1.0"]}], "cpu_throttle": [{"value": [0, "0.2"]}],
+                "cpu_throttle_samples": [{"value": [0, "300"]}],
+                "cpu_throttle_usage": [{"value": [0, "0.9"]}]}.get(kind, [])
+    P.reset_safety_cache()
+    with patch.object(P, "_instant_query", side_effect=fake), patch.object(P, "detect_scrape_interval", return_value="15s"):
+        th = P.query_cpu_throttle("http://p", "acme", "app", "api", "7d", floor_m=1250)
+    q = dict(calls).get("cpu_throttle_usage", "")
+    _check("[throttle-usage] p95 of cpu usage over the same eligible steps, as a share of the running limit", (
+        th.usage_ratio, "container_cpu_usage_seconds_total" in q, "quantile_over_time(0.95" in q,
+        ">= 1.25" in q), (0.9, True, True, True))
+    # item 7
+    e6, a6, r6, _s = K.build(cfg, thr=F.thr(), pv=K.prom_values(cpu_lim=2000))
+    _check("[throttle-took] a computed limit already at the target: covered, no floor, no stamp, no count", (
+        K.cl(e6), a6, K.stage(r6, "cpu_throttle_bump", "cpu")["detail"]["result"]), ("2000m", {}, "covered"))
+    # item 8
+    live = {"containers": {"app": {"requests": {"cpu": "200m", "memory": "200Mi"},
+                                   "limits": {"cpu": "800m", "memory": "400Mi"}}},
+            "floor": {}, "last_event": {}, "history": {}, "annotations": {}}
+    e7, a7, r7, _s = K.build(K.mk_cfg(cpu_throttle_threshold_percent=10, shrink_only=True), state=live, thr=F.thr())
+    st = K.stage(r7, "cpu_throttle_bump", "cpu")
+    _check("[throttle-stage] a bump shrinkOnly took back is not FIRED: result suppressed",
+           (K.cl(e7), st["fired"], st["detail"]["result"]), ("800m", False, "suppressed"))
+    e8, a8, r8, _s = K.build(cfg, thr=F.thr())
+    st = K.stage(r8, "cpu_throttle_bump", "cpu")
+    _check("[throttle-stage] a bump that took effect is FIRED", (st["fired"], st["detail"]["result"]), (True, "bumped"))
+    # mutation guard: the waiting guard of the throttle decay
+    old = F.rfc(T0 - F.timedelta(days=20))
+    st9 = {"throttle_floor": {"app": 1250}, "throttle_last_event": {"app": old}, "annotations": {},
+           "floor": {}, "last_event": {}, "history": {}}
+    e9, a9, r9, _s = K.build(K.mk_cfg(cpu_throttle_threshold_percent=10, cpu_throttle_floor_decay_days=14,
+                                      oom_floor_decay_step_interval_hours=0),
+                             state=st9, thr=F.thr(running=1250))
+    _check("[throttle-decay] no decay step in the sync that bumps (the stage says waiting; the new floor stands)", (
+        K.stage(r9, "cpu_throttle_decay", "cpu")["detail"]["result"],
+        a9[W.annotation_key(W.THROTTLE_FLOOR_PREFIX, "app")]), ("waiting", "1563m"))
+
+
+def _fix_part_events() -> None:
+    """2, 3 — stale real event vs a newer near-miss; RSS-based near-miss."""
+    F = _fx()
+    K, W, P, M, T0 = F.K, F.W, F.P, F.M, F.T0
+    cfg = K.mk_cfg(mem_near_miss_percent=95)
+    stored = "2026-12-08T11:00:00Z"
+    st = {"floor": {"app": 600 * M}, "last_event": {"app": stored}, "history": {"app": "2026-12-08T11:00:30Z 400Mi→600Mi (×1.5)"},
+          "annotations": {}}
+    stale = W.OomEvent("ns", "api", "app", stored, 400 * M)
+    nm = F.nm_at(F.datetime(2026, 12, 8, 13, 0, tzinfo=F.timezone.utc), trap=600)
+    entry, anns, recs, _s = K.build(cfg, state=st, events={"app": stale}, nm=nm)
+    _check("[stale-oom] a real event already processed does not hide a newer near-miss: it bumps (600Mi x 1.5)", (
+        K.stage(recs, "mem_near_miss")["detail"]["result"], K.ml(entry),
+        anns[W.last_event_annotation_key("app")]), ("bumped", "900Mi", "2026-12-08T13:00:00Z"))
+    fresh = W.OomEvent("ns", "api", "app", "2026-12-08T12:00:00Z", 400 * M)
+    nm_close = F.nm_at(F.datetime(2026, 12, 8, 11, 59, tzinfo=F.timezone.utc))
+    _e, a2, r2, _s = K.build(cfg, state={**st, "floor": {}, "history": {}}, events={"app": fresh}, nm=nm_close)
+    _check("[stale-oom] a fresh kill still takes precedence over the near-miss that led to it",
+           (K.stage(r2, "mem_near_miss")["detail"]["result"], a2[W.last_event_annotation_key("app")]),
+           ("superseded", "2026-12-08T12:00:00Z"))
+    nm_late = F.nm_at(F.datetime(2026, 12, 8, 15, 0, tzinfo=F.timezone.utc), trap=600)
+    e3, a3, r3, _s = K.build(cfg, state={**st, "floor": {}, "history": {}}, events={"app": fresh}, nm=nm_late)
+    _check("[stale-oom] a near-miss hours after the kill is its own event: the kill is bumped now, the stamp stays the kill's",
+           (K.stage(r3, "mem_near_miss")["detail"]["result"], a3[W.last_event_annotation_key("app")]),
+           ("superseded", "2026-12-08T12:00:00Z"))
+    s3 = K.nxt(e3, a3)
+    e4, a4, r4, _s = K.build(cfg, state=s3, events={"app": fresh}, nm=nm_late, now=T0 + F.timedelta(hours=6))
+    _check("[stale-oom] ...and the next sync bumps that near-miss", (
+        K.stage(r4, "mem_near_miss")["detail"]["result"], a4[W.last_event_annotation_key("app")]),
+        ("bumped", "2026-12-08T15:00:00Z"))
+    # item 3: rss
+    _check("[near-miss-rss] memNearMissSignal defaults to rss", ResourceConfig().mem_near_miss_signal, "rss")
+    _check("[near-miss-rss] config, env and annotation", (
+        ResourceConfig.from_dict({"memNearMissSignal": "working_set"}).mem_near_miss_signal,
+        resolve_for_workload(_base_config(), {}, {"kube-resource-updater.memNearMissSignal": "working_set"}
+                             ).resource.mem_near_miss_signal,
+        resolve_for_workload(_base_config(), {}, {"kube-resource-updater.memNearMissSignal": "bogus"}
+                             ).resource.mem_near_miss_signal), ("working_set", "working_set", "rss"))
+    with patch.dict(os.environ, {"MEM_NEAR_MISS_SIGNAL": "working_set"}):
+        _check("[near-miss-rss] env MEM_NEAR_MISS_SIGNAL", ResourceConfig.from_env().mem_near_miss_signal, "working_set")
+    bad = _base_config()
+    bad.resource.mem_near_miss_signal = "cache"
+    try:
+        bad.validate()
+        rej = False
+    except SystemExit:
+        rej = True
+    _check("[near-miss-rss] an unknown signal is rejected at startup", rej, True)
+    c2 = _base_config()
+    c2.resource.mem_near_miss_percent = 97
+    with patch("src.config._log") as lg:
+        try:
+            c2.validate()
+        except SystemExit:
+            pass
+    _check("[near-miss-rss] memNearMissPercent without maxMemoryLimitMi warns at startup",
+           any("maxMemoryLimitMi" in str(c) for c in lg.warning.call_args_list), True)
+    calls = []
+
+    def fake(url, query, kind, ns, c):
+        calls.append((kind, query))
+        return [{"value": [0, "0.5"]}]
+    for sig, num, other in (("rss", "container_memory_rss", "container_memory_working_set_bytes"),
+                            ("working_set", "container_memory_working_set_bytes", "container_memory_rss")):
+        calls.clear()
+        P.reset_safety_cache()
+        with patch.object(P, "_instant_query", side_effect=fake), patch.object(P, "detect_scrape_interval", return_value="15s"):
+            P.query_mem_near_miss("http://p", "acme", "app", "api", "8d", 0.95, signal=sig)
+        q = calls[0][1]
+        _check(f"[near-miss-rss] signal {sig}: the ratio is {num} over the limit, at scrape x 4",
+               (num in q, other in q, "[8d:60s]" in q, "kube_pod_container_resource_limits" in q), (True, False, True, True))
+    _e, _a, _r, spies = K.build(cfg, nm=nm)
+    _check("[near-miss-rss] the pipeline asks for the configured signal",
+           spies["nm"].call_args.kwargs.get("signal"), "rss")
+    _e, _a, _r, spies = K.build(K.mk_cfg(mem_near_miss_percent=95, mem_near_miss_signal="working_set"), nm=nm)
+    _check("[near-miss-rss] ...and working_set when set", spies["nm"].call_args.kwargs.get("signal"), "working_set")
+
+
+def _fix_part_decay() -> None:
+    """4 — decay is time-based, skips on an investigation flag; mutation guards."""
+    F = _fx()
+    K, W, P, M, T0 = F.K, F.W, F.P, F.M, F.T0
+    old = F.rfc(T0 - F.timedelta(days=20))
+    fl = {"floor": {"app": 800 * M}, "last_event": {"app": old}, "history": {"app": "x"}, "annotations": {}}
+    _check("[decay-interval] oomFloorDecayStepIntervalHours defaults to 24",
+           ResourceConfig().oom_floor_decay_step_interval_hours, 24.0)
+    _check("[decay-interval] config / annotation parse it", (
+        ResourceConfig.from_dict({"oomFloorDecayStepIntervalHours": "12"}).oom_floor_decay_step_interval_hours,
+        resolve_for_workload(_base_config(), {}, {"kube-resource-updater.oomFloorDecayStepIntervalHours": "6"}
+                             ).resource.oom_floor_decay_step_interval_hours), (12.0, 6.0))
+    cfg = K.mk_cfg(oom_floor_decay_days=14)
+    state, seq = fl, []
+    for k in range(12):                      # a 6h cron over three days
+        entry, anns, recs, _s = K.build(cfg, state=state, now=T0 + F.timedelta(hours=6 * k))
+        seq.append(W.parse_oom_floors_from_annotations(anns).get("app"))
+        state = K.nxt(entry, anns, live_anns=state["annotations"])
+        state["last_event"] = {"app": old}
+    steps = [k for k in range(12) if k == 0 and seq[0] != 800 * M or (k > 0 and seq[k] != seq[k - 1])]
+    _check("[decay-interval] a 6h cron decays one step per day (syncs 0, 4, 8), not one per sync", steps, [0, 4, 8])
+    _check("[decay-interval] ...each a 10% step", seq[0] == 720 * M and seq[4] == 648 * M, True)
+    _check("[decay-interval] the step time is on the CR", W.OOM_DECAYED_AT_PREFIX + "app" in
+           {k.split("/", 1)[1].rsplit(".", 0)[0] for k in ()} or W.annotation_key(W.OOM_DECAYED_AT_PREFIX, "app") in anns, True)
+    _e, _a, recs0, _s = K.build(K.mk_cfg(oom_floor_decay_days=14, oom_floor_decay_step_interval_hours=0), state=fl)
+    _check("[decay-interval] an interval of 0 steps on every sync", K.stage(recs0, "oom_floor_decay")["detail"]["result"], "stepped")
+    # investigation
+    inv = {**fl, "investigation": {"app": True}}
+    e1, a1, r1, _s = K.build(cfg, state=inv)
+    _check("[decay-investigation] a floor flagged oom-investigation-required does not decay", (
+        K.ml(e1), K.stage(r1, "oom_floor_decay")["detail"].get("result"),
+        K.stage(r1, "oom_floor_decay")["detail"].get("reason")), ("800Mi", "not_applicable", "investigation flag set"))
+    ts = {"throttle_floor": {"app": 1250}, "throttle_last_event": {"app": old}, "throttle_investigation": {"app": True},
+          "annotations": {}, "floor": {}, "last_event": {}, "history": {}}
+    e2, a2, r2, _s = K.build(K.mk_cfg(cpu_throttle_threshold_percent=10, cpu_throttle_floor_decay_days=14),
+                             state=ts, thr=P.Throttle("no_signal"))
+    _check("[decay-investigation] nor does a throttle floor flagged throttle-investigation-required", (
+        K.cl(e2), K.stage(r2, "cpu_throttle_decay", "cpu")["detail"].get("result")), ("1250m", "not_applicable"))
+    # mutation guards
+    kept = K.mk_cfg(oom_floor_decay_days=14, memory_limit_policy="keepLimits")
+    e3, a3, r3, _s = K.build(kept, state=fl, template={"requests": {"memory": "64Mi"}, "limits": {"memory": "512Mi"}})
+    _check("[decay-policy] under a kept memory limit the floor does not decay (it IS the limit)", (
+        K.stage(r3, "oom_floor_decay")["detail"].get("result"), a3[W.floor_annotation_key("app")]),
+        ("not_applicable", "800Mi"))
+    held_live = {**fl, "containers": {"app": {"requests": {"cpu": "200m", "memory": "200Mi"},
+                                              "limits": {"cpu": "800m", "memory": "800Mi"}}}}
+    thr_cfg = dict(min_cpu_change_m=100000, min_cpu_change_percent=100.0,
+                   min_memory_change_mi=100000, min_memory_change_percent=100.0)
+    e4, a4, r4, _s = K.build(K.mk_cfg(oom_floor_decay_days=14, oom_floor_decay_step_interval_hours=0, **thr_cfg),
+                             state=held_live)
+    _check("[decay-hold] the hold path applies the DECAYED floor, not the prior one (request 240Mi, not 267Mi)", (
+        K.stage(r4, "apply_threshold")["fired"], e4["requests"]["memory"]), (True, "240Mi"))
+    # soft OOM containers are OOM containers for the HPA step
+    seen = {}
+
+    from types import SimpleNamespace
+
+    def fake_step(payload, *, derive_only=False, oom_memory_up=False, oom_containers=(), oom_limits=None):
+        seen["containers"] = set(oom_containers)
+        seen["up"] = oom_memory_up
+        return payload, {}, [], {}, SimpleNamespace(flush=lambda: None, outcome="none", plan=[])
+    nm = F.nm_at(F.datetime(2026, 12, 8, 10, 0, tzinfo=F.timezone.utc))
+    K.build(K.mk_cfg(mem_near_miss_percent=95), nm=nm, floor_enabled=False, hpa_step=fake_step)
+    _check("[hpa-soft-oom] a one-shot near-miss bump (no sticky floor) is an OOM container for the HPA step",
+           (seen.get("containers"), seen.get("up")), ({"app"}, True))
+
+
+def _fix_part_reset() -> None:
+    """5 — oomFloorReset and CR recreation do not re-bump from an old near-miss."""
+    F = _fx()
+    K, W, T0 = F.K, F.W, F.T0
+    cfg = K.mk_cfg(mem_near_miss_percent=95)
+    old_nm = F.nm_at(T0 - F.timedelta(days=2))
+    e1, a1, _r, _s = K.build(cfg, nm=old_nm)
+    s1 = K.nxt(e1, a1)
+    day = T0 + F.timedelta(days=1)
+    e2, a2, r2, _s = K.build(cfg, state=s1, nm=old_nm, reset=True, now=day)
+    _check("[reset] oomFloorReset stamps oom-reset-at and the old near-miss does not bump again", (
+        a2.get(W.OOM_RESET_AT_KEY), W.floor_annotation_key("app") in a2,
+        K.stage(r2, "mem_near_miss")["detail"]["result"], K.ml(e2)), (F.rfc(day), False, "deduplicated", "400Mi"))
+    s2 = K.nxt(e2, a2)
+    e3, a3, r3, _s = K.build(cfg, state=s2, nm=old_nm, now=day + F.timedelta(hours=6))
+    _check("[reset] the stamp stays on the CR, so the next sync (annotation removed) still ignores it", (
+        a3.get(W.OOM_RESET_AT_KEY), K.stage(r3, "mem_near_miss")["detail"]["result"]), (F.rfc(day), "deduplicated"))
+    newer = F.nm_at(day + F.timedelta(hours=3), trap=400)
+    e4, a4, r4, _s = K.build(cfg, state=s2, nm=newer, now=day + F.timedelta(hours=6))
+    _check("[reset] a near-miss after the reset counts", (K.stage(r4, "mem_near_miss")["detail"]["result"], K.ml(e4)),
+           ("bumped", "600Mi"))
+    # throttle after a reset: the window shrinks to the time since
+    _e, _a, _r, spies = K.build(K.mk_cfg(cpu_throttle_threshold_percent=10), state=s2, thr=F.thr(),
+                                now=day + F.timedelta(hours=5))
+    _check("[reset] throttle evidence from before the reset is out of the window (5h since)",
+           spies["thr"].call_args.args[4], "5h")
+    # recreation
+    created = F.rfc(T0)
+    s5 = {"floor": {}, "last_event": {}, "history": {}, "annotations": {}, "creation_ts": created,
+          "containers": {"app": {"requests": {"cpu": "200m", "memory": "200Mi"}, "limits": {"cpu": "800m", "memory": "400Mi"}}}}
+    e5, a5, r5, _s = K.build(cfg, state=s5, nm=F.nm_at(T0 - F.timedelta(days=1)), now=T0 + F.timedelta(hours=2))
+    _check("[recreate] a CR created after the near-miss (no annotations on it) does not bump from it", (
+        K.stage(r5, "mem_near_miss")["detail"]["result"], K.ml(e5)), ("deduplicated", "400Mi"))
+    e6, a6, r6, _s = K.build(cfg, state=s5, nm=F.nm_at(T0 + F.timedelta(hours=1)), now=T0 + F.timedelta(hours=2))
+    _check("[recreate] a near-miss after the CR was created counts", K.stage(r6, "mem_near_miss")["detail"]["result"], "bumped")
+    e7, a7, r7, _s = K.build(cfg, nm=F.nm_at(T0 - F.timedelta(days=1)))
+    _check("[recreate] no CR yet (first sync): the near-miss counts", K.stage(r7, "mem_near_miss")["detail"]["result"], "bumped")
+    st = K.nxt(e1, a1, created=created)
+    _check("[recreate] fetch_oom_state carries the creation time", st.get("creation_ts"), created)
+
+
+def _fix_part_cost() -> None:
+    """6 — coarser steps, parallel prefetch, time budget, safety failures never mark a namespace."""
+    F = _fx()
+    K, W, P = F.K, F.W, F.P
+    from src.workload import ContainerRecommendation as _CR, WorkloadRecommendation as _WR
+    _check("[budget] safetyQueryBudgetSeconds defaults to 600 (config + env)", (
+        ResourceConfig().safety_query_budget_seconds, ResourceConfig.from_dict({"safetyQueryBudgetSeconds": "30"}
+                                                                               ).safety_query_budget_seconds), (600, 30))
+    with patch.dict(os.environ, {"SAFETY_QUERY_BUDGET_SECONDS": "45"}):
+        _check("[budget] env SAFETY_QUERY_BUDGET_SECONDS", ResourceConfig.from_env().safety_query_budget_seconds, 45)
+    # failures do not mark the namespace
+    P.reset_query_errors()
+    P.reset_safety_cache()
+    with patch.object(P, "_instant_query", side_effect=RuntimeError("timeout")), \
+            patch.object(P, "detect_scrape_interval", return_value="15s"):
+        P.query_mem_peak("http://p", "acme", "app", "api", "30d")
+        P.query_mem_near_miss("http://p", "acme", "app", "api", "8d", 0.95)
+        P.query_cpu_throttle("http://p", "acme", "app", "api", "7d")
+    _check("[budget] a failed safety query never marks the namespace query-errored (it would block pruning)",
+           P.query_error_namespaces(), set())
+    # budget
+    clock = [0.0]
+    P.reset_safety_cache()
+    calls = []
+    with patch.object(P, "_clock", lambda: clock[0]), patch.object(P, "_log") as lg, \
+            patch.object(P, "_instant_query", side_effect=lambda *a: calls.append(a) or [{"value": [0, "1"]}]), \
+            patch.object(P, "detect_scrape_interval", return_value="15s"):
+        P.begin_safety_phase(10)
+        first = P.query_mem_peak("http://p", "acme", "a", "api", "30d")
+        clock[0] = 11.0
+        second = P.query_mem_peak("http://p", "acme", "b", "api", "30d")
+        third = P.query_mem_near_miss("http://p", "acme", "c", "api", "8d", 0.95)
+        fourth = P.query_cpu_throttle("http://p", "acme", "d", "api", "7d")
+    _check("[budget] after the budget the remaining containers get no signal and make no query",
+           (first is not None, second, third.status, fourth.status, len(calls) == 2), (True, None, "no_signal", "no_signal", True))
+    _check("[budget] ...with ONE warning", sum(1 for c in lg.warning.call_args_list if "budget" in str(c)), 1)
+    P.begin_safety_phase(0)
+    _check("[budget] 0 = no budget", P.safety_budget_exhausted(), False)
+    # parallel prefetch + cache through _build_entries
+    cfg = K.mk_cfg(mem_peak_window="30d", mem_near_miss_percent=95, cpu_throttle_threshold_percent=10)
+    rec = _WR(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+              containers=[_CR(container_name=f"c{i}") for i in range(3)])
+    kinds = []
+
+    def fake(url, q, kind, ns, c):
+        kinds.append((kind, c))
+        return [{"value": [0, "0.5"]}]
+    P.reset_safety_cache()
+    P.reset_query_errors()
+    with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", return_value=K.prom_values()), \
+            patch.object(P, "_instant_query", side_effect=fake), \
+            patch.object(P, "detect_scrape_interval", return_value="15s"):
+        entries, _held = W._build_entries([(rec, cfg)])
+    per = {}
+    for kind, c in kinds:
+        per[(kind, c)] = per.get((kind, c), 0) + 1
+    _check("[prefetch] every safety query ran once per container (prefetched in parallel, then the cache)",
+           (len(entries), max(per.values()), sorted({k for k, _c in per})),
+           (1, 1, ["cpu_limit_running", "cpu_throttle", "cpu_throttle_samples", "cpu_throttle_usage",
+                   "mem_near_miss", "mem_peak", "mem_peak_samples"]))
+    P.reset_safety_cache()
+    cfg0 = K.mk_cfg(mem_peak_window="30d", mem_near_miss_percent=95, cpu_throttle_threshold_percent=10,
+                    safety_query_budget_seconds=1)
+    with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", return_value=K.prom_values()), \
+            patch.object(P, "_clock", side_effect=[0.0] + [99.0] * 500), \
+            patch.object(P, "_instant_query", side_effect=fake), \
+            patch.object(P, "detect_scrape_interval", return_value="15s"):
+        kinds.clear()
+        P.reset_query_errors()
+        entries0, _h = W._build_entries([(rec, cfg0)])
+    _check("[prefetch] an exhausted budget still produces the entry, with no safety query and no namespace error",
+           (len(entries0), [k for k, _c in kinds if k.startswith(("mem_", "cpu_"))], P.query_error_namespaces()),
+           (1, [], set()))
+
+
+def _fix_part_settle() -> None:
+    """The HPA settle must not lower a request to a limit that exists only because of an OOM floor."""
+    from src.writeback import ResourceBounds
+    from src.writeback_webhook import _hpa_settle_container
+    M = 1 << 20
+    rc = ResourceConfig(limit_policy="keepLimits", memory_limit_policy="raiseLimitsIfNeeded", limit_raise_ratio=2.0)
+    bounds = ResourceBounds.from_config(cpu_cap_mult=4.0, mem_cap_mult=1.0, rc=rc)
+    entry = {"name": "c1", "requests": {"cpu": "150m", "memory": "2000Mi"}, "limits": {"memory": "2000Mi"}}
+    out = _hpa_settle_container(entry, bounds, rc=rc, template={"requests": {"cpu": "100m"}}, live=None,
+                                oom_limit=320 * M)
+    _check("[settle] raiseLimitsIfNeeded, no template limit, an OOM floor of 320Mi: the 2000Mi request is "
+           "not lowered to the floor (a growOnly violation), the limit follows it",
+           (out["requests"]["memory"], out["limits"]["memory"]), ("2000Mi", "2000Mi"))
+    # the redistribution pass of the HPA step must not bound an OOM container's memory request either
+    from src.writeback_webhook import _hpa_apply_moves
+    pay = [{"name": "a", "requests": {"memory": "300Mi"}},
+           {"name": "b", "requests": {"memory": "2000Mi"}, "limits": {"memory": "2000Mi"}}]
+
+    def settle(e):
+        if e["name"] == "a":      # a is capped below its share by an invariant
+            return {**e, "requests": {**e["requests"], "memory": "300Mi"}}
+        return e
+    moved = _hpa_apply_moves(pay, {"a": {"memory": 600 * M}, "b": {"memory": 2500 * M}}, settle,
+                             oom_containers={"b"}, bound=lambda name, resource, value: 70 * M)
+    _check("[settle] the HPA redistribution does not cut an OOM container's memory request back to a bound "
+           "(2000Mi must not become 70Mi)", [e["requests"]["memory"] for e in moved if e["name"] == "b"][0] != "70Mi", True)
+    kept = ResourceConfig(limit_policy="keepLimits", memory_limit_policy="keepLimits")
+    out2 = _hpa_settle_container(entry, ResourceBounds.from_config(cpu_cap_mult=4.0, mem_cap_mult=1.0, rc=kept),
+                                 rc=kept, template={}, live=None, oom_limit=320 * M)
+    _check("[settle] keepLimits still clamps the request to the kept (OOM) limit, as documented",
+           (out2["requests"]["memory"], out2["limits"]["memory"]), ("320Mi", "320Mi"))
+
+
+def section_safety_review_fixes() -> None:
+    _section("0.4.0 review fixes (keys, throttle cap, near-miss, decay, reset, cost)")
+    _fix_part_keys()
+    _fix_part_throttle()
+    _fix_part_events()
+    _fix_part_decay()
+    _fix_part_reset()
+    _fix_part_cost()
+    _fix_part_settle()
+
+
 def main() -> int:
     section_grow_shrink()
     section_floors()
@@ -20765,6 +21952,8 @@ def main() -> int:
     section_multi_release_docs()
     section_owner_identity_hardening()
     section_rollout_marker_union()
+    section_memory_safety_and_throttle()
+    section_safety_review_fixes()
     section_pipeline_fuzz()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
