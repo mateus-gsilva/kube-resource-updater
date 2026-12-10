@@ -1115,6 +1115,18 @@ webhook:
   tolerations: []
   ## @param webhook.affinity Affinity rules for webhook pods (empty = the chart applies soft anti-affinity by hostname)
   affinity: {}
+  ## @param webhook.topologySpreadConstraints Topology spread constraints for webhook pods. A constraint without its own `labelSelector` gets the webhook's pod selector, so it spreads the webhook replicas. (The sync CronJob has its own top-level `topologySpreadConstraints`.)
+  ## Example, spread over nodes (soft) and zones (hard):
+  ##
+  ##   topologySpreadConstraints:
+  ##     - maxSkew: 1
+  ##       topologyKey: kubernetes.io/hostname
+  ##       whenUnsatisfiable: ScheduleAnyway
+  ##     - maxSkew: 1
+  ##       topologyKey: topology.kubernetes.io/zone
+  ##       whenUnsatisfiable: DoNotSchedule
+  ##
+  topologySpreadConstraints: []
 
 ## @section Observability
 ## Metrics, traces and decision logs. All of it is optional and off by default.

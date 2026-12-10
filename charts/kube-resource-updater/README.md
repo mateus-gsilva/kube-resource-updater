@@ -390,6 +390,7 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `webhook.nodeSelector` | Node selector for webhook pods | `{}` |
 | `webhook.tolerations` | Tolerations for webhook pods | `[]` |
 | `webhook.affinity` | Affinity rules for webhook pods (empty = the chart applies soft anti-affinity by hostname) | `{}` |
+| `webhook.topologySpreadConstraints` | Topology spread constraints for webhook pods. A constraint without its own `labelSelector` gets the webhook's pod selector, so it spreads the webhook replicas. (The sync CronJob has its own top-level `topologySpreadConstraints`.) Example: `[{maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: ScheduleAnyway}, {maxSkew: 1, topologyKey: topology.kubernetes.io/zone, whenUnsatisfiable: DoNotSchedule}]` | `[]` |
 
 ### Observability
 

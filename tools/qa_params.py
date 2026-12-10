@@ -152,6 +152,7 @@ Run:
 #   section_scrape_interval_config                 config.scrapeInterval — fixed interval, no detection, no warning
 #   section_multi_release_owner                    multi-release — owner label, prune scoping, legacy adoption
 #   section_rollout_replica_dedupe                 autoRollout — replicas dedupe through a resourceVersion-guarded marker
+#   section_chart_webhook_spread                   chart — webhook topologySpreadConstraints
 #   section_pipeline_fuzz                          Seeded pipeline fuzz + regressions (tools/qa_fuzz.py — bridged)
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
@@ -17562,6 +17563,50 @@ def _webhook_chart_tpl(sets, show, values=None):
     return r.returncode, r.stdout + r.stderr
 
 
+def section_chart_webhook_spread() -> None:
+    """Chart: `webhook.topologySpreadConstraints` on the webhook Deployment."""
+    _section("chart — webhook topologySpreadConstraints")
+
+    import yaml as _yaml
+    if _webhook_chart_tpl([], "templates/webhook/deployment.yaml") is None:
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable")
+        return
+
+    def _tpl(sets, show, values=None):
+        return _webhook_chart_tpl(sets, show, values)
+
+    DEP = "templates/webhook/deployment.yaml"
+
+    # ── topologySpreadConstraints ───────────────────────────────────────
+    rc, out = _tpl([], DEP)
+    _check("[spread] default render ok", rc, 0)
+    _check("[spread] default (empty list) renders no topologySpreadConstraints", "topologySpreadConstraints" in out, False)
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        vf = os.path.join(td, "spread.yaml")
+        with open(vf, "w") as fh:
+            fh.write("webhook:\n  replicaCount: 2\n  topologySpreadConstraints:\n"
+                     "    - maxSkew: 1\n      topologyKey: kubernetes.io/hostname\n"
+                     "      whenUnsatisfiable: ScheduleAnyway\n"
+                     "    - maxSkew: 1\n      topologyKey: topology.kubernetes.io/zone\n"
+                     "      whenUnsatisfiable: DoNotSchedule\n"
+                     "      labelSelector:\n        matchLabels:\n          custom: label\n")
+        rc, out = _tpl([], DEP, [vf])
+        _check("[spread] render with constraints ok", rc, 0)
+        doc = _yaml.safe_load(out) if rc == 0 else {}
+        tsc = (((doc.get("spec") or {}).get("template") or {}).get("spec") or {}).get("topologySpreadConstraints") or []
+        _check("[spread] two constraints rendered (hostname + zone)",
+               [c.get("topologyKey") for c in tsc], ["kubernetes.io/hostname", "topology.kubernetes.io/zone"])
+        sel_labels = ((doc.get("spec") or {}).get("selector") or {}).get("matchLabels") or {}
+        _check("[spread] a constraint without labelSelector gets the webhook's pod selector",
+               (tsc[0].get("labelSelector") or {}).get("matchLabels") if tsc else None, sel_labels)
+        _check("[spread] a constraint with its own labelSelector keeps it",
+               (tsc[1].get("labelSelector") or {}).get("matchLabels") if len(tsc) > 1 else None, {"custom": "label"})
+    rc, _o = _tpl(["webhook.topologySpreadConstraints=nope"], DEP)
+    _check("[spread] a non-list value is rejected by the schema", rc != 0, True)
+
+
 def section_pipeline_fuzz() -> None:
     """Bridges tools/qa_fuzz.py: a seeded fuzz of the per-workload pipeline across three syncs
     plus the regressions of the cross-feature review. Its PASS/FAIL lines print inline."""
@@ -20215,6 +20260,7 @@ def main() -> int:
     section_scrape_interval_config()
     section_multi_release_owner()
     section_rollout_replica_dedupe()
+    section_chart_webhook_spread()
     section_pipeline_fuzz()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
