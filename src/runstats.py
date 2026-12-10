@@ -41,6 +41,27 @@ DEFAULT_PER_CONTAINER_MAX = 2000
 UPDATED, UNCHANGED, HELD, SKIPPED, ERROR = "updated", "unchanged", "held", "skipped", "error"
 
 
+# Safety-signal vocabulary (label values of `resource_updater_sync_safety_signals`): the
+# opt-in memory-safety and throttle features, and what each did for one container in the
+# run. Anything else is counted as `other`, so the label set stays bounded.
+_DECAY_RESULTS = ("stepped", "removed", "waiting", "no_event_time", "not_applicable")
+SAFETY_SIGNALS: dict[str, tuple[str, ...]] = {
+    # memPeakWindow: the limit was raised to the peak bound / was already above it / no data
+    "mem_peak": ("raised", "covered", "no_data", "not_applicable"),
+    # memNearMissPercent: a soft OOM took the bump / the sticky floor already covered it /
+    # the peak stayed below the threshold / the same near-miss was already handled /
+    # a real OOM of the same container took precedence / no limit series or timestamp /
+    # the bump was taken back (shrinkOnly, the runaway-bump cap) / not applicable
+    "near_miss": ("bumped", "covered", "below_threshold", "deduplicated", "superseded",
+                  "no_signal", "suppressed", "not_applicable"),
+    "oom_floor_decay": _DECAY_RESULTS,
+    # cpuThrottleThresholdPercent
+    "cpu_throttle": ("bumped", "covered", "at_ceiling", "below_threshold", "insufficient_samples",
+                     "no_signal", "no_limit", "suppressed", "not_applicable"),
+    "throttle_floor_decay": _DECAY_RESULTS,
+}
+
+
 def _env_true(name: str, default: bool = False) -> bool:
     raw = os.environ.get(name)
     return default if raw is None else raw.strip().lower() in _TRUE
@@ -78,6 +99,7 @@ class RunStats:
     workloads: Counter = field(default_factory=Counter)             # (ns, outcome, reason)
     clamps: Counter = field(default_factory=Counter)                # (ns, stage)
     hpa: Counter = field(default_factory=Counter)                   # (ns, outcome)
+    safety: Counter = field(default_factory=Counter)                # (ns, signal, result)
     issues: Counter = field(default_factory=Counter)                # (ns, issue)
     queries: Counter = field(default_factory=Counter)               # (kind, result)
     query_seconds: list = field(default_factory=list)               # (kind, seconds)
@@ -326,6 +348,15 @@ def hpa_outcome(namespace: str, outcome: str) -> None:
     if _current is None or outcome in ("none", "ignore"):
         return
     _current.hpa[(namespace, outcome if outcome in HPA_OUTCOMES else "other")] += 1
+
+
+@_safe
+def safety_signal(namespace: str, signal: str, result: str) -> None:
+    """Count what one safety feature did for one container (fixed vocabulary
+    `SAFETY_SIGNALS`; an unknown signal is ignored, an unknown result is `other`)."""
+    if _current is None or signal not in SAFETY_SIGNALS:
+        return
+    _current.safety[(namespace, signal, result if result in SAFETY_SIGNALS[signal] else "other")] += 1
 
 
 @_safe
@@ -602,6 +633,8 @@ def _publish(stats: RunStats, status: str, duration: float) -> None:
         m.set("resource_updater_sync_clamps_fired", n, namespace=ns, stage=stage)
     for (ns, outcome), n in sorted(stats.hpa.items()):
         m.set("resource_updater_sync_hpa_workloads", n, namespace=ns, outcome=outcome)
+    for (ns, signal, result), n in sorted(stats.safety.items()):
+        m.set("resource_updater_sync_safety_signals", n, namespace=ns, signal=signal, result=result)
     try:
         from . import prometheus as _prom
         for ns in sorted(_prom.query_error_namespaces()):

@@ -155,6 +155,13 @@ CATALOG: tuple[Spec, ...] = (
        "raised_for_headroom | saturated_increase | skipped | unusable | held_unknown | other) in the "
        "last run. Workloads without an autoscaler in play are not counted.",
        ("namespace", "outcome")),
+    _g(PS + "safety_signals",
+       "Containers an opt-in safety feature evaluated in the last run, by signal (mem_peak | near_miss | "
+       "oom_floor_decay | cpu_throttle | throttle_floor_decay) and what it did (a fixed vocabulary per "
+       "signal: raised | covered | no_data | bumped | below_threshold | deduplicated | superseded | "
+       "no_signal | suppressed | stepped | removed | waiting | no_event_time | at_ceiling | "
+       "insufficient_samples | no_limit | not_applicable | other). Features that are off count nothing.",
+       ("namespace", "signal", "result")),
     _g(PS + "namespace_issues",
        "Namespaces where discovery, the live-CR read or Prometheus queries failed in the last run.",
        ("namespace", "issue")),

@@ -28,7 +28,9 @@ Schema `kru.decision/v1` (documented in docs/reference.md):
   flags          policy switches (growOnly, shrinkOnly, dryRun, ...)
   inputs         prometheus raw + after-margin, the goal preset and the percentile /
                  margin it resolved to, sample coverage, restarts, live CR,
-                 pod-template values, OOM state, the queries that ran
+                 pod-template values, OOM state, what the opt-in safety features
+                 measured (`safety`: long peak, near-miss, CPU throttle), the
+                 queries that ran
   error          the exception TYPE when outcome is error (never its message), else null
   stages[]       STAGES in order; each {stage, evaluated, fired, before, after, detail}
   emitted        the strings written to the CR, or null
@@ -64,8 +66,14 @@ STAGES = (
     "source",               # 1   where the starting values came from (detail.source)
     "bounds_initial",       # 1   floors / ceilings / rounding applied to the Prometheus values
     "limit_policy_seed",    # 1b  keepLimits / raiseLimitsIfNeeded start from the template limit
-    "oom_bump",             # 2   fresh OOMKilled event raises the memory limit
+    "mem_near_miss",        # 2a  working set reached memNearMissPercent of the limit: a soft OOM (verdict)
+    "oom_bump",             # 2   fresh OOMKilled event (or near-miss) raises the memory limit
+    "oom_floor_decay",      # 3a  sticky floor steps down after oomFloorDecayDays without an event (verdict)
     "oom_floor",            # 3   sticky floor from earlier bumps
+    "mem_peak_floor",       # 3b  memory limit never below the memPeakWindow peak + margin
+    "cpu_throttle_bump",    # 3c  throttled p95 above the threshold raises the CPU limit
+    "cpu_throttle_decay",   # 3d  throttle floor steps down after cpuThrottleFloorDecayDays (verdict)
+    "cpu_throttle_floor",   # 3e  sticky throttle floor
     "grow_shrink",          # 4   growOnly / shrinkOnly against the live CR
     "max_change",           # 4b  maxChangePercent per-sync cap
     "ceilings_final",       # 5   max* ceilings re-applied (also to values kept from the live CR)
@@ -78,8 +86,14 @@ STAGES = (
     "apply_threshold",      # 7   workload-wide deadband: held (kept live values) or written
 )
 
+# Stages that concern one resource only: the other resource's record lists them as
+# not evaluated (they cannot touch it).
+_STAGE_RESOURCE = {"mem_near_miss": "memory", "oom_floor_decay": "memory", "mem_peak_floor": "memory",
+                   "cpu_throttle_bump": "cpu", "cpu_throttle_decay": "cpu", "cpu_throttle_floor": "cpu"}
+
 # Stages whose `fired` is a verdict, not "the value changed".
-_VERDICT_STAGES = ("health_gate", "source", "apply_threshold")
+_VERDICT_STAGES = ("health_gate", "source", "apply_threshold", "mem_near_miss",
+                   "oom_floor_decay", "cpu_throttle_decay")
 
 _TRUE = ("1", "true", "yes", "on")
 
@@ -161,6 +175,7 @@ class ContainerDecision:
         self.queries: list[dict] = []
         self.oom_event: dict | None = None
         self.oom_bump: dict | None = None
+        self.safety: dict[str, dict] = {}
         self.error: str | None = None
         self._stages: dict[str, dict] = {}
         self._order: list[str] = []
@@ -286,9 +301,14 @@ class ContainerDecision:
             reason = "prometheus_query_failed"
         self.outcome, self.reason = "omitted", reason
 
-    def oom_event_seen(self, *, trap_limit_bytes: int, finished_at: str, fresh: bool) -> None:
+    def oom_event_seen(self, *, trap_limit_bytes: int, finished_at: str, fresh: bool,
+                       kind: str = "oom") -> None:
         self.oom_event = {"trap_limit_bytes": trap_limit_bytes, "finished_at": finished_at,
-                          "fresh": fresh}
+                          "fresh": fresh, "kind": kind}
+
+    def note_safety(self, signal: str, **facts: Any) -> None:
+        """What a safety signal (`mem_peak`, `near_miss`, `cpu_throttle`) measured and decided."""
+        self.safety[signal] = {k: v for k, v in facts.items() if v is not None}
 
     def oom_applied(self, *, from_bytes: int, to_bytes: int, factor: float) -> None:
         self.oom_bump = {"from_bytes": from_bytes, "to_bytes": to_bytes, "factor": factor}
@@ -397,7 +417,7 @@ class ContainerDecision:
         ordered = [n for n in STAGES] + [n for n in self._order if n not in STAGES]
         for name in ordered:
             st = self._stages.get(name)
-            if st is None or not st["evaluated"]:
+            if st is None or not st["evaluated"] or _STAGE_RESOURCE.get(name, resource) != resource:
                 stages.append({"stage": name, "evaluated": False, "fired": False})
                 continue
             b = (st["_before"] or {}).get(resource) if st["_before"] else None
@@ -432,6 +452,9 @@ class ContainerDecision:
                 "template": (self.template or {}).get(resource) if self.template else None,
                 "oom": ({"prior_floor_bytes": self.oom_prior["floor_bytes"], "event": self.oom_event,
                          "bump": self.oom_bump} if resource == "memory" else None),
+                "safety": ({k: v for k, v in self.safety.items() if k in
+                            (("mem_peak", "near_miss") if resource == "memory" else ("cpu_throttle",))}
+                           or None),
                 "queries": self.queries or None,
             },
             "stages": stages,
