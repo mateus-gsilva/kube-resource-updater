@@ -93,7 +93,7 @@ _STAGE_RESOURCE = {"mem_near_miss": "memory", "oom_floor_decay": "memory", "mem_
 
 # Stages whose `fired` is a verdict, not "the value changed".
 _VERDICT_STAGES = ("health_gate", "source", "apply_threshold", "mem_near_miss",
-                   "oom_floor_decay", "cpu_throttle_decay")
+                   "oom_floor_decay", "cpu_throttle_bump", "cpu_throttle_decay")
 
 _TRUE = ("1", "true", "yes", "on")
 
@@ -286,6 +286,16 @@ class ContainerDecision:
         if entry is not None:
             after = flatten({"requests": entry.get("requests"), "limits": entry.get("limits")})
         self._record("hpa", after, evaluated=True, detail=detail)
+
+    def amend_stage(self, name: str, *, fired: bool | None = None, **detail: Any) -> None:
+        """Correct a stage recorded earlier once its outcome is known (a bump the pipeline then
+        took back is not FIRED). Only the verdict and the detail change, not the values."""
+        st = self._stages.get(name)
+        if st is None or not st.get("evaluated"):
+            return
+        if fired is not None:
+            st["fired"] = bool(fired)
+        st["detail"] = {**(st.get("detail") or {}), **detail}
 
     def fail(self, error_type: str) -> None:
         """The workload's computation raised: nothing was emitted for this container."""

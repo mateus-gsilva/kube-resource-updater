@@ -56,8 +56,9 @@ SAFETY_SIGNALS: dict[str, tuple[str, ...]] = {
                   "no_signal", "suppressed", "not_applicable"),
     "oom_floor_decay": _DECAY_RESULTS,
     # cpuThrottleThresholdPercent
+    # low_usage: throttled while using well under the limit; capped: cpuThrottleMaxBumps reached
     "cpu_throttle": ("bumped", "covered", "at_ceiling", "below_threshold", "insufficient_samples",
-                     "no_signal", "no_limit", "suppressed", "not_applicable"),
+                     "no_signal", "no_limit", "low_usage", "capped", "suppressed", "not_applicable"),
     "throttle_floor_decay": _DECAY_RESULTS,
 }
 

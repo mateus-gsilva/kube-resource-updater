@@ -19,6 +19,7 @@ All file/git plumbing is shared with src/writeback.py via helper imports.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -26,7 +27,7 @@ import subprocess
 import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 from typing import TYPE_CHECKING
 
@@ -630,6 +631,14 @@ def _build_entries(
     # disambiguated with a kind prefix.
     collision_keys = cr_name_collisions([rec for rec, _ in workloads_with_configs])
 
+    # The safety queries (long peak, near-miss, throttle) are optional by nature: they run in the
+    # worker pool before the per-workload pass, under one time budget, and what is not read in time
+    # is "no signal" (see `prometheus.begin_safety_phase`).
+    _prom.begin_safety_phase(max((cfg.resource.safety_query_budget_seconds
+                                  for _r, cfg in workloads_with_configs), default=0))
+    _prefetch_safety(workloads_with_configs, state_lookup, collision_keys, eligibility_lookup,
+                     floor_reset_lookup)
+
     for rec, cfg in workloads_with_configs:
         _runstats.begin_workload(rec)
         wl_key = (rec.namespace, rec.target_name)
@@ -758,6 +767,7 @@ def _build_entries(
     _runstats.end_scopes()
     for entry in out:
         entry.owner = owner
+    _prom.end_safety_phase()
     return out, held_report
 
 
@@ -1397,19 +1407,25 @@ def fetch_oom_state(
                 containers[cname] = {"requests": dict(c.get("requests") or {})}
                 if "limits" in c:
                     containers[cname]["limits"] = dict(c.get("limits") or {})
+            cnames = list(containers)
             out[(ns, cr_name)] = {
-                "floor": parse_oom_floors_from_annotations(anns),
-                "last_event": parse_oom_last_events_from_annotations(anns),
-                "history": parse_oom_boost_history_from_annotations(anns),
+                "floor": parse_oom_floors_from_annotations(anns, cnames),
+                "last_event": parse_oom_last_events_from_annotations(anns, cnames),
+                "history": parse_oom_boost_history_from_annotations(anns, cnames),
                 # Sticky investigation-required flag per
                 # container, set after `_OOM_BUMPS_BEFORE_INVESTIGATION`
                 # consecutive bumps. Cleared by `oomFloorReset: true`.
-                "investigation": parse_oom_investigation_from_annotations(anns),
+                "investigation": parse_oom_investigation_from_annotations(anns, cnames),
                 # Floor decay backoff and the throttle floor family (opt-in features).
-                "decay_backoff": parse_decay_backoff_from_annotations(anns),
-                "throttle_floor": parse_throttle_floors_from_annotations(anns),
-                "throttle_last_event": parse_throttle_last_events_from_annotations(anns),
-                "throttle_backoff": parse_throttle_backoff_from_annotations(anns),
+                "decay_backoff": parse_decay_backoff_from_annotations(anns, cnames),
+                "throttle_floor": parse_throttle_floors_from_annotations(anns, cnames),
+                "throttle_last_event": parse_throttle_last_events_from_annotations(anns, cnames),
+                "throttle_backoff": parse_throttle_backoff_from_annotations(anns, cnames),
+                **parse_safety_state_from_annotations(anns, cnames),
+                # When `oomFloorReset` last cleared the state, and when the live CR was created:
+                # near-miss / throttle evidence older than either is not this CR's to act on.
+                "reset_at": (anns.get(OOM_RESET_AT_KEY) or "") if _parse_rfc3339(anns.get(OOM_RESET_AT_KEY)) else "",
+                "creation_ts": _normalize_rfc3339(meta.get("creationTimestamp")) or "",
                 "annotations": dict(anns),
                 "labels": dict(meta.get("labels") or {}),
                 "containers": containers,
@@ -1482,9 +1498,48 @@ OOM_DECAY_BACKOFF_PREFIX = "kube-resource-updater.io/oom-decay-backoff."
 THROTTLE_FLOOR_PREFIX = "kube-resource-updater.io/throttle-floor."
 THROTTLE_LAST_EVENT_PREFIX = "kube-resource-updater.io/throttle-last-event."
 THROTTLE_BACKOFF_PREFIX = "kube-resource-updater.io/throttle-decay-backoff."
+# Bumps in a row the throttle has not cleared from; the container is flagged
+# `throttle-investigation-required` at `cpuThrottleMaxBumps`. `*-decayed-at` is when a floor last
+# stepped down (the decay is time-based: one step per `oomFloorDecayStepIntervalHours`).
+THROTTLE_BUMPS_PREFIX = "kube-resource-updater.io/throttle-bumps."
+THROTTLE_INVESTIGATION_PREFIX = "kube-resource-updater.io/throttle-investigation-required."
+OOM_DECAYED_AT_PREFIX = "kube-resource-updater.io/oom-floor-decayed-at."
+THROTTLE_DECAYED_AT_PREFIX = "kube-resource-updater.io/throttle-floor-decayed-at."
+# One CR-level stamp: when `oomFloorReset` last cleared the state. A near-miss (and throttle
+# evidence) older than it is the history the operator just discarded.
+OOM_RESET_AT_KEY = "kube-resource-updater.io/oom-reset-at"
 _SAFETY_ANNOTATION_PREFIXES = (OOM_DECAY_BACKOFF_PREFIX, THROTTLE_FLOOR_PREFIX,
-                               THROTTLE_LAST_EVENT_PREFIX, THROTTLE_BACKOFF_PREFIX)
+                               THROTTLE_LAST_EVENT_PREFIX, THROTTLE_BACKOFF_PREFIX,
+                               THROTTLE_BUMPS_PREFIX, THROTTLE_INVESTIGATION_PREFIX,
+                               OOM_DECAYED_AT_PREFIX, THROTTLE_DECAYED_AT_PREFIX)
 DECAY_BACKOFF_CAP = 8
+_ANNOTATION_NAME_MAX = 63
+
+
+def _key_suffix(prefix: str, container: str) -> str:
+    """The container part of a per-container annotation key. An annotation key's name is at most
+    63 characters (`throttle-investigation-required.` alone is 32), so a container name that does
+    not fit after the prefix is cut and followed by `-` and 8 hex digits of its SHA-1; one that fits
+    is used as is (the historical key, so existing CRs read back unchanged)."""
+    room = _ANNOTATION_NAME_MAX - len(prefix.rsplit("/", 1)[-1])
+    if len(container) <= room:
+        return container
+    digest = hashlib.sha1(container.encode()).hexdigest()[:8]
+    return f"{container[:max(1, room - 9)]}-{digest}"
+
+
+def annotation_key(prefix: str, container: str) -> str:
+    """The annotation key a per-container fact is stored under (see `_key_suffix`)."""
+    return f"{prefix}{_key_suffix(prefix, container)}"
+
+
+def _alias_hashed(out: dict, prefix: str, containers) -> dict:
+    """Re-key entries stored under a shortened (hashed) suffix to the container's own name."""
+    for name in containers or ():
+        short = _key_suffix(prefix, name)
+        if short != name and short in out:
+            out[name] = out.pop(short)
+    return out
 
 # Legacy single-key forms.
 _LEGACY_OOM_FLOOR_KEY = "kube-resource-updater.io/oom-floor"
@@ -1514,6 +1569,7 @@ def _is_oom_annotation(key: str) -> bool:
         or key.startswith(OOM_LAST_EVENT_PREFIX)
         or key.startswith(OOM_BOOST_HISTORY_PREFIX)
         or key.startswith(_SAFETY_ANNOTATION_PREFIXES)
+        or key == OOM_RESET_AT_KEY
         or key in (_LEGACY_OOM_FLOOR_KEY, _LEGACY_OOM_LAST_EVENT_KEY,
                    _LEGACY_OOM_BOOST_HISTORY_KEY)
     )
@@ -1559,7 +1615,7 @@ def _parse_legacy_csv(annotation_value: str, value_parser=lambda v: v) -> dict[s
     return out
 
 
-def parse_oom_floors_from_annotations(annotations: dict[str, str] | None) -> dict[str, int]:
+def parse_oom_floors_from_annotations(annotations: dict[str, str] | None, containers=()) -> dict[str, int]:
     """Read OOM floor entries from a CR's annotations dict.
 
     Returns `{container: bytes}`. Reads BOTH the per-container prefix
@@ -1582,10 +1638,10 @@ def parse_oom_floors_from_annotations(annotations: dict[str, str] | None) -> dic
             out[container] = _parse_memory_bytes(v)
         except (ValueError, TypeError):
             continue
-    return out
+    return _alias_hashed(out, OOM_FLOOR_PREFIX, containers)
 
 
-def parse_oom_last_events_from_annotations(annotations: dict[str, str] | None) -> dict[str, str]:
+def parse_oom_last_events_from_annotations(annotations: dict[str, str] | None, containers=()) -> dict[str, str]:
     """Read per-container `finishedAt` dedupe keys.
 
     Same dual-format support as `parse_oom_floors_from_annotations`.
@@ -1603,10 +1659,10 @@ def parse_oom_last_events_from_annotations(annotations: dict[str, str] | None) -
         container = k[len(OOM_LAST_EVENT_PREFIX):]
         if container and v:
             out[container] = v
-    return out
+    return _alias_hashed(out, OOM_LAST_EVENT_PREFIX, containers)
 
 
-def parse_oom_boost_history_from_annotations(annotations: dict[str, str] | None) -> dict[str, str]:
+def parse_oom_boost_history_from_annotations(annotations: dict[str, str] | None, containers=()) -> dict[str, str]:
     """Read per-container OOM boost history (multi-line strings).
 
     Same dual-format support, but the legacy single-key CSV is rendered
@@ -1624,31 +1680,31 @@ def parse_oom_boost_history_from_annotations(annotations: dict[str, str] | None)
         container = k[len(OOM_BOOST_HISTORY_PREFIX):]
         if container and v:
             out[container] = v
-    return out
+    return _alias_hashed(out, OOM_BOOST_HISTORY_PREFIX, containers)
 
 
 def floor_annotation_key(container: str) -> str:
-    """`OOM_FLOOR_PREFIX + container` — call this rather than concatenating
-    by hand, so the prefix can change in one place.
+    """The `oom-floor.<container>` key — call this rather than concatenating
+    by hand, so the prefix and the 63-character rule live in one place.
     """
-    return f"{OOM_FLOOR_PREFIX}{container}"
+    return annotation_key(OOM_FLOOR_PREFIX, container)
 
 
 def last_event_annotation_key(container: str) -> str:
-    return f"{OOM_LAST_EVENT_PREFIX}{container}"
+    return annotation_key(OOM_LAST_EVENT_PREFIX, container)
 
 
 def history_annotation_key(container: str) -> str:
-    return f"{OOM_BOOST_HISTORY_PREFIX}{container}"
+    return annotation_key(OOM_BOOST_HISTORY_PREFIX, container)
 
 
 def investigation_annotation_key(container: str) -> str:
     """Annotation key for the runaway-bump investigation flag."""
-    return f"{OOM_INVESTIGATION_PREFIX}{container}"
+    return annotation_key(OOM_INVESTIGATION_PREFIX, container)
 
 
 def parse_oom_investigation_from_annotations(
-    annotations: dict[str, str] | None,
+    annotations: dict[str, str] | None, containers=(),
 ) -> dict[str, bool]:
     """Round-trip read for `oom-investigation-required.<container>` annotations.
 
@@ -1670,7 +1726,7 @@ def parse_oom_investigation_from_annotations(
             continue
         if str(value).lower() in ("true", "1", "yes"):
             out[container] = True
-    return out
+    return _alias_hashed(out, OOM_INVESTIGATION_PREFIX, containers)
 
 
 def _parse_prefixed(annotations: "dict[str, str] | None", prefix: str, parse) -> dict:
@@ -1704,24 +1760,58 @@ def _parse_throttle_floor(value: str) -> int:
     return m
 
 
-def parse_decay_backoff_from_annotations(annotations: dict[str, str] | None) -> dict[str, int]:
+def _parse_flag(value: str) -> bool:
+    if str(value).lower() not in ("true", "1", "yes"):
+        raise ValueError(value)
+    return True
+
+
+def _parse_count(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise ValueError(value)
+    return n
+
+
+def _parse_stamp(value: str) -> str:
+    if _parse_rfc3339(value) is None:
+        raise ValueError(value)
+    return value
+
+
+def parse_decay_backoff_from_annotations(annotations: dict[str, str] | None, containers=()) -> dict[str, int]:
     """`oom-decay-backoff.<container>` -> `{container: 1..8}`."""
-    return _parse_prefixed(annotations, OOM_DECAY_BACKOFF_PREFIX, _parse_backoff)
+    return _alias_hashed(_parse_prefixed(annotations, OOM_DECAY_BACKOFF_PREFIX, _parse_backoff),
+                         OOM_DECAY_BACKOFF_PREFIX, containers)
 
 
-def parse_throttle_floors_from_annotations(annotations: dict[str, str] | None) -> dict[str, int]:
+def parse_throttle_floors_from_annotations(annotations: dict[str, str] | None, containers=()) -> dict[str, int]:
     """`throttle-floor.<container>` -> `{container: millicores}`."""
-    return _parse_prefixed(annotations, THROTTLE_FLOOR_PREFIX, _parse_throttle_floor)
+    return _alias_hashed(_parse_prefixed(annotations, THROTTLE_FLOOR_PREFIX, _parse_throttle_floor),
+                         THROTTLE_FLOOR_PREFIX, containers)
 
 
-def parse_throttle_last_events_from_annotations(annotations: dict[str, str] | None) -> dict[str, str]:
+def parse_throttle_last_events_from_annotations(annotations: dict[str, str] | None, containers=()) -> dict[str, str]:
     """`throttle-last-event.<container>` -> `{container: RFC3339Z}`."""
-    return _parse_prefixed(annotations, THROTTLE_LAST_EVENT_PREFIX, str)
+    return _alias_hashed(_parse_prefixed(annotations, THROTTLE_LAST_EVENT_PREFIX, str),
+                         THROTTLE_LAST_EVENT_PREFIX, containers)
 
 
-def parse_throttle_backoff_from_annotations(annotations: dict[str, str] | None) -> dict[str, int]:
+def parse_throttle_backoff_from_annotations(annotations: dict[str, str] | None, containers=()) -> dict[str, int]:
     """`throttle-decay-backoff.<container>` -> `{container: 1..8}`."""
-    return _parse_prefixed(annotations, THROTTLE_BACKOFF_PREFIX, _parse_backoff)
+    return _alias_hashed(_parse_prefixed(annotations, THROTTLE_BACKOFF_PREFIX, _parse_backoff),
+                         THROTTLE_BACKOFF_PREFIX, containers)
+
+
+def parse_safety_state_from_annotations(annotations: dict[str, str] | None, containers=()) -> dict:
+    """The remaining per-container facts of the safety features, keyed like `fetch_oom_state`'s entry:
+    `throttle_bumps`, `throttle_investigation`, `decayed_at`, `throttle_decayed_at`."""
+    def fam(prefix, parse):
+        return _alias_hashed(_parse_prefixed(annotations, prefix, parse), prefix, containers)
+    return {"throttle_bumps": fam(THROTTLE_BUMPS_PREFIX, _parse_count),
+            "throttle_investigation": fam(THROTTLE_INVESTIGATION_PREFIX, _parse_flag),
+            "decayed_at": fam(OOM_DECAYED_AT_PREFIX, _parse_stamp),
+            "throttle_decayed_at": fam(THROTTLE_DECAYED_AT_PREFIX, _parse_stamp)}
 
 
 def _count_history_entries(prev_history: str) -> int:
@@ -1786,6 +1876,87 @@ def _log_grow_shrink_clamp(
         "  ".join(diffs),
         flag,
     )
+
+
+# A near-miss this close to a kill (or before it) is the same event.
+_NM_SAME_EVENT_MIN = 10
+
+
+def _container_cutoff(reset_at: str, created_at: str, seen: bool) -> str:
+    """RFC3339Z time before which near-miss / throttle evidence is not this CR's to act on: the last
+    `oomFloorReset`, and, for a container the CR has no record of, the CR's own creation (a
+    recreated CR has no annotations, but the evidence window still holds the old history)."""
+    cutoff = reset_at or ""
+    if created_at and not seen:
+        cutoff = max(cutoff, created_at)
+    return cutoff
+
+
+def _safety_window(base: str, cutoff: str, now: datetime) -> str:
+    """`base` (a Prometheus window), shortened to whole hours since `cutoff` when that is shorter."""
+    when = _parse_rfc3339(cutoff)
+    if when is None:
+        return base
+    secs = int((now - when).total_seconds())
+    if secs >= _prom.window_seconds(base):
+        return base
+    return f"{max(1, secs // 3600)}h"
+
+
+def _peak_call(cfg, rec, name: str) -> tuple[tuple, dict]:
+    return (cfg.prometheus_url, rec.namespace, name, rec.target_name, cfg.resource.mem_peak_window), {}
+
+
+def _nm_call(cfg, rec, name: str) -> tuple[tuple, dict]:
+    rc = cfg.resource
+    return ((cfg.prometheus_url, rec.namespace, name, rec.target_name, rc.mem_request_window,
+             rc.mem_near_miss_percent / 100.0), {"signal": rc.mem_near_miss_signal})
+
+
+def _thr_call(cfg, rec, name: str, floor_m: int, cutoff: str, now: datetime) -> tuple[tuple, dict]:
+    rc = cfg.resource
+    return ((cfg.prometheus_url, rec.namespace, name, rec.target_name,
+             _safety_window(rc.cpu_limit_window, cutoff, now)),
+            {"floor_m": floor_m, "min_ratio": rc.cpu_throttle_threshold_percent / 100.0})
+
+
+def _prefetch_safety(workloads_with_configs, state_lookup, collision_keys, eligibility_lookup,
+                     floor_reset_lookup, max_workers: int = 4) -> None:
+    """Issue every safety query the per-workload pass will ask, in parallel, so it finds them cached.
+
+    The arguments come from the same `_peak_call` / `_nm_call` / `_thr_call` the pipeline uses, so
+    a call that differs only costs a sequential query later, never a wrong answer. Gated only on
+    what is static (the knob, the policy, the opt-in); anything else the pipeline still decides."""
+    now = _utcnow()
+    calls = []
+    for rec, cfg in workloads_with_configs:
+        rc = cfg.resource
+        if not cfg.prometheus_url or getattr(rec, "resolve_failed", False):
+            continue
+        wl_key = (rec.namespace, rec.target_name)
+        state = state_lookup.get((rec.namespace, cr_name_for(rec, collision_keys))) or {}
+        reset = floor_reset_lookup.get(wl_key, False)
+        skip = {n for n in (getattr(rec, "skip_containers", None) or []) if n}
+        for c in rec.containers:
+            name = c.container_name
+            if name in skip:
+                continue
+            if rc.mem_peak_window and rc.effective_memory_limit_policy == _LP_COMPUTE:
+                a, k = _peak_call(cfg, rec, name)
+                calls.append(lambda a=a, k=k: _prom.query_mem_peak(*a, **k))
+            reset_at = _rfc3339(now) if reset else (state.get("reset_at") or "")
+            created = state.get("creation_ts") or ""
+            if (rc.mem_near_miss_percent > 0 and rc.oom_detection_enabled
+                    and eligibility_lookup.get(wl_key, True)):
+                a, k = _nm_call(cfg, rec, name)
+                calls.append(lambda a=a, k=k: _prom.query_mem_near_miss(*a, **k))
+            if (rc.cpu_throttle_threshold_percent > 0 and rc.emit_cpu_limits
+                    and rc.effective_cpu_limit_policy == _LP_COMPUTE):
+                floor_m = 0 if reset else (state.get("throttle_floor") or {}).get(name, 0)
+                seen = (not reset) and name in (state.get("throttle_last_event") or {})
+                a, k = _thr_call(cfg, rec, name, floor_m, _container_cutoff(reset_at, created, seen), now)
+                calls.append(lambda a=a, k=k: _prom.query_cpu_throttle(*a, **k))
+    _prom.prefetch_safety_parallel(calls, max_workers=max_workers)
 
 
 def _build_containers_payload(
@@ -1936,7 +2107,14 @@ def _build_containers_payload(
     prior_thr_floor: dict[str, int] = (oom_state or {}).get("throttle_floor") or {}
     prior_thr_last: dict[str, str] = (oom_state or {}).get("throttle_last_event") or {}
     prior_thr_backoff: dict[str, int] = (oom_state or {}).get("throttle_backoff") or {}
+    prior_thr_bumps: dict[str, int] = (oom_state or {}).get("throttle_bumps") or {}
+    prior_thr_inv: dict[str, bool] = (oom_state or {}).get("throttle_investigation") or {}
+    prior_decayed_at: dict[str, str] = (oom_state or {}).get("decayed_at") or {}
+    prior_thr_decayed_at: dict[str, str] = (oom_state or {}).get("throttle_decayed_at") or {}
+    prior_reset_at: str = (oom_state or {}).get("reset_at") or ""
+    created_at: str = (oom_state or {}).get("creation_ts") or ""
     events: dict[str, OomEvent] = oom_events or {}
+    now = _utcnow()
 
     # One-shot reset: operator marked the workload/ns
     # with `kube-resource-updater.oomFloorReset: "true"` to drop sticky
@@ -1947,7 +2125,8 @@ def _build_containers_payload(
     # flag (1.22.11) — operator has acknowledged the leak and wants a
     # fresh bump cycle.
     if oom_floor_reset and (prior_floor or prior_last_event or prior_history or prior_investigation
-                            or prior_backoff or prior_thr_floor or prior_thr_last or prior_thr_backoff):
+                            or prior_backoff or prior_thr_floor or prior_thr_last or prior_thr_backoff
+                            or prior_thr_bumps or prior_thr_inv):
         _log.info(
             "  [oom-reset] %s/%s: clearing oom-floor / oom-last-event / "
             "oom-boost-history / oom-investigation-required / oom-decay-backoff and the "
@@ -1964,6 +2143,14 @@ def _build_containers_payload(
         prior_thr_floor = {}
         prior_thr_last = {}
         prior_thr_backoff = {}
+        prior_thr_bumps = {}
+        prior_thr_inv = {}
+        prior_decayed_at = {}
+        prior_thr_decayed_at = {}
+    if oom_floor_reset:
+        # Everything the sync knew about the past is discarded: a near-miss or throttle evidence
+        # from before this moment must not rebuild it (the window still holds it for days).
+        prior_reset_at = _rfc3339(now)
 
     # Final per-container OOM state, post-this-sync. Initialized from
     # prior state; bump logic mutates in place.
@@ -1975,9 +2162,12 @@ def _build_containers_payload(
     out_thr_floor = dict(prior_thr_floor)
     out_thr_last = dict(prior_thr_last)
     out_thr_backoff = dict(prior_thr_backoff)
+    out_thr_bumps = dict(prior_thr_bumps)
+    out_thr_inv = dict(prior_thr_inv)
+    out_decayed_at = dict(prior_decayed_at)
+    out_thr_decayed_at = dict(prior_thr_decayed_at)
     containers_by_name = {c.container_name: c for c in rec.containers}
     oom_limits: dict[str, int] = {}
-    now = _utcnow()
     # This sync's sticky floors after decay, and the long peak bound, per container: the
     # written value and the threshold hold apply the same ones.
     floor_eff: dict[str, int] = {}
@@ -2213,8 +2403,8 @@ def _build_containers_payload(
             if mem_lp != _LP_COMPUTE:
                 peak_detail["reason"] = f"memory limit policy is {mem_lp}"
             else:
-                mp = _prom.query_mem_peak(cfg.prometheus_url, rec.namespace, name, rec.target_name,
-                                          rc.mem_peak_window)
+                peak_args, peak_kwargs = _peak_call(cfg, rec, name)
+                mp = _prom.query_mem_peak(*peak_args, **peak_kwargs)
                 if mp is None:
                     peak_result = "no_data"
                 else:
@@ -2241,10 +2431,17 @@ def _build_containers_payload(
                            "window": rc.mem_request_window}
         nm_on = bool(rc.mem_near_miss_percent > 0 and oom_eligible and rc.oom_detection_enabled
                      and cfg.prometheus_url)
+        stored_ev = prior_last_event.get(name, "")
+        real_fresh = real_ev is not None and real_ev.finished_at > stored_ev
+        nm_absorbed = False      # the kill and this near-miss are one event (stamp the later)
+        # Evidence from before an `oomFloorReset`, or from before this CR existed (a recreated CR
+        # without annotations), is history this CR must not act on.
+        nm_cutoff = _container_cutoff(prior_reset_at, created_at, name in prior_last_event)
         if nm_on:
-            nm = _prom.query_mem_near_miss(cfg.prometheus_url, rec.namespace, name, rec.target_name,
-                                           rc.mem_request_window, rc.mem_near_miss_percent / 100.0)
-            nm_detail.update(ratio=None if nm.ratio is None else round(nm.ratio, 4), limit_series=nm.metric or None)
+            nm_args, nm_kwargs = _nm_call(cfg, rec, name)
+            nm = _prom.query_mem_near_miss(*nm_args, **nm_kwargs)
+            nm_detail.update(measured=rc.mem_near_miss_signal,
+                             ratio=None if nm.ratio is None else round(nm.ratio, 4), limit_series=nm.metric or None)
             if nm.status != "ok":
                 nm_result = "no_signal"
             elif nm.ratio < rc.mem_near_miss_percent / 100.0:
@@ -2254,20 +2451,25 @@ def _build_containers_payload(
             else:
                 nm_stamp = _rfc3339(datetime.fromtimestamp(nm.last_ts, tz=timezone.utc))
                 nm_detail.update(at=nm_stamp, limit_bytes=nm.trap_bytes)
-                if real_ev is not None:
+                if nm_stamp <= max(stored_ev, nm_cutoff):
+                    nm_result = "deduplicated"      # handled already, or older than the reset / the CR
+                elif real_fresh:
+                    # A kill not yet handled takes precedence. A near-miss within minutes of it (or
+                    # before it) is the same event; one hours later is its own, bumped next sync.
                     nm_result = "superseded"
-                elif nm_stamp > prior_last_event.get(name, ""):
+                    k_at, n_at = _parse_rfc3339(real_ev.finished_at), _parse_rfc3339(nm_stamp)
+                    nm_absorbed = bool(k_at and n_at and n_at - k_at <= timedelta(minutes=_NM_SAME_EVENT_MIN))
+                else:
                     nm_result = "bumped"      # refined below once the bump is decided
                     nm_ev = OomEvent(rec.namespace, rec.target_name, name, nm_stamp, nm.trap_bytes,
                                      kind="near-miss", peak_ratio=nm.ratio)
-                else:
-                    nm_result = "deduplicated"
 
         # ── (2) OOM bump ──────────────────────────────────────────────────
-        ev = real_ev if real_ev is not None else nm_ev
+        # A kill already handled (stale) must not hide a near-miss newer than it.
+        ev = real_ev if (real_ev is not None and (real_fresh or nm_ev is None)) else nm_ev
         # The dedupe key written for this event. A kill and the near-miss that led to it are
         # one event: stamp the later of the two, so the near-miss is not bumped again.
-        event_stamp = (max(ev.finished_at, nm_stamp) if ev is not None and real_ev is not None and nm_stamp
+        event_stamp = (max(ev.finished_at, nm_stamp) if ev is not None and nm_absorbed
                        else (ev.finished_at if ev is not None else ""))
         oom_bump_attempted = False
         oom_bump_target_bytes = 0
@@ -2373,19 +2575,27 @@ def _build_containers_payload(
                 # Under keepLimits / raiseLimitsIfNeeded the floor IS the kept limit (and the request
                 # follows it): decaying it would move requests the deadband promised to hold.
                 decay_detail = {"reason": f"memory limit policy is {mem_lp}"}
+            elif prior_investigation.get(name):
+                # A container flagged for investigation keeps its floor: it is the evidence the
+                # operator is meant to look at, not something to age out.
+                decay_detail = {"reason": "investigation flag set"}
             else:
                 new_floor, decay_detail = _decay_floor(
                     floor_c, unit=_MIB, last_event=prior_last_event.get(name),
                     backoff=prior_backoff.get(name, 1), days=rc.oom_floor_decay_days,
                     step_percent=rc.oom_floor_decay_step_percent,
-                    bound=max(peak_bound, computed_mem_lim), now=now)
+                    bound=max(peak_bound, computed_mem_lim), now=now,
+                    last_step=prior_decayed_at.get(name),
+                    interval_hours=rc.oom_floor_decay_step_interval_hours)
                 decay_result = decay_detail["status"]
                 if decay_result in ("stepped", "removed"):
                     floor_c = new_floor or 0
                     if new_floor:
                         out_floor[name] = new_floor
+                        out_decayed_at[name] = _rfc3339(now)
                     else:
                         out_floor.pop(name, None)
+                        out_decayed_at.pop(name, None)
                     _log.info(
                         "  [floor-decay] %s/%s/%s: oom-floor %s → %s (%d days without an OOM or near-miss, "
                         "delay %gd = %gd × backoff %d)", rec.namespace, rec.target_name, name,
@@ -2454,11 +2664,15 @@ def _build_containers_payload(
                 f"the CPU limit policy is {cpu_lp}" if cpu_lp != _LP_COMPUTE else
                 "this container has no CPU limit")
         elif thr_on and cfg.prometheus_url:
-            sig = _prom.query_cpu_throttle(cfg.prometheus_url, rec.namespace, name, rec.target_name,
-                                           rc.cpu_limit_window, floor_m=thr_floor_c)
+            thr_cutoff = _container_cutoff(prior_reset_at, created_at, name in prior_thr_last)
+            thr_args, thr_kwargs = _thr_call(cfg, rec, name, thr_floor_c, thr_cutoff, now)
+            sig = _prom.query_cpu_throttle(*thr_args, **thr_kwargs)
             thr_detail.update(ratio_p95=None if sig.ratio_p95 is None else round(sig.ratio_p95, 4),
                               samples=sig.samples, running_limit_m=sig.running_limit_m,
-                              limit_series=sig.metric or None, eligible_from_limit_m=thr_floor_c or None)
+                              usage_ratio=None if sig.usage_ratio is None else round(sig.usage_ratio, 4),
+                              limit_series=sig.metric or None, eligible_from_limit_m=thr_floor_c or None,
+                              window=thr_args[4], bumps=prior_thr_bumps.get(name) or None,
+                              max_bumps=rc.cpu_throttle_max_bumps)
             if sig.status == "no_limit":
                 thr_result = "no_limit"
             elif sig.status != "ok":
@@ -2467,21 +2681,45 @@ def _build_containers_payload(
                 thr_result = "insufficient_samples"
             elif sig.ratio_p95 * 100.0 <= rc.cpu_throttle_threshold_percent:
                 thr_result = "below_threshold"
+                # It no longer throttles under the limit it has: the run of bumps is over.
+                out_thr_bumps.pop(name, None)
+            elif sig.usage_ratio is None:
+                thr_result = "no_signal"
+            elif sig.usage_ratio < _prom.THROTTLE_MIN_USAGE_RATIO:
+                # Throttled while using well under its limit: short bursts against the CFS period,
+                # which a bigger quota does not cure.
+                thr_result = "low_usage"
             else:
                 thr_target_m = -(-int(sig.running_limit_m * rc.cpu_throttle_bump_factor * 1000) // 1000)
                 if rc.max_cpu_limit_m:
                     thr_target_m = min(thr_target_m, rc.max_cpu_limit_m)
                 thr_detail["target_m"] = thr_target_m
+                cur_cpu = _parse_cpu_m((res.get("limits") or {}).get("cpu") or "")
                 if thr_target_m <= sig.running_limit_m:
                     thr_result, thr_target_m = "at_ceiling", 0
-                elif thr_floor_c >= thr_target_m:
+                elif thr_floor_c >= thr_target_m or cur_cpu >= thr_target_m:
+                    # The floor, or the limit this sync computes anyway, already stands at or above
+                    # it: nothing to raise, nothing to record.
                     thr_result, thr_target_m = "covered", 0
+                elif prior_thr_inv.get(name) or prior_thr_bumps.get(name, 0) >= rc.cpu_throttle_max_bumps:
+                    # `cpuThrottleMaxBumps` bumps in a row and it still throttles: the limit is not
+                    # the problem (a quota that cannot be satisfied, a runaway loop). Stop raising it.
+                    thr_result, thr_target_m = "capped", 0
+                    if not prior_thr_inv.get(name):
+                        out_thr_inv[name] = True
+                        _log.warning(
+                            "  [cpu-throttle-capped] %s/%s/%s: still throttled (p95 %.1f%% of periods, using "
+                            "%.0f%% of its limit) after %d bumps; the CPU limit stays at %dm and the "
+                            "container is flagged throttle-investigation-required (clear with "
+                            "`oomFloorReset: \"true\"` after fixing)", rec.namespace, rec.target_name, name,
+                            sig.ratio_p95 * 100, sig.usage_ratio * 100, prior_thr_bumps.get(name, 0),
+                            max(thr_floor_c, cur_cpu))
                 else:
                     thr_result, thr_attempted = "bumped", True
         if thr_attempted:
             res = _apply_cpu_limit_floor(res, thr_target_m)
         dr.stage("cpu_throttle_bump", res, evaluated=bool(thr_on and thr_applicable and cfg.prometheus_url),
-                 attempted=thr_attempted, result=thr_result, **thr_detail)
+                 fired=thr_attempted, attempted=thr_attempted, result=thr_result, **thr_detail)
 
         thr_decay_result = "not_applicable"
         thr_decay_detail: dict | None = None
@@ -2490,19 +2728,26 @@ def _build_containers_payload(
                 thr_decay_detail, thr_decay_result = {"reason": "a new bump this sync"}, "waiting"
             elif not fresh_source or not thr_applicable:
                 thr_decay_detail = {"reason": "no fresh recommendation / CPU limit to fall back to"}
+            elif prior_thr_inv.get(name):
+                thr_decay_detail = {"reason": "investigation flag set"}
             else:
                 new_thr, thr_decay_detail = _decay_floor(
                     thr_floor_c, unit=1, last_event=prior_thr_last.get(name),
                     backoff=prior_thr_backoff.get(name, 1), days=rc.cpu_throttle_floor_decay_days,
-                    step_percent=rc.oom_floor_decay_step_percent, bound=computed_cpu_lim, now=now)
+                    step_percent=rc.oom_floor_decay_step_percent, bound=computed_cpu_lim, now=now,
+                    last_step=prior_thr_decayed_at.get(name),
+                    interval_hours=rc.oom_floor_decay_step_interval_hours)
                 thr_decay_result = thr_decay_detail["status"]
                 if thr_decay_result in ("stepped", "removed"):
                     thr_floor_c = new_thr or 0
                     if new_thr:
                         out_thr_floor[name] = new_thr
+                        out_thr_decayed_at[name] = _rfc3339(now)
                     else:
                         out_thr_floor.pop(name, None)
                         out_thr_last.pop(name, None)   # the decay clock goes with the floor
+                        out_thr_decayed_at.pop(name, None)
+                        out_thr_bumps.pop(name, None)
                     _log.info(
                         "  [floor-decay] %s/%s/%s: throttle-floor %sm → %s (%d days without a throttle bump)",
                         rec.namespace, rec.target_name, name, thr_decay_detail["floor_from"],
@@ -2721,6 +2966,7 @@ def _build_containers_payload(
             if final_cpu >= thr_target_m:
                 out_thr_floor[name] = max(prior_thr_floor.get(name, 0), thr_target_m)
                 out_thr_last[name] = _rfc3339(now)
+                out_thr_bumps[name] = prior_thr_bumps.get(name, 0) + 1
                 if rc.cpu_throttle_floor_decay_days > 0:
                     out_thr_backoff[name] = min(DECAY_BACKOFF_CAP, prior_thr_backoff.get(name, 1) * 2)
                 _log.info(
@@ -2731,6 +2977,7 @@ def _build_containers_payload(
                     rc.cpu_throttle_bump_factor, thr_detail["running_limit_m"])
             else:
                 thr_result = "suppressed"
+                dr.amend_stage("cpu_throttle_bump", fired=False, result="suppressed")
                 _log.warning(
                     "  [cpu-throttle-suppressed] %s/%s/%s: the throttle bump to %dm was taken back "
                     "(shrinkOnly, a maxCpuLimitM ceiling or the limit policy); the container keeps "
@@ -2964,13 +3211,19 @@ def _build_containers_payload(
             (out_backoff, prior_backoff, OOM_DECAY_BACKOFF_PREFIX, str),
             (out_thr_floor, prior_thr_floor, THROTTLE_FLOOR_PREFIX, lambda v: f"{v}m"),
             (out_thr_last, prior_thr_last, THROTTLE_LAST_EVENT_PREFIX, str),
-            (out_thr_backoff, prior_thr_backoff, THROTTLE_BACKOFF_PREFIX, str)):
+            (out_thr_backoff, prior_thr_backoff, THROTTLE_BACKOFF_PREFIX, str),
+            (out_thr_bumps, prior_thr_bumps, THROTTLE_BUMPS_PREFIX, str),
+            (out_thr_inv, prior_thr_inv, THROTTLE_INVESTIGATION_PREFIX, lambda v: "true"),
+            (out_decayed_at, prior_decayed_at, OOM_DECAYED_AT_PREFIX, str),
+            (out_thr_decayed_at, prior_thr_decayed_at, THROTTLE_DECAYED_AT_PREFIX, str)):
         for container in sorted(out_map):
             if container not in current_container_names:
                 continue
             if container not in rendered_names and container not in prior_map:
                 continue
-            oom_annotations[f"{prefix}{container}"] = fmt(out_map[container])
+            oom_annotations[annotation_key(prefix, container)] = fmt(out_map[container])
+    if prior_reset_at:
+        oom_annotations[OOM_RESET_AT_KEY] = prior_reset_at
 
     _decisions.finalize(drs, payload)
     return payload, oom_annotations, held
@@ -3506,7 +3759,8 @@ def _apply_cpu_limit_floor(res: dict, floor_m: int) -> dict:
 
 
 def _decay_floor(floor: int, *, unit: int, last_event: str | None, backoff: int, days: float,
-                 step_percent: float, bound: int, now: datetime) -> tuple[int | None, dict]:
+                 step_percent: float, bound: int, now: datetime,
+                 last_step: str | None = None, interval_hours: float = 0.0) -> tuple[int | None, dict]:
     """One sync of sticky-floor decay: `(floor after, detail)`; `None` when it is removed.
 
     The floor may step down by at most `step_percent` per sync once `days` x `backoff`
@@ -3514,7 +3768,8 @@ def _decay_floor(floor: int, *, unit: int, last_event: str | None, backoff: int,
     decay). It is never taken below `bound` (the long peak bound or the computed value,
     whichever is higher): a step that would reach it removes the floor, because from
     there it is redundant and the emitted value does not change. `unit` is 1 (CPU
-    millicores) or a MiB (memory bytes), the granularity a step is rounded UP to.
+    millicores) or a MiB (memory bytes), the granularity a step is rounded UP to. After the
+    delay it steps at most once per `interval_hours` (measured from `last_step`; 0 = every call).
     """
     detail = {"floor_from": floor, "days": days, "backoff": backoff, "step_percent": step_percent,
               "delay_days": round(days * backoff, 4), "bound": bound or None}
@@ -3525,6 +3780,14 @@ def _decay_floor(floor: int, *, unit: int, last_event: str | None, backoff: int,
     detail["age_days"] = round(age, 4)
     if age < days * backoff:
         return floor, {**detail, "status": "waiting"}
+    stepped_at = _parse_rfc3339(last_step)
+    if interval_hours > 0 and stepped_at is not None:
+        since_h = (now - stepped_at).total_seconds() / 3600.0
+        if since_h < interval_hours:
+            # The delay has passed, but the decay is time-based: one step per interval, however
+            # often the sync runs.
+            return floor, {**detail, "status": "waiting", "reason": "interval",
+                           "next_step_in_hours": round(interval_hours - since_h, 2)}
     step = floor * (1.0 - step_percent / 100.0)
     candidate = -(-int(step) // unit) * unit
     if candidate >= floor:
