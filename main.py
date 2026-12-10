@@ -247,6 +247,14 @@ def _log_effective_overrides(rec: WorkloadRecommendation, eff: Config, base: Con
         ("hpaTargetMax",     rc.hpa_target_max,           brc.hpa_target_max,          lambda v: f"{v}%"),
         ("hpaSkipScaled",    rc.hpa_skip_scaled_resources, brc.hpa_skip_scaled_resources, str),
         ("hpaHeadroom",      rc.hpa_scale_point_headroom, brc.hpa_scale_point_headroom, lambda v: f"{v:g}"),
+        ("memPeak",          (rc.mem_peak_window, rc.mem_peak_margin),
+         (brc.mem_peak_window, brc.mem_peak_margin), lambda v: f"{v[0] or 'off'}/+{round(v[1]*100)}%"),
+        ("memNearMiss",      rc.mem_near_miss_percent,    brc.mem_near_miss_percent,   lambda v: f"{v:g}%"),
+        ("oomFloorDecay",    (rc.oom_floor_decay_days, rc.oom_floor_decay_step_percent),
+         (brc.oom_floor_decay_days, brc.oom_floor_decay_step_percent), lambda v: f"{v[0]:g}d/{v[1]:g}%"),
+        ("cpuThrottle",      (rc.cpu_throttle_threshold_percent, rc.cpu_throttle_bump_factor),
+         (brc.cpu_throttle_threshold_percent, brc.cpu_throttle_bump_factor), lambda v: f"{v[0]:g}%/x{v[1]:g}"),
+        ("cpuThrottleDecay", rc.cpu_throttle_floor_decay_days, brc.cpu_throttle_floor_decay_days, lambda v: f"{v:g}d"),
     ]:
         if val != dval:
             parts.append(f"{name}={fmt(val)}")
