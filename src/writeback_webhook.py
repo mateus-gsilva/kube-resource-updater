@@ -36,6 +36,7 @@ from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 from src import decisions as _decisions
 from src import hpa as _hpa
 from src import log as _log_module
+from src.owner import OWNER_LABEL
 from src import runstats as _runstats
 from src.health import NOT_HELD, assess_container
 from src.limit_policy import (
@@ -229,6 +230,9 @@ class WebhookEntry:
     hpa_webhook: bool = False
     # Annotations the HPA step owns on the CR (the scale-point anchor).
     hpa_annotations: dict = field(default_factory=dict)
+    # Release owner stamped on the CR (`kube-resource-updater.io/owner`); empty
+    # when the tool has no release identity (no label is written then).
+    owner: str = ""
 
 
 @dataclass
@@ -248,6 +252,11 @@ class PruneScope:
     # Live CRs could not be read here: no apply (no baseline for cooldown,
     # growOnly / shrinkOnly, the change cap or previous-resources) and no prune.
     unreadable_namespaces: set[str] = field(default_factory=set)
+    # Namespaces this release currently selects. A CR written by <= 0.3.1 has
+    # no owner label: it is adopted (pruned when orphaned, re-stamped when kept)
+    # only inside this set plus the namespaces of this sync's entries — an
+    # ownerless CR anywhere else is never touched.
+    selected_namespaces: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -291,8 +300,13 @@ def write_back_webhook_all(
     hpa_lookup: dict | None = None,
     hpa_failed_namespaces: set[str] | None = None,
     pod_requests_lookup: dict | None = None,
+    owner: str = "",
 ) -> list[tuple[str, list[str]]] | None:
     """Generate ResourceOverride CR files and commit them to the configured central repo.
+
+    `owner` is the release owner stamped on every CR (`kube-resource-updater.io/owner`,
+    see src/owner.py); direct mode prunes only the CRs that carry it (or, for CRs
+    written by <= 0.3.1, no owner inside the selected namespaces).
 
     With `writeback_mode="direct"` the same entries are server-side applied
     to the cluster API instead (see `_apply_direct`); `provider` and the git
@@ -341,6 +355,7 @@ def write_back_webhook_all(
         hpa_failed_namespaces=hpa_failed_namespaces,
         pod_requests_lookup=pod_requests_lookup,
         hpa_unreadable_namespaces=set(prune_scope.unreadable_namespaces) if prune_scope else set(),
+        owner=owner,
     )
     _log_hpa_manual_summary(entries, direct=writeback_mode == "direct")
     if held_report:
@@ -366,7 +381,8 @@ def write_back_webhook_all(
                          "there this sync", ", ".join(sorted(failed_queries)))
         scope = PruneScope(keep=set(scope.keep),
                            blocked_namespaces=set(scope.blocked_namespaces) | failed_queries,
-                           unreadable_namespaces=set(scope.unreadable_namespaces))
+                           unreadable_namespaces=set(scope.unreadable_namespaces),
+                           selected_namespaces=set(scope.selected_namespaces))
         with _runstats.writeback("direct") as wb:
             return wb.result(_apply_direct(
                 entries,
@@ -376,6 +392,7 @@ def write_back_webhook_all(
                 core_v1_api=core_v1_api,
                 prune_scope=scope,
                 adopt_foreign=adopt_foreign_crs,
+                owner=owner,
             ))
 
     # A namespace whose live CRs could not be read has no baseline (cooldown,
@@ -542,6 +559,7 @@ def _build_entries(
     hpa_failed_namespaces: set[str] | None = None,
     pod_requests_lookup: dict | None = None,
     hpa_unreadable_namespaces: set[str] | None = None,
+    owner: str = "",
 ) -> tuple[list[WebhookEntry], list[HeldContainer]]:
     """Compute every CR's container payload from per-workload Config.
 
@@ -709,6 +727,8 @@ def _build_entries(
             hpa_annotations=hpa_annotations,
         ))
     _runstats.end_scopes()
+    for entry in out:
+        entry.owner = owner
     return out, held_report
 
 
@@ -3234,8 +3254,13 @@ def _render_cr_doc(e: WebhookEntry, prev_doc: dict | None = None) -> dict:
         existed=prev_doc is not None,
     )
 
-    # Tool-owned label always present.
+    # Tool-owned labels always present: the tool marker and, when the release
+    # is known, its owner (always the current one, never carried from a prev doc).
     labels["app.kubernetes.io/managed-by"] = "kube-resource-updater"
+    if e.owner:
+        labels[OWNER_LABEL] = e.owner
+    else:
+        labels.pop(OWNER_LABEL, None)
 
     metadata: dict = {
         "name": e.cr_name,
@@ -3411,13 +3436,16 @@ def _direct_apply_body(e: WebhookEntry, live: dict | None) -> dict:
     }
     if e.hpa:
         spec["hpa"] = e.hpa
+    labels = {MANAGED_BY_LABEL: MANAGED_BY_VALUE}
+    if e.owner:
+        labels[OWNER_LABEL] = e.owner
     return {
         "apiVersion": CR_API_VERSION,
         "kind": CR_KIND,
         "metadata": {
             "name": e.cr_name,
             "namespace": e.namespace,
-            "labels": {MANAGED_BY_LABEL: MANAGED_BY_VALUE},
+            "labels": labels,
             "annotations": annotations,
         },
         "spec": spec,
@@ -3451,7 +3479,10 @@ def _direct_unchanged(body: dict, live: dict | None) -> bool:
             or k == _hpa.HPA_ANCHOR_ANNOTATION) and k not in want
            for k in live_anns):
         return False
-    if (live.get("labels") or {}).get(MANAGED_BY_LABEL) != MANAGED_BY_VALUE:
+    # Every label the tool owns (marker, and the release owner once known) must
+    # already be on the live CR: a pre-0.3.2 CR is re-applied once to get stamped.
+    live_labels = live.get("labels") or {}
+    if any(live_labels.get(k) != v for k, v in body["metadata"]["labels"].items()):
         return False
     anns, labels = _argocd_tracking_metadata(live)
     return not anns and not labels
@@ -3537,6 +3568,7 @@ def _apply_direct(
     core_v1_api,
     prune_scope: PruneScope | None = None,
     adopt_foreign: bool = False,
+    owner: str = "",
 ) -> list[tuple[str, list[str]]] | None:
     """Server-side apply every entry and delete tool-owned CRs no longer wanted.
 
@@ -3550,6 +3582,11 @@ def _apply_direct(
     that went away. Nothing is pruned when the sync produced no entries at all
     (gitops never commits in that case either), when the listing fails, or
     for a per-workload dryRun entry. CRs without the label are never listed.
+
+    With an `owner` (the release identity) only CRs carrying that owner label
+    are this release's: another release's CRs are never pruned or overwritten.
+    A CR written by <= 0.3.1 has no owner label; it is adopted only inside the
+    namespaces this release selects (see `_prune_orphan_crs`).
     """
     from kubernetes.client.rest import ApiException
 
@@ -3573,6 +3610,14 @@ def _apply_direct(
                 "Remove it from the Application / tool that manages it, or set "
                 "config.direct.adoptForeignCRs=true for one migration sync to take it over.",
                 e.namespace, e.cr_name, ", ".join(foreign), FIELD_MANAGER)
+            continue
+        live_owner = ((live or {}).get("labels") or {}).get(OWNER_LABEL)
+        if owner and live_owner and live_owner != owner:
+            failed += 1
+            _log.error(
+                "[direct] ResourceOverride %s/%s belongs to release %s, not to %s — skipped. "
+                "Two releases select the same namespace; give each a disjoint selection.",
+                e.namespace, e.cr_name, live_owner, owner)
             continue
         body = _direct_apply_body(e, live)
         if _direct_unchanged(body, live):
@@ -3626,7 +3671,8 @@ def _apply_direct(
 
     deleted = _prune_orphan_crs(entries, global_dry_run=global_dry_run,
                                 custom_objects_api=custom_objects_api,
-                                prune_scope=prune_scope, adopt_foreign=adopt_foreign)
+                                prune_scope=prune_scope, adopt_foreign=adopt_foreign,
+                                owner=owner)
     _log.info("[direct] %d applied, %d unchanged, %d failed, %d orphan(s) deleted",
               len(applied), unchanged, failed, len(deleted))
     _runstats.note_apply_results(applied=len(applied), unchanged=unchanged, failed=failed,
@@ -3644,12 +3690,20 @@ def _prune_orphan_crs(
     custom_objects_api,
     prune_scope: PruneScope | None = None,
     adopt_foreign: bool = False,
+    owner: str = "",
 ) -> list[tuple[str, str]]:
     """Delete tool-labelled CRs whose workload is gone.
 
     Kept: every entry of this sync plus every workload in `prune_scope.keep`
     (discovered, even without an entry). Nothing is deleted in a blocked
     namespace. Without a scope only the entries are kept (unit callers).
+
+    Ownership (`owner` = this release's identity, "" = unknown, then every
+    managed-by CR counts as before): a CR carrying this owner is ours; a CR
+    carrying another owner belongs to another release and is never touched; a
+    CR with no owner label was written by <= 0.3.1 and is adopted only when its
+    namespace is selected by this release right now (`prune_scope.selected_namespaces`
+    plus the namespaces of this sync's entries), else it is left alone.
     """
     from kubernetes.client.rest import ApiException
 
@@ -3657,9 +3711,12 @@ def _prune_orphan_crs(
         return []
     keep = {(e.namespace, e.cr_name) for e in entries}
     blocked: set[str] = set()
+    selected = {e.namespace for e in entries}
     if prune_scope is not None:
         keep |= prune_scope.keep
         blocked = prune_scope.blocked_namespaces | prune_scope.unreadable_namespaces
+        selected |= prune_scope.selected_namespaces
+    not_ours = 0
     try:
         listing = custom_objects_api.list_cluster_custom_object(
             CR_GROUP, CR_VERSION, CR_PLURAL,
@@ -3681,6 +3738,13 @@ def _prune_orphan_crs(
             continue
         if (meta.get("labels") or {}).get(MANAGED_BY_LABEL) != MANAGED_BY_VALUE:
             continue  # defence in depth against a selector-ignoring API
+        if owner:
+            item_owner = (meta.get("labels") or {}).get(OWNER_LABEL)
+            if item_owner and item_owner != owner:
+                continue  # another release's CR
+            if not item_owner and ns not in selected:
+                not_ours += 1
+                continue  # written by <= 0.3.1, outside this release's selection
         foreign = _foreign_spec_managers(meta.get("managedFields"))
         if foreign and not adopt_foreign:
             _log.error("[direct] not deleting orphan ResourceOverride %s/%s: its spec is "
@@ -3699,6 +3763,9 @@ def _prune_orphan_crs(
             continue
         _log.info("[direct] deleted orphan ResourceOverride %s/%s", ns, name)
         deleted.append((ns, name))
+    if not_ours:
+        _log.info("[direct] left %d ResourceOverride(s) without an owner label alone: their "
+                  "namespaces are not selected by this release", not_ours)
     return deleted
 
 
@@ -4084,7 +4151,8 @@ def _write_namespace_files(
 
 
 def _prune_orphan_files(repo_dir: str, entries: list[WebhookEntry], path: str,
-                        untouched_namespaces: "set[str] | None" = None) -> list[str]:
+                        untouched_namespaces: "set[str] | None" = None,
+                        owner: str = "") -> list[str]:
     """Delete any tool-managed CR file the current run did not write to.
 
     Two scenarios this covers:
@@ -4101,9 +4169,15 @@ def _prune_orphan_files(repo_dir: str, entries: list[WebhookEntry], path: str,
     `metadata.labels[app.kubernetes.io/managed-by] == kube-resource-updater`.
     Static manifests at the path root (e.g. dockerhub-pull-secret.yaml) are
     skipped because they don't carry that label.
+
+    A file whose CRs carry another release's owner label (`kube-resource-updater.io/owner`)
+    is never pruned, so two releases sharing one path cannot delete each other's files.
+    Files without an owner label (written by <= 0.3.1) are pruned as before. Each release
+    should still write to its own `crWriteback.path`.
     """
     if not path:
         return []
+    owner = owner or next((e.owner for e in entries if e.owner), "")
     base = os.path.join(repo_dir, path)
     if not os.path.isdir(base):
         return []
@@ -4127,7 +4201,8 @@ def _prune_orphan_files(repo_dir: str, entries: list[WebhookEntry], path: str,
             md = d.get("metadata") or {}
             labels = md.get("labels") or {}
             if labels.get("app.kubernetes.io/managed-by") == "kube-resource-updater":
-                return True
+                file_owner = labels.get(OWNER_LABEL)
+                return not (owner and file_owner and file_owner != owner)
         return False
 
     # Walk both the path root (current + per-Application legacy) and any

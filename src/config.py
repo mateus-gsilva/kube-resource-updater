@@ -715,6 +715,11 @@ class Config:
     # Namespace the release runs in (chart-injected). Never managed, even when
     # annotated — the webhook excludes it from admission.
     release_namespace: str = ""
+    # Name of the Helm release (chart-injected). With `release_namespace` it
+    # identifies the release in the owner label every CR carries
+    # (`kube-resource-updater.io/owner`, see src/owner.py), so two releases in one
+    # cluster never prune each other's ResourceOverrides. Empty outside the chart.
+    release_name: str = ""
     # ── Prometheus access ────────────────────────────────────────────────
     # Static request headers for every Prometheus call (e.g. a multi-tenant
     # `X-Tenant-Id`), merged from `config.prometheusHeaders` (ConfigMap,
@@ -745,6 +750,12 @@ class Config:
     @property
     def is_direct(self) -> bool:
         return self.writeback_mode == "direct"
+
+    @property
+    def owner(self) -> str:
+        """Release owner for the `kube-resource-updater.io/owner` label ("" = unknown)."""
+        from src.owner import owner_value
+        return owner_value(self.release_name, self.release_namespace)
 
     def _namespace_selection_errors(self) -> list[str]:
         """Problems in the namespace selection lists (shared by the sync's full
@@ -1364,6 +1375,7 @@ class Config:
             exclude_namespaces=_parse_csv(cfg.get("excludeNamespaces")),
             default_enabled=_bool(cfg.get("defaultEnabled", False)),
             release_namespace=str(cfg.get("releaseNamespace", "") or "").strip(),
+            release_name=str(cfg.get("releaseName", "") or "").strip(),
             **_prometheus_access_kwargs(cfg.get("prometheusHeaders"), cfg.get("prometheusSanityQuery"),
                                         cfg.get("scrapeInterval")),
             hpa_webhook_enabled=_bool(cfg.get("hpaWebhookEnabled", False)),
@@ -1442,6 +1454,7 @@ class Config:
             exclude_namespaces=_parse_csv(os.environ.get("EXCLUDE_NAMESPACES", "")),
             default_enabled=os.environ.get("DEFAULT_ENABLED", "false").lower() in ("1", "true", "yes"),
             release_namespace=os.environ.get("POD_NAMESPACE", "").strip(),
+            release_name=os.environ.get("RELEASE_NAME", "").strip(),
             **_prometheus_access_kwargs(None, os.environ.get("PROMETHEUS_SANITY_QUERY"),
                                         os.environ.get("PROMETHEUS_SCRAPE_INTERVAL")),
             hpa_webhook_enabled=os.environ.get("HPA_WEBHOOK_ENABLED", "false").lower() in ("1", "true", "yes"),

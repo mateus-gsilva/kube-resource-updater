@@ -1031,7 +1031,7 @@ Container resources land **flat** under `spec.containers[i].{requests,limits}` �
 
 When a namespace stops opting in (`kube-resource-updater.enabled: "true"` removed), the next sync detects the orphan file under `crWriteback.path` and `git rm`s it as part of the same commit. A file is pruned only when it is **tool-owned** — one of its documents carries `app.kubernetes.io/managed-by: kube-resource-updater` — and it is not a file this sync writes. That covers `<namespace>.resource-override.yaml` files at the path root and `*.yaml` files one directory below it (older per-namespace layouts); operator-added YAMLs without the label survive wherever they are. Per-workload `dryRun` workloads keep their committed doc and file. Nothing is pruned on a sync that produced no CRs at all.
 
-In `writebackMode: direct` the same notion applies to live objects: CRs labelled `managed-by: kube-resource-updater` that this sync does not render are deleted; CRs without the label are never listed.
+In `writebackMode: direct` the same notion applies to live objects: CRs labelled `managed-by: kube-resource-updater` that this sync does not render are deleted, **when they belong to this release** (see [Two releases in one cluster](#two-releases-in-one-cluster)); CRs without the `managed-by` label are never listed.
 
 ### Push direct vs Merge Request
 
@@ -1046,7 +1046,7 @@ A direct push rejected because the branch moved on since the clone (another writ
 `config.writebackMode` (default `gitops`) chooses the write path:
 
 - **`gitops`** — everything above: CRs are committed to git and a GitOps engine applies them.
-- **`direct`** — no git. Each rendered CR is server-side applied to the API (`PATCH` with `application/apply-patch+yaml`, field manager `kube-resource-updater`, `force=true`). The apply body holds only tool-owned fields — `spec`, the `managed-by` label, the OOM and audit annotations — so operator annotations and labels stay with their own field manager and `force` takes nothing foreign. A container field that another manager still co-owns after the apply (typically one written by Argo CD before the switch) is cleared by replacing `spec.containers` wholesale. CRs whose spec and tool annotations already match are not written.
+- **`direct`** — no git. Each rendered CR is server-side applied to the API (`PATCH` with `application/apply-patch+yaml`, field manager `kube-resource-updater`, `force=true`). The apply body holds only tool-owned fields — `spec`, the `managed-by` and owner labels, the OOM and audit annotations — so operator annotations and labels stay with their own field manager and `force` takes nothing foreign. A container field that another manager still co-owns after the apply (typically one written by Argo CD before the switch) is cleared by replacing `spec.containers` wholesale. CRs whose spec and tool annotations already match are not written.
 
   Audit trail: every change stamps `kube-resource-updater.io/last-changed` (RFC3339) and `kube-resource-updater.io/previous-resources` (compact JSON `{container: {requests, limits}}` of the prior values) on the CR, and records a `ResourcesUpdated` Event (`kubectl get events --field-selector involvedObject.kind=ResourceOverride`) whose message lists `old→new` per field. The same two annotations are rendered into gitops-mode CRs too (refreshed only when the resources change, so no-op syncs stay byte-identical).
 
@@ -1057,6 +1057,16 @@ A direct push rejected because the branch moved on since the clone (another writ
   No `crWriteback`, git token or author identity is required or validated. RBAC: the chart adds `create`/`patch`/`delete` on `resourceoverrides` and `create`/`patch` on `events` to the sync ClusterRole only in this mode. `dryRun` logs every would-be apply and delete without writing.
 
 A third mode, `push-only` (commit + push a branch, no MR), is planned — see the ROADMAP.
+
+### Two releases in one cluster
+
+Two releases can share a cluster, for example a dry-run release for some namespaces and a live release for others. Every CR the tool writes (both modes) carries `kube-resource-updater.io/owner: <releaseName>.<releaseNamespace>`, injected by the chart (`releaseName` / `releaseNamespace` in the ConfigMap; `RELEASE_NAME` / `POD_NAMESPACE` outside the chart). A value that is not a valid label value, or longer than 63 characters, is cut and suffixed with a hash of the pair. Without a release identity no owner label is written and the 0.3.1 behaviour (every `managed-by` CR belongs to the tool) applies.
+
+- **Prune is scoped to the owner.** Direct-mode orphan deletion and the "managed CRs remain" warning only consider CRs carrying this release's owner, so two releases with disjoint selections never delete each other's `ResourceOverride`s. A live CR that carries another release's owner is never applied over or deleted: it is skipped with an error (two releases select the same namespace; give each a disjoint selection).
+- **Upgrading from 0.3.1 or earlier.** Existing CRs carry no owner label. A release adopts an ownerless CR only when its namespace is selected by that release right now: the next write stamps the owner on a kept CR, and an orphaned one there is pruned as before. An ownerless CR in any namespace the release does not select is left alone, never pruned. The first sync after the upgrade rewrites every kept CR once (one label), and in gitops mode its committed docs change by that one label (one commit or MR).
+- **gitops mode.** Each release writes under its own `crWriteback.path` (the files are `<namespace>.resource-override.yaml`), so there is no cross-release prune: orphan-file cleanup only walks the release's own path. Should two releases share a path, a file whose CRs carry the other release's owner is not pruned; files without an owner label still are.
+- **The webhook is release-agnostic on purpose.** A pod must be patched by exactly one CR, so the validating webhook compares every `ResourceOverride` in a namespace whichever release wrote it: a CR whose selector and container names overlap a CR of another release is rejected like any other overlap. Each release's mutating webhook patches only pods in the namespaces its own selection covers.
+- **Chart.** Install the second release with `crds.install: false` (the CRD is cluster-scoped and has one owner), a distinct release name, and disjoint `config.includeNamespaces` (with `webhook.restrictToSelectedNamespaces: true` so each webhook only ever sees its own namespaces).
 
 ---
 

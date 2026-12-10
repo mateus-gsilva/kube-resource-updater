@@ -275,12 +275,18 @@ def cmd_check_prometheus(_args: argparse.Namespace) -> int:
     return 0 if status.startswith("OK") else 1
 
 
-def _warn_if_managed_crs_remain() -> None:
+def _warn_if_managed_crs_remain(owner: str = "") -> None:
     """An empty namespace selection prunes nothing, on purpose: a mistyped list or
     a transient API failure must not wipe every CR in one run. Say so when tool-owned
     CRs are still in the cluster, so a deselection that was meant to clean up does
-    not look like it worked."""
+    not look like it worked.
+
+    With a release `owner` only the CRs carrying that owner label count: another
+    release's CRs are not this release's to report, and a CR written by <= 0.3.1
+    (no owner label) cannot be told apart from another release's, so it is not
+    counted either."""
     from kubernetes.client.rest import ApiException
+    from src.owner import OWNER_LABEL
     from src.writeback_webhook import MANAGED_BY_LABEL, MANAGED_BY_VALUE
     try:
         items = (client.CustomObjectsApi().list_cluster_custom_object(
@@ -293,6 +299,9 @@ def _warn_if_managed_crs_remain() -> None:
         _log.debug("[discovery] could not list managed ResourceOverrides: %s",
                    type(exc).__name__)
         return
+    if owner:
+        items = [i for i in items
+                 if ((i.get("metadata") or {}).get("labels") or {}).get(OWNER_LABEL) == owner]
     if not items:
         return
     namespaces = {(i.get("metadata") or {}).get("namespace") for i in items}
@@ -402,7 +411,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             _log.info("Opt a Namespace in with:")
             _log.info("  metadata.annotations: kube-resource-updater.enabled: \"true\"")
             _log.info("or list it in config.includeNamespaces.")
-            _warn_if_managed_crs_remain()
+            _warn_if_managed_crs_remain(cfg.owner)
             return 0
 
         # 2. List workloads in each opted-in namespace.
@@ -641,6 +650,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             },
             blocked_namespaces=set(discovery_failed),
             unreadable_namespaces=set(live_state_failed),
+            selected_namespaces=set(opt_in_namespaces),
         )
         if cfg.is_direct and discovery_failed:
             _log.warning("[direct] workload discovery incomplete in %s — no orphan deletion "
@@ -703,6 +713,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
                 hpa_lookup=hpa_lookup,
                 hpa_failed_namespaces=hpa_failed,
                 pod_requests_lookup=pod_requests_lookup,
+                owner=cfg.owner,
             )
         except GitPushError as exc:
             _log.error("[push] %s", exc)

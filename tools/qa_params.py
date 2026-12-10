@@ -150,6 +150,7 @@ Run:
 #   section_integration_hpa_pipeline               integration — HPA step x thresholds x limit policy x ceilings x isolation x namespaces x RBAC
 #   section_release_review_fixes                   release review — HPA webhook caBundle, existingSecret cert expiry, gitops keeps a skipped CR
 #   section_scrape_interval_config                 config.scrapeInterval — fixed interval, no detection, no warning
+#   section_multi_release_owner                    multi-release — owner label, prune scoping, legacy adoption
 #   section_pipeline_fuzz                          Seeded pipeline fuzz + regressions (tools/qa_fuzz.py — bridged)
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
@@ -17072,6 +17073,266 @@ def section_release_review_fixes() -> None:
                    ("cpu: 200m" in content, written.get("removed")), (True, None))
 
 
+def section_multi_release_owner() -> None:
+    """Two releases in one cluster: every CR the tool writes carries an owner label
+    (`kube-resource-updater.io/owner: <releaseName>.<releaseNamespace>`), and
+    direct-mode prune plus the "managed CRs remain" warning only consider CRs of
+    their own release. CRs written by <= 0.3.1 carry no owner: they are adopted
+    only inside the namespaces the release currently selects.
+    """
+    _section("multi-release — owner label, prune scoping, legacy adoption")
+
+    import argparse as _argparse
+    import re as _re
+    import tempfile as _tf
+    from unittest.mock import MagicMock as _MM
+    import main as _main
+    from src.config import Config as _Config, CrWritebackConfig as _CRW, ResourceConfig as _RC
+    from src.discovery import NamespaceTarget as _NsT
+    from src.owner import OWNER_LABEL, owner_value
+    from src.webhook_cache import ContainerOverride, ResourceOverride, ResourceOverrideCache, _NamespaceIndex
+    from src.webhook_validate import validate
+    from src.workload import ContainerRecommendation as _CRec, WorkloadRecommendation as _WRec
+    from src.writeback_webhook import (
+        FIELD_MANAGER, LAST_CHANGED_ANNOTATION, MANAGED_BY_LABEL, MANAGED_BY_VALUE,
+        PruneScope, WebhookEntry, _apply_direct, _direct_apply_body, _direct_unchanged,
+        _prune_orphan_files, _render_cr_doc,
+    )
+
+    _check("[const] owner label key", OWNER_LABEL, "kube-resource-updater.io/owner")
+
+    # ── owner_value: <releaseName>.<releaseNamespace>, label-safe ────────
+    valid = _re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$")
+    _check("[owner] release.namespace", owner_value("kru-a", "ops"), "kru-a.ops")
+    _check("[owner] no release name → no owner (legacy single-release mode)", owner_value("", "ops"), "")
+    _check("[owner] no namespace → no owner", owner_value("kru", ""), "")
+    long1 = owner_value("a" * 53, "b" * 40)
+    long2 = owner_value("a" * 53, "b" * 41)
+    _check("[owner] too long → hashed to at most 63 chars", len(long1) <= 63, True)
+    _check("[owner] hashed value is a valid label value", bool(valid.match(long1)), True)
+    _check("[owner] hashing is deterministic", long1 == owner_value("a" * 53, "b" * 40), True)
+    _check("[owner] inputs sharing a long prefix hash to different values", long1 != long2, True)
+    weird = owner_value("my release!", "ns")
+    _check("[owner] invalid characters → valid label value", bool(valid.match(weird)) and len(weird) <= 63, True)
+    _check("[owner] a sanitized value never collides with the clean one", weird != owner_value("my-release-", "ns"), True)
+    ends = owner_value("-edge-", "ns-")
+    _check("[owner] leading/trailing separators → valid label value", bool(valid.match(ends)), True)
+
+    # ── fixtures ─────────────────────────────────────────────────────────
+    def _item(ns, name, owner=None):
+        labels = {MANAGED_BY_LABEL: MANAGED_BY_VALUE}
+        if owner:
+            labels[OWNER_LABEL] = owner
+        return {"metadata": {"namespace": ns, "name": name, "labels": labels}}
+
+    def _entry(ns, name="api", owner=""):
+        return WebhookEntry(namespace=ns, cr_name=name, selector_labels={"app": name},
+                            containers=[{"name": "app", "requests": {"cpu": "200m"}}], owner=owner)
+
+    def _live(owner=None):
+        labels = {MANAGED_BY_LABEL: MANAGED_BY_VALUE}
+        if owner:
+            labels[OWNER_LABEL] = owner
+        return {"containers": {"app": {"requests": {"cpu": "200m"}}},
+                "annotations": {LAST_CHANGED_ANNOTATION: "2026-01-01T00:00:00Z"},
+                "labels": labels, "managed_fields": [{"manager": FIELD_MANAGER, "fieldsV1": {}}],
+                "selector": {"app": "api"}, "uid": "u1", "resource_version": "3"}
+
+    def _run(owner, entries, items, *, keep=(), selected=(), state=None):
+        co = _MM()
+        co.api_client.call_api.side_effect = lambda *a, **k: {
+            "metadata": {"uid": "u", "resourceVersion": "1"},
+            "spec": {"containers": k["body"]["spec"]["containers"]}}
+        co.list_cluster_custom_object.return_value = {"items": items}
+        scope = PruneScope(keep=set(keep), selected_namespaces=set(selected))
+        _apply_direct(entries, state_lookup=state or {}, global_dry_run=False,
+                      custom_objects_api=co, core_v1_api=_MM(), prune_scope=scope, owner=owner)
+        deleted = sorted((c.args[2], c.args[4]) for c in co.delete_namespaced_custom_object.call_args_list)
+        return co, deleted
+
+    A, B = "kru-a.ops", "kru-b.ops"
+
+    # ── written CRs carry the owner ──────────────────────────────────────
+    body = _direct_apply_body(_entry("ns-a", owner=A), None)
+    _check("[write] direct apply body carries managed-by AND owner",
+           body["metadata"]["labels"], {MANAGED_BY_LABEL: MANAGED_BY_VALUE, OWNER_LABEL: A})
+    _check("[write] no owner configured → the legacy label set, unchanged",
+           _direct_apply_body(_entry("ns-a"), None)["metadata"]["labels"], {MANAGED_BY_LABEL: MANAGED_BY_VALUE})
+    _check("[write] a live CR without the owner label is not 'unchanged' (stamped on next write)",
+           _direct_unchanged(_direct_apply_body(_entry("ns-a", owner=A), _live()), _live()), False)
+    _check("[write] a live CR already stamped with the owner is unchanged",
+           _direct_unchanged(_direct_apply_body(_entry("ns-a", owner=A), _live(A)), _live(A)), True)
+    doc = _render_cr_doc(_entry("ns-a", owner=A))
+    _check("[write] gitops-rendered CR carries the owner label too",
+           doc["metadata"]["labels"].get(OWNER_LABEL), A)
+    _check("[write] gitops-rendered CR without an owner has none",
+           OWNER_LABEL in _render_cr_doc(_entry("ns-a"))["metadata"]["labels"], False)
+
+    # ── two releases, disjoint selections: never delete each other's CRs ─
+    items = [_item("ns-a", "api", A), _item("ns-a", "gone", A),
+             _item("ns-b", "api", B), _item("ns-b", "gone-b", B)]
+    co_a, deleted_a = _run(A, [_entry("ns-a", owner=A)], items, keep={("ns-a", "api")}, selected={"ns-a"},
+                           state={("ns-a", "api"): _live(A)})
+    _check("[prune] release A deletes only its own orphan; release B's CRs survive", deleted_a, [("ns-a", "gone")])
+    co_b, deleted_b = _run(B, [_entry("ns-b", owner=B)], items, keep={("ns-b", "api")}, selected={"ns-b"},
+                           state={("ns-b", "api"): _live(B)})
+    _check("[prune] release B deletes only its own orphan; release A's CRs survive", deleted_b, [("ns-b", "gone-b")])
+    _, deleted_x = _run(A, [_entry("ns-a", owner=A)], items + [_item("ns-a", "borrowed", B)],
+                        keep={("ns-a", "api")}, selected={"ns-a"}, state={("ns-a", "api"): _live(A)})
+    _check("[prune] another release's CR inside this release's namespace is still not deleted",
+           deleted_x, [("ns-a", "gone")])
+    co_new, _d = _run(A, [_entry("ns-a", owner=A)], [], selected={"ns-a"})
+    _check("[write] a new CR is applied with the owner label",
+           co_new.api_client.call_api.call_args.kwargs["body"]["metadata"]["labels"].get(OWNER_LABEL), A)
+
+    # ── legacy (<= 0.3.1) CRs carry no owner ─────────────────────────────
+    legacy = [_item("ns-a", "api"), _item("ns-a", "legacy-gone"), _item("ns-c", "legacy-elsewhere")]
+    co_l, deleted_l = _run(A, [_entry("ns-a", owner=A)], legacy, keep={("ns-a", "api")}, selected={"ns-a"},
+                           state={("ns-a", "api"): _live()})
+    _check("[legacy] an ownerless orphan inside the selection is adopted and pruned",
+           ("ns-a", "legacy-gone") in deleted_l, True)
+    _check("[legacy] an ownerless CR outside the selection is never pruned",
+           ("ns-c", "legacy-elsewhere") in deleted_l, False)
+    _check("[legacy] a kept ownerless CR is re-applied so the owner gets stamped",
+           co_l.api_client.call_api.call_args.kwargs["body"]["metadata"]["labels"].get(OWNER_LABEL), A)
+    _co, deleted_none = _run(A, [_entry("ns-a", owner=A)], legacy, keep={("ns-a", "api")}, selected=set(),
+                             state={("ns-a", "api"): _live(A)})
+    _check("[legacy] with the selection unknown, ownerless CRs outside the entries' namespaces survive",
+           ("ns-c", "legacy-elsewhere") in deleted_none, False)
+    _co, deleted_old = _run("", [_entry("ns-a")], legacy, keep={("ns-a", "api")}, state={("ns-a", "api"): _live()})
+    _check("[legacy] no owner configured (single release, no chart) → the 0.3.1 behaviour",
+           deleted_old, [("ns-a", "legacy-gone"), ("ns-c", "legacy-elsewhere")])
+
+    # ── a live CR owned by another release is never overwritten ──────────
+    co_f, _d = _run(A, [_entry("ns-a", owner=A)], [], selected={"ns-a"}, state={("ns-a", "api"): _live(B)})
+    _check("[conflict] a CR another release owns is skipped, not taken over",
+           co_f.api_client.call_api.called, False)
+
+    # ── the 'managed CRs remain' warning counts only this release ────────
+    def _warns(owner, items):
+        co = _MM()
+        co.list_cluster_custom_object.return_value = {"items": items}
+        with patch("main.client") as mclient, patch("main._log") as mlog:
+            mclient.CustomObjectsApi.return_value = co
+            _main._warn_if_managed_crs_remain(owner)
+        return [c.args[0] % c.args[1:] for c in mlog.warning.call_args_list]
+    mixed = [_item("ns-a", "x", A), _item("ns-b", "y", B), _item("ns-c", "z")]
+    w = _warns(A, mixed)
+    _check("[remain] only this release's CRs are counted (1 CR, 1 namespace)",
+           len(w) == 1 and " 1 managed" in w[0] and "1 namespace" in w[0], True)
+    _check("[remain] nothing of this release left → no warning", _warns(A, [_item("ns-b", "y", B), _item("ns-c", "z")]), [])
+    _check("[remain] no owner configured → counts every managed CR (0.3.1 behaviour)", len(_warns("", mixed)), 1)
+
+    # ── cmd_sync hands the owner and the selection to the write-back ─────
+    cfg = _Config(gitlab_url="", gitlab_token="", gitlab_username="", git_author_name="k",
+                  git_author_email="k@e", dry_run=False, create_mr=True, min_cpu_limit_m=0,
+                  min_memory_limit_mi=0, prometheus_url="http://prom:9090", resource=_RC(),
+                  cr_writeback=_CRW(repo_url="", path=""), writeback_mode="direct",
+                  release_name="kru-a", release_namespace="ops")
+    _check("[config] Config.owner = releaseName.releaseNamespace", cfg.owner, A)
+    rec = _WRec(name="api", namespace="ns-a", target_kind="Deployment", target_name="api",
+                containers=[_CRec(container_name="app")])
+    captured: dict = {}
+    with patch("main.Config") as mock_cfg_cls, \
+         patch("main._log_module.setup"), patch("main.load_config"), patch("main._prometheus_preflight", return_value=0), \
+         patch("main.list_enabled_namespaces", return_value=[_NsT(name="ns-a", annotations={})]), \
+         patch("main.list_workloads", return_value=[rec]), patch("main.client"), \
+         patch("src.writeback_webhook.fetch_oom_state", return_value={}), \
+         patch("src.writeback_webhook.detect_oom_events", return_value={}), \
+         patch("main.write_back_webhook_all", side_effect=lambda **kw: captured.update(kw)):
+        mock_cfg_cls.load.return_value = cfg
+        rc = _main.cmd_sync(_argparse.Namespace(mr=None))
+    _check("[sync] direct sync exits 0", rc, 0)
+    _check("[sync] write-back receives the release owner", captured.get("owner"), A)
+    _check("[sync] prune scope carries the namespaces this release selects",
+           getattr(captured.get("prune_scope"), "selected_namespaces", None), {"ns-a"})
+
+    # ── config plumbing: chart ConfigMap -> Config ───────────────────────
+    with _tf.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fh:
+        fh.write("config:\n  prometheusUrl: http://p\n  releaseNamespace: ops\n  releaseName: kru-a\n")
+        path = fh.name
+    _check("[config] releaseName + releaseNamespace read from the ConfigMap → owner",
+           _Config.from_file(path).owner, A)
+    os.unlink(path)
+    _check("[config] a ConfigMap without releaseName (pre-0.3.2) → no owner", _Config(
+        gitlab_url="", gitlab_token="", gitlab_username="", git_author_name="k", git_author_email="k@e",
+        dry_run=False, create_mr=True, min_cpu_limit_m=0, min_memory_limit_mi=0, prometheus_url="",
+        resource=_RC(), cr_writeback=_CRW(repo_url="", path=""), release_namespace="ops").owner, "")
+
+    # ── gitops: separate paths never prune each other; same path honours the owner ──
+    def _file(owner, ns):
+        lab = f"    {OWNER_LABEL}: {owner}\n" if owner else ""
+        return ("---\napiVersion: kube-resource-updater.io/v1\nkind: ResourceOverride\n"
+                f"metadata:\n  name: api\n  namespace: {ns}\n  labels:\n"
+                f"    app.kubernetes.io/managed-by: kube-resource-updater\n{lab}"
+                "spec:\n  selector:\n    matchLabels:\n      app: api\n"
+                "  containers:\n    - name: app\n      requests:\n        cpu: 100m\n")
+    with _tf.TemporaryDirectory() as repo:
+        for rel, ns, owner in (("rel-a", "ns-a", A), ("rel-a", "ns-gone", A), ("rel-b", "ns-b", B),
+                               ("shared", "ns-mine", A), ("shared", "ns-theirs", B), ("shared", "ns-old", None)):
+            d = os.path.join(repo, rel)
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, f"{ns}.resource-override.yaml"), "w") as fh:
+                fh.write(_file(owner, ns))
+        keep_a = [_entry("ns-a", owner=A)]
+        pruned = _prune_orphan_files(repo, keep_a, "rel-a", owner=A)
+        _check("[gitops] a release prunes only inside its own path",
+               pruned, ["rel-a/ns-gone.resource-override.yaml"])
+        pruned_shared = sorted(_prune_orphan_files(repo, [_entry("ns-keep", owner=A)], "shared", owner=A))
+        _check("[gitops] a shared path: another release's file is never pruned; own + legacy files are",
+               pruned_shared, ["shared/ns-mine.resource-override.yaml", "shared/ns-old.resource-override.yaml"])
+
+    # ── the chart hands the release name to the sync and the webhook ─────
+    chart = _webhook_chart_tpl([], "templates/configmap.yaml")
+    if chart is None:
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable — skipping the ConfigMap render")
+    else:
+        _check("[chart] ConfigMap carries releaseName next to releaseNamespace (the owner label's inputs)",
+               (chart[0], 'releaseName: "kru"' in chart[1], 'releaseNamespace: "kru-ops"' in chart[1]),
+               (0, True, True))
+
+    # ── the validating webhook is release-agnostic ───────────────────────
+    def _ro(name, owner_sel):
+        return ResourceOverride(namespace="ns-a", name=name, selector_match_labels=owner_sel,
+                                containers=(ContainerOverride(name="app", requests={"cpu": "1m"}, limits={}),))
+    cache = ResourceOverrideCache(_MM())
+    cache._index["ns-a"] = _NamespaceIndex(overrides={"from-release-b": _ro("from-release-b", {"app": "api"})})
+    cache._ready.set()
+    review = {"request": {"uid": "u1", "object": {
+        "metadata": {"namespace": "ns-a", "name": "from-release-a", "labels": {OWNER_LABEL: A}},
+        "spec": {"selector": {"matchLabels": {"app": "api"}},
+                 "containers": [{"name": "app", "requests": {"cpu": "2m"}}]}}}}
+    resp = validate(review, cache)["response"]
+    _check("[validate] cross-release selector overlap in one namespace is rejected",
+           (resp["allowed"], "from-release-b" in resp.get("status", {}).get("message", "")), (False, True))
+    disjoint = {"request": {"uid": "u2", "object": {
+        "metadata": {"namespace": "ns-a", "name": "from-release-a", "labels": {OWNER_LABEL: A}},
+        "spec": {"selector": {"matchLabels": {"app": "worker"}},
+                 "containers": [{"name": "app", "requests": {"cpu": "2m"}}]}}}}
+    _check("[validate] a non-overlapping CR of another release is allowed",
+           validate(disjoint, cache)["response"]["allowed"], True)
+
+
+def _webhook_chart_tpl(sets, show, values=None):
+    """`helm template` of the chart with the webhook on (direct write-back, release `kru` in `kru-ops`);
+    returns `(returncode, stdout + stderr)`, or None when helm or the chart is unavailable."""
+    import shutil
+    import subprocess
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        return None
+    cmd = [helm, "template", "kru", chart_dir, "--namespace", "kru-ops",
+           "--set", "config.prometheusUrl=http://p:9090", "--set", "config.writebackMode=direct",
+           "--set", "webhook.enabled=true", "--show-only", show]
+    for kv in sets:
+        cmd += ["--set", kv]
+    for f in values or []:
+        cmd += ["-f", f]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    return r.returncode, r.stdout + r.stderr
+
+
 def section_pipeline_fuzz() -> None:
     """Bridges tools/qa_fuzz.py: a seeded fuzz of the per-workload pipeline across three syncs
     plus the regressions of the cross-feature review. Its PASS/FAIL lines print inline."""
@@ -19723,6 +19984,7 @@ def main() -> int:
     section_integration_hpa_pipeline()
     section_release_review_fixes()
     section_scrape_interval_config()
+    section_multi_release_owner()
     section_pipeline_fuzz()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()

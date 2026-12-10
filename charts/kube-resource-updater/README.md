@@ -333,6 +333,8 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | ---- | ----------- | ----- |
 | `crds.install` | Render the `ResourceOverride` CRD. Independent of `webhook.enabled`: the sync CronJob reads `resourceoverrides` in every mode (including dry run), so a CronJob-only install needs the CRD too. Kept on `helm uninstall` (`helm.sh/resource-policy: keep`). Set `false` when another release or `kubectl apply` owns it. | `true` |
 
+> **Two releases in one cluster** (say a dry-run release for some namespaces and a live one for others): install the **second release** with `crds.install: false` (the CRD is cluster-scoped and has one owner), a distinct release name, and disjoint `config.includeNamespaces`, with `webhook.restrictToSelectedNamespaces: true` on both. Every `ResourceOverride` the tool writes carries `kube-resource-updater.io/owner: <releaseName>.<releaseNamespace>`, and each release prunes only its own. Details: docs/reference.md, "Two releases in one cluster".
+
 > **Upgrading a CronJob-only install that applied the CRD by hand:** either set `crds.install: false`, or let the release adopt it first:
 > `kubectl annotate crd resourceoverrides.kube-resource-updater.io meta.helm.sh/release-name=<release> meta.helm.sh/release-namespace=<namespace> --overwrite` and
 > `kubectl label crd resourceoverrides.kube-resource-updater.io app.kubernetes.io/managed-by=Helm --overwrite`.
