@@ -77,7 +77,8 @@ WARNING per run.
   `resource_updater_sync_apply_results{result="owner_conflicts"}`.
 - **`webhook.topologySpreadConstraints`** (list, default `[]`) on the webhook Deployment. A
   constraint without its own `labelSelector` gets the webhook's pod selector. Example in
-  `values.yaml`: spread over nodes (soft) and zones (hard). The sync CronJob already had the
+  `values.yaml`: spread over nodes (hard) and zones (soft), with `matchLabelKeys:
+  [pod-template-hash]` (Kubernetes 1.27+) so a rolling update cannot wedge a hard constraint. The sync CronJob already had the
   top-level `topologySpreadConstraints`.
 - **`webhook.restrictToSelectedNamespaces`** (default `false`): renders a
   `kubernetes.io/metadata.name In [...]` expression from `config.includeNamespaces` into the

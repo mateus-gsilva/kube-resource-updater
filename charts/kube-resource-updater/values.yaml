@@ -1138,10 +1138,17 @@ webhook:
   ##   topologySpreadConstraints:
   ##     - maxSkew: 1
   ##       topologyKey: kubernetes.io/hostname
-  ##       whenUnsatisfiable: ScheduleAnyway
+  ##       whenUnsatisfiable: DoNotSchedule
+  ##       matchLabelKeys: [pod-template-hash]
   ##     - maxSkew: 1
   ##       topologyKey: topology.kubernetes.io/zone
-  ##       whenUnsatisfiable: DoNotSchedule
+  ##       whenUnsatisfiable: ScheduleAnyway
+  ##       matchLabelKeys: [pod-template-hash]
+  ##
+  ## `matchLabelKeys: [pod-template-hash]` counts only the pods of the same ReplicaSet, so during a
+  ## rolling update the old pods do not skew the new ones and a hard constraint cannot wedge the
+  ## rollout. The field needs Kubernetes 1.27+ (beta, on by default there; this chart requires
+  ## 1.27+), where the scheduler honours it. Without it, keep the constraints soft (ScheduleAnyway).
   ##
   topologySpreadConstraints: []
 

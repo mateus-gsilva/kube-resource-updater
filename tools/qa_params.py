@@ -17696,6 +17696,22 @@ def section_multi_release_docs() -> None:
            "restrictToSelectedNamespaces" in chart_readme and "webhook.topologySpreadConstraints" in chart_readme, True)
     _check("[docs] chart README says the second release sets crds.install=false",
            "crds.install" in chart_readme and "second release" in chart_readme.lower(), True)
+    _check("[docs] reference documents config.owner, config.adoptOwners and the manual relabel",
+           all(t in ref for t in ("config.owner", "config.adoptOwners", "kubectl label", "--overwrite")), True)
+    _check("[docs] reference says a shared gitops path is not made safe by the safeguard (files are overwritten)",
+           "Sharing a path does not make two releases safe" in ref, True)
+    _check("[changelog] the upgrade note names config.owner, config.adoptOwners and chart + image moving together",
+           all(t in entry for t in ("config.owner", "adoptOwners", "chart and image")), True)
+    vals = open(os.path.join(root, "charts", "kube-resource-updater", "values.yaml"), encoding="utf-8").read()
+    _check("[values] the topologySpreadConstraints example uses matchLabelKeys: [pod-template-hash]",
+           "matchLabelKeys" in vals and "pod-template-hash" in vals, True)
+    import re as _re
+    _check("[values] the example spreads zones with ScheduleAnyway (a rolling update cannot wedge)",
+           bool(_re.search(r"topology\.kubernetes\.io/zone\s*\n(?:\s*##\s+)?\s*whenUnsatisfiable: ScheduleAnyway", vals)), True)
+    block = vals.split("@param webhook.topologySpreadConstraints", 1)[-1].split("  topologySpreadConstraints: []", 1)[0]
+    _check("[values] ...and names the Kubernetes version matchLabelKeys needs", "1.27" in block, True)
+
+
 def section_owner_identity_hardening() -> None:
     """Owner label under an unknown / renamed / moved release identity.
 
