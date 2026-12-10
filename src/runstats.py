@@ -182,7 +182,8 @@ def _summary_fields(stats: RunStats, status: str, duration: float) -> dict[str, 
             "namespaces": stats.namespaces, "workloads_discovered": sum(stats.discovered.values()),
             "workload_outcomes": _outcome_totals(stats),
             "prometheus_queries": sum(stats.queries.values()),
-            "prometheus_query_errors": sum(n for (_k, r), n in stats.queries.items() if r == "error")}
+            "prometheus_query_errors": sum(n for (_k, r), n in stats.queries.items() if r == "error"),
+            "owner_conflicts": stats.apply_results.get("owner_conflicts", 0)}
 
 
 def _summary_line(stats: RunStats, status: str, duration: float) -> str:
@@ -190,7 +191,9 @@ def _summary_line(stats: RunStats, status: str, duration: float) -> str:
     parts = " ".join(f"{k}={v}" for k, v in sorted(totals.items())) or "no workloads"
     return (f"{status} in {duration:.1f}s: {stats.namespaces} ns, "
             f"{sum(stats.discovered.values())} workloads ({parts}), "
-            f"{sum(stats.queries.values())} Prometheus queries")
+            f"{sum(stats.queries.values())} Prometheus queries"
+            + (f", {stats.apply_results['owner_conflicts']} owner conflict(s)"
+               if stats.apply_results.get("owner_conflicts") else ""))
 
 
 @_safe
@@ -556,10 +559,12 @@ def git_op(argv: list[str] | None = None, *, op: str | None = None) -> _GitObs:
 
 
 @_safe
-def note_apply_results(*, applied: int, unchanged: int, failed: int, deleted: int) -> None:
+def note_apply_results(*, applied: int, unchanged: int, failed: int, deleted: int,
+                       owner_conflicts: int = 0) -> None:
     if _current is not None:
         for name, n in (("applied", applied), ("unchanged", unchanged),
-                        ("failed", failed), ("deleted", deleted)):
+                        ("failed", failed), ("deleted", deleted),
+                        ("owner_conflicts", owner_conflicts)):
             _current.apply_results[name] += n
 
 

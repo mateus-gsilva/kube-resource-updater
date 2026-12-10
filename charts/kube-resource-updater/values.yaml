@@ -501,6 +501,20 @@ config:
   ## workload manifest. An EMPTY selection prunes nothing, on purpose, and the sync warns
   ## when managed CRs remain.
   ##
+  ## Owner label (`kube-resource-updater.io/owner`) on every ResourceOverride the tool writes.
+  ## Default `<release name>.<release namespace>`, so two releases in one cluster never
+  ## prune each other's CRs. A release that is renamed, reinstalled under another name or
+  ## moved to another namespace would stop recognising its own CRs (they are skipped as
+  ## "owned by another release" and the sync exits 1). Keep the identity with `owner`, or
+  ## list the former identities in `adoptOwners`: CRs carrying one of them are relabelled to the
+  ## current owner (and pruned when orphaned) inside the selected namespaces only.
+  ## Relabelling by hand works too: `kubectl label resourceoverride <name> -n <ns> kube-resource-updater.io/owner=<new> --overwrite`.
+  ##
+  ## @param config.owner Owner label value to use instead of `<release name>.<release namespace>` (at most 63 characters of [A-Za-z0-9_.-], starting and ending alphanumeric)
+  owner: ""
+  ## @param config.adoptOwners Former owner values whose ResourceOverrides this release adopts (relabels to its own owner; prunes when orphaned) inside its selected namespaces
+  adoptOwners: []
+
   ## @param config.includeNamespaces Namespaces managed without a Namespace annotation (exact names or `*`/`?` globs)
   includeNamespaces: []
   ## @param config.excludeNamespaces Namespaces never managed, even when annotated or included (exact names or globs)
@@ -1119,7 +1133,7 @@ webhook:
   ## @param webhook.affinity Affinity rules for webhook pods (empty = the chart applies soft anti-affinity by hostname)
   affinity: {}
   ## @param webhook.topologySpreadConstraints Topology spread constraints for webhook pods. A constraint without its own `labelSelector` gets the webhook's pod selector, so it spreads the webhook replicas. (The sync CronJob has its own top-level `topologySpreadConstraints`.)
-  ## Example, spread over nodes (soft) and zones (hard):
+  ## Example, spread over nodes (hard) and zones (soft):
   ##
   ##   topologySpreadConstraints:
   ##     - maxSkew: 1

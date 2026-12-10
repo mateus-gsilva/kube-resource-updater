@@ -12,6 +12,10 @@ both names into the ConfigMap; outside the chart `RELEASE_NAME` and
 owner label is written and the 0.3.1 behaviour (every `managed-by` CR belongs
 to this tool) applies.
 
+`config.owner` replaces the derived value (a renamed or moved release keeps the identity
+its CRs already carry); `config.adoptOwners` lists former identities whose CRs this
+release takes over inside its selected namespaces.
+
 A label value holds at most 63 characters of `[A-Za-z0-9_.-]`, starting and
 ending alphanumeric. A release name (53) plus a namespace (63) can exceed that,
 so a value that does not fit is cut and suffixed with a hash of the full
@@ -28,6 +32,11 @@ _MAX_LABEL_VALUE = 63
 _HASH_LEN = 8
 _VALID = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$")
 _INVALID_CHARS = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+def is_label_value(value: str) -> bool:
+    """True when `value` is a valid Kubernetes label value (non-empty here)."""
+    return len(value) <= _MAX_LABEL_VALUE and bool(_VALID.match(value))
 
 
 def owner_value(release_name: str, release_namespace: str) -> str:

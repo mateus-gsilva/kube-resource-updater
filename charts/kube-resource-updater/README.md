@@ -206,6 +206,8 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `config.includeNamespaces` | Namespaces managed without a Namespace annotation: list of exact names or `*` / `?` globs | `[]` |
 | `config.excludeNamespaces` | Namespaces never managed, even when annotated or included (always wins): exact names or globs | `[]` |
 | `config.defaultEnabled` | Manage every namespace except excluded ones and those annotated `enabled: "false"` (cluster-wide opt-out). `kube-system` and the release namespace stay excluded. | `false` |
+| `config.owner` | Owner label (`kube-resource-updater.io/owner`) value to use instead of `<release name>.<release namespace>`, so a renamed, reinstalled or moved release keeps the identity its ResourceOverrides already carry (at most 63 characters of `[A-Za-z0-9_.-]`, starting and ending alphanumeric) | `""` |
+| `config.adoptOwners` | Former owner values whose ResourceOverrides this release adopts (relabels to its own owner, prunes when orphaned) inside its selected namespaces only. Manual alternative: `kubectl label resourceoverride <name> -n <ns> kube-resource-updater.io/owner=<new> --overwrite` | `[]` |
 | `config.crWriteback.repoUrl` | Git repo URL where ResourceOverride CRs are committed (REQUIRED in gitops mode) | `""` |
 | `config.crWriteback.branch` | Branch within crWriteback.repoUrl (defaults to "main") | `main` |
 | `config.crWriteback.path` | In-repo directory where files land (REQUIRED in gitops mode) | `""` |

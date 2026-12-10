@@ -720,6 +720,14 @@ class Config:
     # (`kube-resource-updater.io/owner`, see src/owner.py), so two releases in one
     # cluster never prune each other's ResourceOverrides. Empty outside the chart.
     release_name: str = ""
+    # `config.owner`: the owner label value to use instead of
+    # `<releaseName>.<releaseNamespace>`, so a renamed / reinstalled / moved release keeps
+    # the identity its CRs already carry. Empty = derive it from the release.
+    release_owner: str = ""
+    # `config.adoptOwners`: owner values of former identities. CRs carrying one of them
+    # are adopted (relabelled to the current owner, pruned when orphaned), only inside
+    # the selected namespaces.
+    adopt_owners: list[str] = field(default_factory=list)
     # ── Prometheus access ────────────────────────────────────────────────
     # Static request headers for every Prometheus call (e.g. a multi-tenant
     # `X-Tenant-Id`), merged from `config.prometheusHeaders` (ConfigMap,
@@ -755,7 +763,20 @@ class Config:
     def owner(self) -> str:
         """Release owner for the `kube-resource-updater.io/owner` label ("" = unknown)."""
         from src.owner import owner_value
-        return owner_value(self.release_name, self.release_namespace)
+        return self.release_owner or owner_value(self.release_name, self.release_namespace)
+
+    def _owner_errors(self) -> list[str]:
+        """`config.owner` / `config.adoptOwners` must be valid label values."""
+        from src.owner import is_label_value
+        errors: list[str] = []
+        if self.release_owner and not is_label_value(self.release_owner):
+            errors.append(f"config.owner = {self.release_owner!r} is not a valid label value "
+                          "(at most 63 characters of [A-Za-z0-9_.-], starting and ending alphanumeric)")
+        for value in self.adopt_owners:
+            if not is_label_value(value):
+                errors.append(f"config.adoptOwners entry {value!r} is not a valid label value "
+                              "(at most 63 characters of [A-Za-z0-9_.-], starting and ending alphanumeric)")
+        return errors
 
     def _namespace_selection_errors(self) -> list[str]:
         """Problems in the namespace selection lists (shared by the sync's full
@@ -946,6 +967,7 @@ class Config:
                 )
 
         errors.extend(self._namespace_selection_errors())
+        errors.extend(self._owner_errors())
 
         # ── (3) Out-of-range numerics ─────────────────────────────────────
         for attr, label, low, high in [
@@ -1376,6 +1398,8 @@ class Config:
             default_enabled=_bool(cfg.get("defaultEnabled", False)),
             release_namespace=str(cfg.get("releaseNamespace", "") or "").strip(),
             release_name=str(cfg.get("releaseName", "") or "").strip(),
+            release_owner=str(cfg.get("owner", "") or "").strip(),
+            adopt_owners=_parse_csv(cfg.get("adoptOwners")),
             **_prometheus_access_kwargs(cfg.get("prometheusHeaders"), cfg.get("prometheusSanityQuery"),
                                         cfg.get("scrapeInterval")),
             hpa_webhook_enabled=_bool(cfg.get("hpaWebhookEnabled", False)),
@@ -1455,6 +1479,8 @@ class Config:
             default_enabled=os.environ.get("DEFAULT_ENABLED", "false").lower() in ("1", "true", "yes"),
             release_namespace=os.environ.get("POD_NAMESPACE", "").strip(),
             release_name=os.environ.get("RELEASE_NAME", "").strip(),
+            release_owner=os.environ.get("RELEASE_OWNER", "").strip(),
+            adopt_owners=_parse_csv(os.environ.get("ADOPT_OWNERS", "")),
             **_prometheus_access_kwargs(None, os.environ.get("PROMETHEUS_SANITY_QUERY"),
                                         os.environ.get("PROMETHEUS_SCRAPE_INTERVAL")),
             hpa_webhook_enabled=os.environ.get("HPA_WEBHOOK_ENABLED", "false").lower() in ("1", "true", "yes"),

@@ -132,6 +132,8 @@
         "includeNamespaces": { "type": "array", "items": { "type": "string" } },
         "excludeNamespaces": { "type": "array", "items": { "type": "string" } },
         "defaultEnabled": { "type": "boolean" },
+        "owner": { "type": "string", "pattern": "^$|^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" },
+        "adoptOwners": { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" } },
         "crWriteback": {
           "type": "object",
           "properties": {

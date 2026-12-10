@@ -282,9 +282,10 @@ def _warn_if_managed_crs_remain(owner: str = "") -> None:
     not look like it worked.
 
     With a release `owner` only the CRs carrying that owner label count: another
-    release's CRs are not this release's to report, and a CR written by <= 0.3.1
-    (no owner label) cannot be told apart from another release's, so it is not
-    counted either."""
+    release's CRs are not this release's to report. A CR written by <= 0.3.1 (no owner
+    label) cannot be told apart from another release's, so it is never pruned; it is
+    reported on its own line instead. With no `owner` (identity unknown) only ownerless
+    CRs count as this release's."""
     from kubernetes.client.rest import ApiException
     from src.owner import OWNER_LABEL
     from src.writeback_webhook import MANAGED_BY_LABEL, MANAGED_BY_VALUE
@@ -299,9 +300,15 @@ def _warn_if_managed_crs_remain(owner: str = "") -> None:
         _log.debug("[discovery] could not list managed ResourceOverrides: %s",
                    type(exc).__name__)
         return
-    if owner:
-        items = [i for i in items
-                 if ((i.get("metadata") or {}).get("labels") or {}).get(OWNER_LABEL) == owner]
+    def _owner_of(i):
+        return ((i.get("metadata") or {}).get("labels") or {}).get(OWNER_LABEL)
+    legacy = [i for i in items if not _owner_of(i)]
+    items = [i for i in items if _owner_of(i) == owner] if owner else legacy
+    if owner and legacy:
+        _log.warning(
+            "[discovery] %d legacy ResourceOverride(s) without an owner label outside the selection "
+            "are left alone — delete or relabel them (kubectl label resourceoverride <name> "
+            "-n <namespace> %s=<owner> --overwrite).", len(legacy), OWNER_LABEL)
     if not items:
         return
     namespaces = {(i.get("metadata") or {}).get("namespace") for i in items}
@@ -687,8 +694,9 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             installation_id=cfg.git_installation_id,
             app_private_key=cfg.git_app_private_key,
         )
-        from src.writeback_webhook import reset_workload_build_errors
+        from src.writeback_webhook import reset_owner_conflicts, reset_workload_build_errors
         reset_workload_build_errors()
+        reset_owner_conflicts()
         try:
             results = write_back_webhook_all(
                 workloads_with_configs=pairs,
@@ -714,6 +722,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
                 hpa_failed_namespaces=hpa_failed,
                 pod_requests_lookup=pod_requests_lookup,
                 owner=cfg.owner,
+                adopt_owners=cfg.adopt_owners,
             )
         except GitPushError as exc:
             _log.error("[push] %s", exc)
@@ -726,12 +735,19 @@ def _cmd_sync(args: argparse.Namespace) -> int:
                        "nothing was pushed", exc.returncode)
             return 1
 
-    from src.writeback_webhook import workload_build_errors
+    from src.writeback_webhook import owner_conflicts, workload_build_errors
     n_errors = len({*workload_build_errors(), *resolve_errors})
     if n_errors:
         _log.error("[sync] %d workload(s) failed to compute and were skipped this sync "
                    "(see the [workload-error] lines); exiting non-zero", n_errors)
-    exit_code = 1 if n_errors else 0
+    conflicts = owner_conflicts()
+    if conflicts:
+        _log.error("[sync] %d ResourceOverride(s) carry another owner and were skipped (%s%s); "
+                   "exiting non-zero. A renamed or moved release: set config.owner or "
+                   "config.adoptOwners.", len(conflicts),
+                   ", ".join(f"{ns}/{n}" for ns, n in conflicts[:5]),
+                   ", ..." if len(conflicts) > 5 else "")
+    exit_code = 1 if (n_errors or conflicts) else 0
     if not results:
         return exit_code
 

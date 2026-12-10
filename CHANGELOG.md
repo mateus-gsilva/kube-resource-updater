@@ -15,19 +15,35 @@ a small blast radius.
 Every `ResourceOverride` the tool writes now carries `kube-resource-updater.io/owner:
 <releaseName>.<releaseNamespace>` (hashed when it would exceed 63 characters). The chart
 passes both names through the ConfigMap (`releaseName` is new next to `releaseNamespace`), so
-chart and image must be upgraded together.
+chart and image must be upgraded together. A ConfigMap without `releaseName` (image bumped
+first, image-only bump, chart rollback) leaves the tool without an identity: it then deletes
+only CRs that carry no owner label, never deletes or relabels one that does, and logs one
+WARNING per run.
+
+- **Keep the identity of a renamed, reinstalled or moved release.** The owner is derived from
+  the release name and namespace, so renaming the release or moving it to another namespace
+  makes every CR it wrote look foreign: each is skipped with an ERROR, the sync exits 1, and
+  `owner_conflicts` shows in the run summary and in `resource_updater_sync_apply_results`.
+  Set `config.owner` to the value the CRs already carry, or list the former value in
+  `config.adoptOwners` (CRs carrying it are relabelled to the current owner and pruned when
+  orphaned, only inside the selected namespaces), or relabel by hand with `kubectl label
+  resourceoverride <name> -n <namespace> kube-resource-updater.io/owner=<new> --overwrite`.
 
 - **CRs written by 0.3.1 or earlier carry no owner.** A release adopts an ownerless CR only
   when its namespace is selected by that release right now: the next sync re-applies the CRs it
-  keeps (one label added, one apply per CR) and prunes the orphans in that selection as before.
-  An ownerless CR in a namespace the release does not select is never pruned. In gitops mode
-  the committed docs gain the same label once (one commit, or one MR, on the first sync after
-  the upgrade).
+  keeps (a label-only apply per CR: no resource change, so no `ResourcesUpdated` Event, and one
+  INFO line with the count) and prunes the orphans in that selection as before. A CR it keeps
+  but has no entry for this sync (held, no Prometheus data) gets the label by a label-only
+  patch. An ownerless CR in a namespace the release does not select is never pruned and is
+  reported in a WARNING (`N legacy ResourceOverride(s) without an owner label outside the
+  selection are left alone`, also when the selection is empty): delete or relabel it. In
+  gitops mode the committed docs gain the same label once (one commit, or one MR, on the
+  first sync after the upgrade).
 - **A single release changes nothing else:** its CRs are all ownerless until the first sync,
   then all stamped, and prune behaves as before.
 - If you ran two 0.3.1 releases that overlap on a namespace, give them disjoint selections
-  before upgrading: a release now skips (with an error) a CR that carries another release's
-  owner instead of applying over it.
+  before upgrading: a release now skips (with an error, and exit 1) a CR that carries another
+  release's owner instead of applying over it.
 
 ### Fixed
 
@@ -51,6 +67,10 @@ chart and image must be upgraded together.
 
 ### Added
 
+- **`config.owner`** and **`config.adoptOwners`** (env `RELEASE_OWNER`, `ADOPT_OWNERS`; schema
+  validated, label-value syntax): keep or hand over the identity of a renamed, reinstalled or
+  moved release (see the upgrade note). New `owner_conflicts` count in the run summary and in
+  `resource_updater_sync_apply_results{result="owner_conflicts"}`.
 - **`webhook.topologySpreadConstraints`** (list, default `[]`) on the webhook Deployment. A
   constraint without its own `labelSelector` gets the webhook's pod selector. Example in
   `values.yaml`: spread over nodes (soft) and zones (hard). The sync CronJob already had the
