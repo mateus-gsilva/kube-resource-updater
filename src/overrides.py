@@ -180,6 +180,20 @@ def _parse_bounded_float(low: float, high: float, what: str):
     return parse
 
 
+def _parse_near_miss_signal(s: str) -> str:
+    v = (s or "").strip().lower()
+    if v not in ("rss", "working_set"):
+        raise ValueError(f"expected rss or working_set, got {s!r}")
+    return v
+
+
+def _parse_max_bumps(s: str) -> int:
+    v = int(s)
+    if not 1 <= v <= 20:
+        raise ValueError(f"cpuThrottleMaxBumps must be within 1-20, got {v}")
+    return v
+
+
 def _parse_peak_window(s: str) -> str:
     """`memPeakWindow`: "" (off) or a non-zero Prometheus duration (e.g. 30d)."""
     v = (s or "").strip()
@@ -385,6 +399,9 @@ _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
     "memPeakWindow":         ("resource", "mem_peak_window",         _parse_peak_window),
     "memPeakMargin":         ("resource", "mem_peak_margin",         _parse_bounded_float(0.0, 5.0, "memPeakMargin")),
     "memNearMissPercent":    ("resource", "mem_near_miss_percent",   _parse_bounded_float(0.0, 100.0, "memNearMissPercent")),
+    "memNearMissSignal":     ("resource", "mem_near_miss_signal",    _parse_near_miss_signal),
+    "oomFloorDecayStepIntervalHours": ("resource", "oom_floor_decay_step_interval_hours", _parse_bounded_float(0.0, 8760.0, "oomFloorDecayStepIntervalHours")),
+    "cpuThrottleMaxBumps":   ("resource", "cpu_throttle_max_bumps",  _parse_max_bumps),
     "oomFloorDecayDays":     ("resource", "oom_floor_decay_days",    _parse_bounded_float(0.0, 3650.0, "oomFloorDecayDays")),
     "oomFloorDecayStepPercent": ("resource", "oom_floor_decay_step_percent", _parse_bounded_float(1.0, 100.0, "oomFloorDecayStepPercent")),
     "cpuThrottleThresholdPercent": ("resource", "cpu_throttle_threshold_percent", _parse_bounded_float(0.0, 100.0, "cpuThrottleThresholdPercent")),
