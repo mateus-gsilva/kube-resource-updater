@@ -28,11 +28,21 @@ event, so each would restart the same workload. They coordinate through the
 workload itself, with no extra infrastructure: before stamping `restartedAt` a
 replica reads the workload and PATCHes the annotation
 `kube-resource-updater.io/rolled-for: <marker>` together with the restart,
-guarded by the `resourceVersion` it read (optimistic concurrency). `<marker>` is
-`<CR uid>/<CR generation>` of the change. The replica whose PATCH lands restarts
-the workload; the other gets 409 Conflict, re-reads, finds the marker already
-there and skips. A later CR change has a new generation, hence a new marker, so
-it restarts again (even when the resources flip back to an earlier value).
+guarded by the `resourceVersion` it read (optimistic concurrency). The marker is
+a map `<CR uid>/<CR generation>[,...]`, one entry per CR that changed the
+workload. The replica whose PATCH lands restarts the workload; the other gets
+409 Conflict, re-reads and skips when the marker already covers every CR change
+it holds (same uid, generation >= its own). A replica that lags behind therefore
+never restarts for, or overwrites, an older generation, and a replica that saw
+only a subset of the CRs is covered by a marker written for the full set. A later
+CR change has a higher generation, so it restarts again (even when the resources
+flip back to an earlier value). The winner merges its entries into the existing
+marker (the last 16 CRs are kept).
+
+Residual behaviour: if a replica fires for CR 1 alone before another has fired
+for CRs 1 and 2, the second marker is not covered and the workload restarts once
+more. The debounce window makes that rare (both replicas see both events within
+milliseconds); the cost is one extra rollout, never a missed one.
 
 Restarts fire only when a CR's resources differ from the last state the
 webhook knew for it. The CR cache seeds that state from every (re)list, so
@@ -84,9 +94,9 @@ class _PendingRestart:
     fire_at: datetime.datetime
     cr_names: set[str] = field(default_factory=set)
     attempt: int = 0
-    # Marker of the latest change per contributing CR (see `_cr_marker`); what
-    # the workload is stamped with so that replicas restart it once.
-    markers: dict[str, str] = field(default_factory=dict)
+    # Marker `(uid, generation)` of the latest change per contributing CR (see
+    # `_cr_marker`); what the workload is stamped with so replicas restart it once.
+    markers: dict[str, tuple[str, int]] = field(default_factory=dict)
 
 
 # Bounded retry on transient PATCH failure. Three retries with
@@ -98,6 +108,9 @@ _PATCH_BACKOFF_BASE_S = 30
 # Annotation on the workload (NOT its pod template, so it never rolls pods by
 # itself) recording the change a restart was issued for.
 ROLLED_FOR_ANNOTATION = "kube-resource-updater.io/rolled-for"
+# CR entries kept in the marker annotation (a workload is covered by one or two CRs;
+# the cap bounds the annotation when CRs are recreated, each with a new uid).
+_MARKER_MAX_ENTRIES = 16
 # Read + resourceVersion-guarded PATCH rounds before giving up on one restart
 # attempt. A conflict is either the other replica winning (the re-read then
 # shows its marker) or an unrelated write (a controller's status update); both
@@ -330,7 +343,7 @@ class RolloutTrigger:
     # ------------------------------------------------------------------ #
 
     def _schedule(self, namespace: str, kind: str, name: str, cr_name: str,
-                  marker: str = "") -> None:
+                  marker: "tuple[str, int] | None" = None) -> None:
         """Bump the debounce timer for (namespace, kind, name).
 
         Multiple events landing inside a single window collapse into one
@@ -349,7 +362,8 @@ class RolloutTrigger:
             else:
                 entry.fire_at = fire_at  # extend the window
             entry.cr_names.add(cr_name)
-            entry.markers[cr_name] = marker
+            if marker is not None:
+                entry.markers[cr_name] = marker
         _log.info(
             "[rollout] scheduled restart of %s/%s %s in %ds (trigger CR: %s/%s)",
             namespace, kind, name, self._debounce, namespace, cr_name,
@@ -599,12 +613,14 @@ class RolloutTrigger:
                 kind, namespace, name, ", ".join(sorted(cr_names)),
             )
 
-    def _stamp_and_restart(self, kind: str, namespace: str, name: str, marker: str) -> bool:
+    def _stamp_and_restart(self, kind: str, namespace: str, name: str,
+                           marker: "dict[str, int]") -> bool:
         """Restart the workload unless a replica already did for `marker`.
 
         Compare-and-swap on the workload: read it, return False when its
-        `rolled-for` annotation already holds `marker`, else PATCH the marker and
-        `restartedAt` in one request carrying the `resourceVersion` just read.
+        `rolled-for` annotation already covers `marker` (every CR at that
+        generation or newer), else PATCH the merged marker and `restartedAt` in
+        one request carrying the `resourceVersion` just read.
         The apiserver rejects that PATCH with 409 when the object changed since —
         another replica won the race, or a controller wrote status — so loop:
         the re-read shows the winner's marker (return False) or a fresh version
@@ -617,11 +633,13 @@ class RolloutTrigger:
             obj = read(name, namespace)
             meta = getattr(obj, "metadata", None)
             annotations = (getattr(meta, "annotations", None) or {}) if meta is not None else {}
-            if marker and annotations.get(ROLLED_FOR_ANNOTATION) == marker:
+            existing = _parse_marker(annotations.get(ROLLED_FOR_ANNOTATION))
+            if marker and _covers(existing, marker):
                 return False
             metadata: dict = {}
             if marker:
-                metadata["annotations"] = {ROLLED_FOR_ANNOTATION: marker}
+                metadata["annotations"] = {
+                    ROLLED_FOR_ANNOTATION: _format_marker(_merge_marker(existing, marker))}
             version = getattr(meta, "resource_version", None) if meta is not None else None
             if version:
                 metadata["resourceVersion"] = version
@@ -669,25 +687,51 @@ def _labels_match(selector: dict[str, str], labels: dict[str, str]) -> bool:
     return True
 
 
-def _cr_marker(ro: ResourceOverride) -> str:
-    """`<uid>/<generation>` of this revision of the CR: the same string on every
-    replica for the same change, a new one for the next. A CR the cache parsed
-    without them (hand-built objects, tests) falls back to a hash of its resources."""
+def _cr_marker(ro: ResourceOverride) -> tuple[str, int]:
+    """`(uid, generation)` of this revision of the CR: the same pair on every
+    replica for the same change, a higher generation for the next. A CR the cache
+    parsed without a uid (hand-built objects, tests) falls back to a hash of its
+    resources with generation 0."""
     if ro.uid:
-        return f"{ro.uid}/{ro.generation}"
-    return "sig-" + hashlib.sha256(repr(_resources_signature(ro)).encode()).hexdigest()[:16]
+        return ro.uid, ro.generation
+    return "sig-" + hashlib.sha256(repr(_resources_signature(ro)).encode()).hexdigest()[:16], 0
 
 
-def _workload_marker(markers: dict[str, str]) -> str:
-    """One marker for the set of CR changes a workload restart covers: the
-    marker itself for a single CR, else a short hash of the sorted (CR, marker) pairs."""
-    values = {m for m in markers.values() if m}
-    if not values:
-        return ""
-    if len(markers) == 1:
-        return next(iter(markers.values()))
-    joined = "|".join(f"{n}={m}" for n, m in sorted(markers.items()))
-    return "multi-" + hashlib.sha256(joined.encode()).hexdigest()[:16]
+def _workload_marker(markers: dict[str, tuple[str, int]]) -> dict[str, int]:
+    """The CR changes a workload restart covers: highest generation per uid."""
+    out: dict[str, int] = {}
+    for uid, gen in markers.values():
+        if uid:
+            out[uid] = max(gen, out.get(uid, gen))
+    return dict(sorted(out.items()))
+
+
+def _parse_marker(value: str | None) -> dict[str, int]:
+    """`u1/3,u2/2` -> {u1: 3, u2: 2}; anything unparseable is ignored."""
+    out: dict[str, int] = {}
+    for part in (value or "").split(","):
+        uid, sep, gen = part.strip().rpartition("/")
+        if sep and uid and gen.isdigit():
+            out[uid] = int(gen)
+    return out
+
+
+def _format_marker(marker: dict[str, int]) -> str:
+    return ",".join(f"{uid}/{gen}" for uid, gen in marker.items())
+
+
+def _covers(existing: dict[str, int], ours: dict[str, int]) -> bool:
+    """True when the workload was already restarted for every change in `ours`."""
+    return all(existing.get(uid, -1) >= gen for uid, gen in ours.items())
+
+
+def _merge_marker(existing: dict[str, int], ours: dict[str, int]) -> dict[str, int]:
+    """`existing` with `ours` folded in (highest generation per uid, the entries
+    just written last), bounded to the newest `_MARKER_MAX_ENTRIES`."""
+    merged = dict(existing)
+    for uid, gen in ours.items():
+        merged[uid] = max(gen, merged.pop(uid, gen))
+    return dict(list(merged.items())[-_MARKER_MAX_ENTRIES:])
 
 
 def _resources_signature(ro: ResourceOverride) -> tuple:

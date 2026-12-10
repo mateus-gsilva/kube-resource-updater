@@ -156,6 +156,7 @@ Run:
 #   section_chart_webhook_namespace_scope          chart — webhook restrictToSelectedNamespaces
 #   section_multi_release_docs                     docs — two releases in one cluster, owner-label upgrade note
 #   section_owner_identity_hardening               owner identity — unknown, renamed, adopted; label-only stamping
+#   section_rollout_marker_union                   autoRollout — marker is a per-CR generation map
 #   section_pipeline_fuzz                          Seeded pipeline fuzz + regressions (tools/qa_fuzz.py — bridged)
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
@@ -17975,6 +17976,110 @@ def section_owner_identity_hardening() -> None:
         _check("[chart] a config.owner that is not a label value is rejected by the schema", bad[0] != 0, True)
 
 
+def section_rollout_marker_union() -> None:
+    """The rolled-for marker is a per-CR (uid -> generation) map, merged on write:
+    a lagging replica never overwrites a newer generation, and the marker does not
+    depend on which subset of CRs a replica saw inside the debounce window."""
+    _section("autoRollout — marker is a per-CR generation map (lagging replica, CR subsets)")
+
+    import threading as _th
+    from types import SimpleNamespace as _NS
+    from unittest.mock import MagicMock as _MM
+    from src.webhook_cache import ContainerOverride, ResourceOverride
+    from src.webhook_rollout import RolloutTrigger
+
+    ROLLED = "kube-resource-updater.io/rolled-for"
+    _mp = patch("src.webhook_rollout._metrics")
+    _mp.start()
+
+    class Apps:
+        def __init__(self, ann=None):
+            self.ann = dict(ann or {})
+            self.rv = 10
+            self.restarts = 0
+            self._lock = _th.Lock()
+
+        def _obj(self):
+            o = _MM()
+            o.metadata.name = "a"
+            o.metadata.annotations = dict(self.ann)
+            o.metadata.resource_version = str(self.rv)
+            o.spec.template.metadata.labels = {"app": "a"}
+            o.status = None
+            return o
+
+        def list_namespaced_deployment(self, ns):
+            return _NS(items=[self._obj()])
+
+        def list_namespaced_stateful_set(self, ns):
+            return _NS(items=[])
+
+        def list_namespaced_daemon_set(self, ns):
+            return _NS(items=[])
+
+        def read_namespaced_deployment(self, name, ns):
+            return self._obj()
+
+        def patch_namespaced_deployment(self, name, ns, body):
+            with self._lock:
+                self.ann.update((body.get("metadata") or {}).get("annotations") or {})
+                self.restarts += 1
+                self.rv += 1
+
+    def _cr(name, uid, gen, cpu="2m"):
+        return ResourceOverride(namespace="ns", name=name, selector_match_labels={"app": "a"},
+                                containers=(ContainerOverride(name=name, requests={"cpu": cpu}, limits={}),),
+                                uid=uid, generation=gen)
+
+    nsc = _MM()
+    nsc.annotations.return_value = {}
+    nsc.is_enabled.return_value = True
+
+    def _trig(apps, seeded):
+        t = RolloutTrigger(apps_api=apps, ns_cache=nsc, helm_default_enabled=True, debounce_seconds=1, max_concurrent=0)
+        t.seed(seeded)
+        return t
+
+    # lagging replica: the workload already carries generation 3
+    apps = Apps({ROLLED: "u1/3"})
+    t = _trig(apps, [_cr("cr1", "u1", 1, "1m")])
+    t.handle_event("MODIFIED", _cr("cr1", "u1", 2), None)
+    t._fire_due(force=True)
+    _check("[lag] an older generation of the same CR never restarts", apps.restarts, 0)
+    _check("[lag] ...and never overwrites the newer marker", apps.ann.get(ROLLED), "u1/3")
+    t.handle_event("MODIFIED", _cr("cr1", "u1", 4, "3m"), _cr("cr1", "u1", 2))
+    t._fire_due(force=True)
+    _check("[lag] a newer generation restarts and advances the marker", (apps.restarts, apps.ann.get(ROLLED)), (1, "u1/4"))
+
+    # a replica that saw only a subset of the CRs
+    apps = Apps()
+    full = _trig(apps, [_cr("cr1", "u1", 1, "1m"), _cr("cr2", "u2", 1, "1m")])
+    part = _trig(apps, [_cr("cr1", "u1", 1, "1m"), _cr("cr2", "u2", 1, "1m")])
+    full.handle_event("MODIFIED", _cr("cr1", "u1", 2), None)
+    full.handle_event("MODIFIED", _cr("cr2", "u2", 2), None)
+    part.handle_event("MODIFIED", _cr("cr1", "u1", 2), None)
+    full._fire_due(force=True)
+    part._fire_due(force=True)
+    _check("[subset] {cr1} after {cr1, cr2}: already covered, one restart", apps.restarts, 1)
+    _check("[subset] the marker holds every CR's generation", apps.ann.get(ROLLED), "u1/2,u2/2")
+    # the next change to cr2 only: restarts, merged marker keeps cr1
+    full.handle_event("MODIFIED", _cr("cr2", "u2", 3, "9m"), _cr("cr2", "u2", 2))
+    part.handle_event("MODIFIED", _cr("cr2", "u2", 3, "9m"), _cr("cr2", "u2", 2))
+    full._fire_due(force=True)
+    part._fire_due(force=True)
+    _check("[subset] a later change restarts once more; cr1's generation is kept",
+           (apps.restarts, apps.ann.get(ROLLED)), (2, "u1/2,u2/3"))
+
+    # bounded growth: many CR uids over time
+    apps = Apps()
+    t = _trig(apps, [])
+    for i in range(40):
+        t.handle_event("ADDED", _cr(f"c{i}", f"uid{i}", 1, f"{i + 1}m"), None)
+        t._fire_due(force=True)
+    _check("[bound] the marker keeps at most 16 CR entries", len(apps.ann[ROLLED].split(",")), 16)
+    _check("[bound] ...the newest ones", apps.ann[ROLLED].endswith("uid39/1"), True)
+
+    _mp.stop()
 
 
 def section_pipeline_fuzz() -> None:
@@ -20634,6 +20739,7 @@ def main() -> int:
     section_chart_webhook_namespace_scope()
     section_multi_release_docs()
     section_owner_identity_hardening()
+    section_rollout_marker_union()
     section_pipeline_fuzz()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()

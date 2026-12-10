@@ -61,8 +61,12 @@ WARNING per run.
   Each replica handled the CR watch event. Before stamping `restartedAt`, a replica now reads
   the workload and PATCHes `kube-resource-updater.io/rolled-for: <CR uid>/<generation>` with
   the restart, guarded by the `resourceVersion` it read. The replica that wins restarts; the
-  others get a `409`, re-read, see the marker and skip. One CR change is one rollout, with no
-  new infrastructure and no new RBAC (a Lease per workload would have needed both). New
+  others get a `409`, re-read, see the marker and skip. The marker is a per-CR `uid/generation`
+  map merged on write, so a lagging replica never restarts for, or overwrites, an older
+  generation, and a replica that saw only some of the workload's CRs is covered by a marker
+  written for all of them (residual: one extra rollout when a replica fires for CR 1 alone
+  just before another fires for CRs 1 and 2). One CR change is one rollout, with no new
+  infrastructure and no new RBAC (a Lease per workload would have needed both). New
   counter `resource_updater_webhook_rollout_deduplicated_total{kind}`.
 
 ### Added
