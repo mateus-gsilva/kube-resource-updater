@@ -110,6 +110,9 @@ def rand_safety(cfg, nc, seed):
         rc.cpu_throttle_bump_factor = ch([1.1, 1.25, 2.0])
     if r.random() < .25:
         rc.cpu_throttle_floor_decay_days = ch([3, 7])
+    rc.cpu_throttle_max_bumps = ch([1, 3, 3])
+    rc.mem_near_miss_signal = ch(["rss", "working_set"])
+    rc.oom_floor_decay_step_interval_hours = ch([0.0, 24.0])
     sig = {}
     for i in range(nc):
         d = {"peak": None, "nm": _prom.NearMiss("no_signal"), "thr": _prom.Throttle("no_signal")}
@@ -122,7 +125,8 @@ def rand_safety(cfg, nc, seed):
                 trap_bytes=r.choice([128, 256, 512, 1024]) * M, metric="x")
         if r.random() < .7:
             d["thr"] = _prom.Throttle("ok", ratio_p95=r.uniform(0.0, 0.5), samples=r.choice([5, 50, 500, 500]),
-                                      running_limit_m=r.choice([200, 500, 1000, 2000]), metric="x")
+                                      running_limit_m=r.choice([200, 500, 1000, 2000]), metric="x",
+                                      usage_ratio=r.choice([0.3, 0.85, 0.95]))
         sig[f"c{i}"] = d
     return sig
 
@@ -136,10 +140,10 @@ def _sig_patches(sig):
     def peak(url, ns, container, target, window):
         return (sig.get(container) or {}).get("peak")
 
-    def near(url, ns, container, target, window, threshold):
+    def near(url, ns, container, target, window, threshold, signal="rss"):
         return (sig.get(container) or {}).get("nm") or _prom.NearMiss("no_signal")
 
-    def thr(url, ns, container, target, window, floor_m=0):
+    def thr(url, ns, container, target, window, floor_m=0, min_ratio=0.0):
         t = (sig.get(container) or {}).get("thr") or _prom.Throttle("no_signal")
         if floor_m and t.running_limit_m and floor_m > t.running_limit_m:
             return _prom.Throttle("no_signal", running_limit_m=t.running_limit_m)
@@ -316,6 +320,12 @@ def _viol_safety(cfg, entry, sig):
             f = min(_parse_memory_bytes(fl), ceil_m) if ceil_m else _parse_memory_bytes(fl)
             if _parse_memory_bytes(mlim) < f:
                 out.append(("memory limit below its recorded oom-floor", n, mlim, fl))
+        nb = anns.get(W.annotation_key(W.THROTTLE_BUMPS_PREFIX, n))
+        if nb and int(nb) > rc.cpu_throttle_max_bumps:
+            out.append(("throttle bumps past the cap", n, nb, rc.cpu_throttle_max_bumps))
+        for key in anns:
+            if key.startswith("kube-resource-updater.io/") and len(key.split("/", 1)[1]) > 63:
+                out.append(("annotation key too long", key))
         tf = anns.get(W.THROTTLE_FLOOR_PREFIX + n)
         if tf and rc.emit_cpu_limits and rc.effective_cpu_limit_policy == "compute" and clim:
             f = min(_parse_cpu_m(tf), ceil_c) if ceil_c else _parse_cpu_m(tf)
@@ -338,7 +348,6 @@ def _viol_vs_live(cfg, entry, live, events, sig=None, bumped=False):
     if events:
         return out          # an OOM bump is exempt (and raises the limit) by design
     rc0 = cfg.resource
-    hpa_on = rc0.hpa_mode != "ignore"
     # A near-miss is a soft OOM: exempt from the change cap upward, like the kill it stands for.
     # The long peak floor and the throttle floor hold against the cap on the limit they guard.
     cap_free = {("requests", "memory"): bool(sig and bumped),
@@ -359,8 +368,6 @@ def _viol_vs_live(cfg, entry, live, events, sig=None, bumped=False):
                 if sec == "limits" and pol[k] != "compute":
                     continue    # the limit policy decides these limits (documented)
                 a, b = parse[k](nv), parse[k](ov)
-                if sec == "requests" and k == "memory" and sig and bumped and hpa_on:
-                    continue    # the HPA step lets an OOM container's memory request grow (documented)
                 if cfg.shrink_only and not cfg.grow_only and a > b:
                     out.append(("shrinkOnly violated", c["name"], sec, k, ov, nv))
                 if cfg.grow_only and not cfg.shrink_only and a < b:
@@ -556,6 +563,8 @@ _CLASSES = (
     ("exception", "no exception"),
     ("isolated workload error", "no workload failed to compute"),
     ("placeholder entry", "no workload fell back to a placeholder"),
+    ("throttle bumps past the cap", "a container never gets more than cpuThrottleMaxBumps throttle bumps in a row"),
+    ("annotation key too long", "every annotation key the sync writes is a valid key"),
     ("long peak bound", "memPeakWindow: the memory limit is never below the long peak bound"),
     ("recorded oom-floor", "the memory limit is never below an oom-floor the CR records (near-miss floors included)"),
     ("recorded throttle-floor", "the CPU limit is never below a throttle-floor the CR records"),
@@ -757,7 +766,8 @@ def decay_one(seed):
     sig = {"c0": {"peak": (_prom.MemPeak(r.randint(20, 1500) * M, 100, 100, "30d", "300s")
                            if r.random() < .6 else None),
                   "nm": _prom.NearMiss("no_signal"),
-                  "thr": _prom.Throttle("ok", ratio_p95=0.4, samples=500, running_limit_m=r.choice([500, 1000, 2000]))}}
+                  "thr": _prom.Throttle("ok", ratio_p95=0.4, samples=500, running_limit_m=r.choice([500, 1000, 2000]),
+                                        usage_ratio=0.95)}}
     t0 = datetime(2026, 12, 1, tzinfo=timezone.utc)
     ev = {"c0": W.OomEvent("ns", "web", "c0", t0.strftime("%Y-%m-%dT%H:%M:%SZ"), r.choice([128, 256, 512, 1024]) * M)}
     state, mem_lims, cpu_lims, floors, tfloors, entries = None, [], [], [], [], []
@@ -786,7 +796,8 @@ def decay_one(seed):
                 # the bump cured the throttling: from here on the same container reads calm
                 t = sig["c0"]["thr"]
                 sig["c0"]["thr"] = _prom.Throttle("ok", ratio_p95=0.0, samples=t.samples,
-                                                  running_limit_m=t.running_limit_m, metric="x")
+                                                  running_limit_m=t.running_limit_m, metric="x",
+                                                  usage_ratio=0.5)
     finally:
         root.handlers, root.level = saved
     fails = []
