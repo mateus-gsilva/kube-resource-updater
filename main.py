@@ -639,14 +639,13 @@ def _cmd_sync(args: argparse.Namespace) -> int:
                 )
 
         # 5. Per-namespace autoRollout decision for the MR description footer.
-        # `is_auto_rollout_enabled(helm_default=False, ns_anns, {})` mirrors the
-        # webhook's own resolver: helm-default is intentionally False so the
-        # operator opts in per namespace via annotation. Workload-level overrides
-        # are not surfaced here (per-namespace summary is more useful in the MR
-        # description; per-workload still takes effect at admission).
+        # Same resolver as the webhook, with the release-wide default the chart
+        # gave it (`webhook.autoRollout.defaultEnabled`, false unless set).
+        # Workload-level overrides are not surfaced here (per-namespace summary
+        # is more useful in the MR description; per-workload still takes effect).
         from src.overrides import is_auto_rollout_enabled
         auto_rollout_by_namespace = {
-            t.name: is_auto_rollout_enabled(False, t.annotations, {})
+            t.name: is_auto_rollout_enabled(cfg.auto_rollout_default_enabled, t.annotations, {})
             for t in targets
         }
 
@@ -883,6 +882,8 @@ def cmd_webhook(args: argparse.Namespace) -> int:
     except ValueError:
         status_flush = 30
     auto_rollout_enabled = os.environ.get("WEBHOOK_AUTO_ROLLOUT_ENABLED", "false").lower() in ("1", "true", "yes")
+    auto_rollout_default_enabled = (
+        os.environ.get("WEBHOOK_AUTO_ROLLOUT_DEFAULT_ENABLED", "false").lower() in ("1", "true", "yes"))
     try:
         auto_rollout_debounce = int(os.environ.get("WEBHOOK_AUTO_ROLLOUT_DEBOUNCE_SECONDS", "30"))
     except ValueError:
@@ -908,6 +909,7 @@ def cmd_webhook(args: argparse.Namespace) -> int:
         status_enabled=status_enabled,
         status_flush_interval_seconds=status_flush,
         auto_rollout_enabled=auto_rollout_enabled,
+        auto_rollout_default_enabled=auto_rollout_default_enabled,
         auto_rollout_debounce_seconds=auto_rollout_debounce,
         auto_rollout_max_concurrent=auto_rollout_max_concurrent,
         auto_rollout_min_interval_seconds=auto_rollout_min_interval,

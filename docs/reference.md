@@ -245,9 +245,32 @@ After merge, ArgoCD/Flux applies the CR to the cluster. Two things happen next:
 
 1. **New pods admit through the webhook** — `/mutate-pod` looks up CRs in the pod's namespace whose `selector.matchLabels` matches the pod's labels, then patches `pod.spec.containers[*].resources` for any matching container name. Pods admitted before the CR change keep the old resources until they restart.
 
-2. **Auto-rollout (if enabled)** — when the CR changes and the workload has `kube-resource-updater.autoRollout: "true"` (or it's set on the namespace), the webhook stamps `kubectl.kubernetes.io/restartedAt: <now>` on the workload's PodTemplate. The kubelet sees the template hash change and rolls the pods with the new resources within seconds.
+2. **Auto-rollout (if enabled and opted in)** — when the CR changes and the workload is opted in, the webhook stamps `kubectl.kubernetes.io/restartedAt: <now>` on the workload's PodTemplate. The kubelet sees the template hash change and rolls the pods with the new resources within seconds.
 
-For workloads without autoRollout, the new resources take effect on the next natural rollout (chart upgrade, image change, manual `kubectl rollout restart`).
+Auto-rollout has two separate switches, and both must say yes:
+
+| Switch | What it does | Default |
+|---|---|---|
+| `webhook.autoRollout.enabled` (chart) | Turns on the **machinery**: the watcher in the webhook and the `apps/*` patch RBAC. Restarts nothing by itself. | `false` |
+| `kube-resource-updater.autoRollout: "true"` on the workload, else on its Namespace | The per-workload **opt-in**. The first layer that sets it wins (workload > Namespace). | — |
+| `webhook.autoRollout.defaultEnabled` (chart) | The opt-in when neither the workload nor its Namespace sets the annotation. An annotation `"false"` still opts out. Needs `enabled: true` (the chart fails otherwise). | `false` |
+
+So `webhook.autoRollout.enabled: true` with the other defaults restarts **nothing** until a Namespace or workload is annotated. To opt in:
+
+```bash
+kubectl annotate namespace acme kube-resource-updater.autoRollout=true          # every workload in acme
+kubectl -n acme annotate deployment api kube-resource-updater.autoRollout=true  # one workload
+```
+
+or set `webhook.autoRollout.defaultEnabled: true` to opt in every workload of the release, and annotate `"false"` the Namespaces or workloads that must not restart.
+
+For workloads that are not opted in, the new resources take effect on the next natural rollout (chart upgrade, image change, manual `kubectl rollout restart`). While the machinery is on, each CR change that restarts nothing for that reason is logged once per CR generation at INFO and counted in `resource_updater_webhook_rollout_skipped_not_opted_in_total{kind}`:
+
+```
+[auto-rollout] acme/Deployment/api: override changed but auto-rollout is not enabled for this workload (annotate Namespace or workload with kube-resource-updater.autoRollout: "true"); pods pick up new values on next restart
+```
+
+`explain` prints the same decision for one workload (`Auto-rollout: ...`, with the layer that decided it).
 
 Restarts fire only when a CR's resources differ from the last state the webhook knew — watch replays and webhook reconnects (whose initial list seeds that state) never restart anything by themselves. They are also rate-limited: `webhook.autoRollout.maxConcurrent` (default `1`; `0` = unlimited) bounds workload rollouts in progress at once — a restart counts until its controller reports the rollout complete, `webhook.autoRollout.rolloutTimeoutSeconds` (default `600`) pass, or three status reads in a row fail — and `webhook.autoRollout.minIntervalSeconds` (default `0`) spaces consecutive restarts. Due restarts beyond that queue in order, so a sync that changes 50 CRs rolls the workloads one after another. Debounce (`debounceSeconds`) and cancellation on CR deletion are unchanged.
 
@@ -1182,7 +1205,7 @@ run normally, but no git (or, in direct mode, API) writes are performed. Compute
 | `kube-resource-updater.enabled` | Namespace only | **Required**. `"true"` opts the namespace into discovery; everything in this namespace is then evaluated. |
 | `kube-resource-updater.skip` | Workload only | `"true"` excludes this specific workload from sync + webhook patches. **Important:** if the workload previously had a CR managed by the tool, setting `skip` causes the next sync to REMOVE the CR from the file → ArgoCD prunes the CR → admission webhook stops patching → new pods admit with deployment-spec resources (whatever `resources:` is in the chart/manifest). If you want to keep the existing CR frozen instead, use `growOnly: "true"` + `shrinkOnly: "true"` together (freeze semantics). |
 | `kube-resource-updater.skipContainers` | Namespace OR workload | CSV of container names to leave alone (e.g. `"istio-proxy,linkerd-proxy"`). Init containers are always skipped automatically. An explicit empty string at workload-level clears an inherited namespace list. |
-| `kube-resource-updater.autoRollout` | Namespace OR workload | `"true"` makes the webhook stamp `kubectl.kubernetes.io/restartedAt` on the workload's PodTemplate when its CR changes, triggering a rolling restart. Hierarchy: workload > namespace > helm default. |
+| `kube-resource-updater.autoRollout` | Namespace OR workload | `"true"` makes the webhook stamp `kubectl.kubernetes.io/restartedAt` on the workload's PodTemplate when its CR changes, triggering a rolling restart. Hierarchy: workload > namespace > `webhook.autoRollout.defaultEnabled` (default `false`). Only acts when the chart's `webhook.autoRollout.enabled` is `true`; that toggle alone restarts nothing. |
 | `kube-resource-updater.healthGateEnabled` | Namespace OR workload | Opt-out of the sample-quality gates (default `true` via helm). False = recompute the recommendation from the window even when the source pods were crash-looping or the percentile is backed by almost no samples. See [Sample-quality gates](#sample-quality-gates). |
 | `kube-resource-updater.oomDetectionEnabled` | Namespace OR workload | Opt-out of OOM-aware bumps for a specific workload (default `true` via helm). |
 | `kube-resource-updater.oomFloorEnabled` | Namespace OR workload | Makes OOM bumps **sticky** via `oom-floor.<container>` annotation on the CR (default `true`). False = one-shot bumps; the limit goes up this sync but no floor is recorded, so the next Prom-driven recommendation can drop the limit again. |
@@ -2417,6 +2440,7 @@ your Prometheus selects on (for example `release: <stack>`); `annotations` and
 | `resource_updater_webhook_rollout_in_flight` | gauge | — | Workload restarts started and not yet complete. |
 | `resource_updater_webhook_rollout_restarts_total` | counter | `kind` | Workload restarts issued by autoRollout, by workload kind. |
 | `resource_updater_webhook_rollout_deduplicated_total` | counter | `kind` | Workload restarts skipped because another webhook replica already issued them, by kind. |
+| `resource_updater_webhook_rollout_skipped_not_opted_in_total` | counter | `kind` | ResourceOverride changes that restarted nothing because the workload is not opted in to autoRollout (annotation / defaultEnabled), once per CR generation, by workload kind. |
 | `resource_updater_webhook_rollout_timeouts_total` | counter | — | autoRollout restarts given up on after rolloutTimeoutSeconds. |
 | `resource_updater_webhook_rollout_errors_total` | counter | `reason` | autoRollout failures by reason (restart_failed \| status_read_errors). |
 
@@ -2674,10 +2698,14 @@ It needs the same configuration as a sync (`CONFIG_FILE` with
 `config.prometheusUrl`, see [Running locally](#running-locally)), read access to
 the cluster through your kubeconfig, and a reachable Prometheus. Exit codes:
 `0` printed, `1` workload not found or ambiguous, `2` bad target. A namespace
-that is not opted in is still computed, with a warning. Output (abridged):
+that is not opted in is still computed, with a warning. It also says whether a
+change of the workload's CR restarts its pods (auto-rollout machinery on, and
+the workload opted in, with the layer that decided); `--json` prints only the
+decision records, without that line. Output (abridged):
 
 ```
 kube-resource-updater explain: acme/api (Deployment)
+Auto-rollout: not enabled for this workload (no annotation; release default webhook.autoRollout.defaultEnabled); pods pick up new values on next restart (annotate Namespace or workload with kube-resource-updater.autoRollout: "true")
 Container web
   cpu (millicores)
     live CR          request 400m  limit 800m

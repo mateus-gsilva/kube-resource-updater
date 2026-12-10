@@ -4,6 +4,39 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## 0.4.1 — Auto-rollout opt-in visibility (2026-12-10)
+
+No behaviour change by default: with `webhook.autoRollout.defaultEnabled` unset, exactly the
+same workloads are restarted as before.
+
+### Added
+
+- **`webhook.autoRollout.defaultEnabled`** (chart, default `false`; webhook env
+  `WEBHOOK_AUTO_ROLLOUT_DEFAULT_ENABLED`): the release-wide default of the auto-rollout opt-in,
+  for workloads whose Namespace and workload do not set `kube-resource-updater.autoRollout`.
+  It replaces the hard-coded `false`. An annotation `"false"` on a Namespace or workload still
+  opts out. The chart fails when it is `true` while `webhook.enabled` or
+  `webhook.autoRollout.enabled` is off, where it would do nothing.
+- **Not-opted-in changes are no longer silent.** With the machinery on, a ResourceOverride
+  change that restarts nothing because the workload is not opted in logs one INFO line per CR
+  generation (`[auto-rollout] <ns>/<kind>/<name>: override changed but auto-rollout is not
+  enabled for this workload (...)`) and counts
+  `resource_updater_webhook_rollout_skipped_not_opted_in_total{kind}`.
+- **`explain` says whether a CR change restarts the workload**: machinery off, enabled or not
+  enabled, and which layer decided (workload annotation, Namespace annotation, release default).
+  Text output only; `--json` is unchanged. The chart passes `autoRolloutEnabled` /
+  `autoRolloutDefaultEnabled` to the sync's ConfigMap for this and for the MR footer, which
+  now resolves with the release default too.
+
+### Fixed
+
+- **Docs said `webhook.autoRollout.enabled` was the cluster-wide default of the opt-in.** It
+  only turns on the machinery (watcher + RBAC); a workload is restarted only when opted in by
+  annotation (workload > Namespace). values.yaml, the chart README, the README and the
+  reference now say so and show how to opt in.
+
+---
+
 ## 0.4.0 — Memory safety and throttle-aware CPU (2026-12-10)
 
 Everything below is opt-in and off by default: a bare upgrade renders the same ResourceOverrides.

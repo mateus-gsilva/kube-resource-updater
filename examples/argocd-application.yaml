@@ -110,9 +110,10 @@ spec:
               enabled: true
               flushIntervalSeconds: 30
             # Auto-rollout: when a CR's resources change, stamp restartedAt on
-            # the workload so kubelet rolls the pods. Cluster-default OFF so
-            # operators opt in per namespace via
-            # `kube-resource-updater.autoRollout: "true"` annotation.
+            # the workload so kubelet rolls the pods. `enabled` turns on the
+            # machinery only: a workload is restarted only when it or its
+            # Namespace is annotated `kube-resource-updater.autoRollout: "true"`
+            # (or set `defaultEnabled: true` to opt in release-wide).
             autoRollout:
               enabled: true
               debounceSeconds: 30

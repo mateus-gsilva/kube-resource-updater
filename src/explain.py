@@ -24,6 +24,7 @@ from src import decisions as _decisions
 from src import log as _log_module
 from src.namespaces import NamespacePolicy
 from src.overrides import (
+    auto_rollout_decision,
     is_workload_skipped,
     resolve_for_workload,
     resolve_skip_containers,
@@ -147,6 +148,8 @@ def run_explain(target: str, cfg, *, apps_api, batch_api, core_api, custom_api,
               f"({type(exc).__name__}: {_safe_exc(exc)}); the sync would skip it", file=err)
         return 1
 
+    rollout = rollout_line(cfg, rec.target_kind, ns_annotations, rec.annotations)
+
     live_failed: set[str] = set()
     state = fetch_oom_state(custom_api, [namespace], failed_namespaces=live_failed)
     if live_failed:
@@ -214,16 +217,47 @@ def run_explain(target: str, cfg, *, apps_api, batch_api, core_api, custom_api,
     records = list(records)
 
     if as_json:
+        # The auto-rollout line is human output only: --json stays exactly the
+        # decision records (consumers often read stdout and stderr together).
         for record in records:
             print(json.dumps(record, separators=(",", ":"), default=str), file=out)
         return 0
-    print(render(rec, eff, records, [], live=oom_state is not None, hpa=hpa_out), file=out)
+    print(render(rec, eff, records, [], live=oom_state is not None, hpa=hpa_out, rollout=rollout), file=out)
     return 0
 
 
 # --------------------------------------------------------------------------- #
 # Rendering                                                                    #
 # --------------------------------------------------------------------------- #
+
+_ROLLOUT_KINDS = ("Deployment", "StatefulSet", "DaemonSet")
+_ROLLOUT_SOURCE = {
+    "workload": "workload annotation kube-resource-updater.autoRollout",
+    "namespace": "namespace annotation kube-resource-updater.autoRollout",
+    "default": "no annotation; release default webhook.autoRollout.defaultEnabled",
+}
+
+
+def rollout_line(cfg, kind: str, ns_annotations, workload_annotations) -> str:
+    """Whether a change of this workload's ResourceOverride restarts its pods.
+
+    Same hierarchy as the webhook (workload > namespace > release default), and
+    the machinery switch the chart passed in (`webhook.autoRollout.enabled`)."""
+    if kind not in _ROLLOUT_KINDS:
+        return (f"auto-rollout: not applicable to a {kind}; each new run's pods are admitted "
+                "with the current values")
+    if not getattr(cfg, "auto_rollout_enabled", False):
+        return ("auto-rollout: off in this release (webhook.autoRollout.enabled=false); "
+                "pods pick up new values on next restart")
+    enabled, layer = auto_rollout_decision(getattr(cfg, "auto_rollout_default_enabled", False),
+                                           ns_annotations, workload_annotations)
+    if enabled:
+        return (f"auto-rollout: enabled for this workload ({_ROLLOUT_SOURCE[layer]}); the webhook "
+                "restarts it when its ResourceOverride changes")
+    return (f"auto-rollout: not enabled for this workload ({_ROLLOUT_SOURCE[layer]}); pods pick up "
+            "new values on next restart (annotate Namespace or workload with "
+            "kube-resource-updater.autoRollout: \"true\")")
+
 
 def _fmt(value: Any, resource: str) -> str:
     if value is None:
@@ -346,9 +380,12 @@ def _hpa_lines(hpa: dict | None) -> list[str]:
     return lines
 
 
-def render(rec, eff, records: list[dict], notes: list[str], *, live: bool, hpa: dict | None = None) -> str:
+def render(rec, eff, records: list[dict], notes: list[str], *, live: bool, hpa: dict | None = None,
+           rollout: str | None = None) -> str:
     lines = [f"kube-resource-updater explain: {rec.namespace}/{rec.target_name} ({rec.target_kind})",
              "Read-only: nothing is written; this is the decision a sync would make now."]
+    if rollout:
+        lines.append(rollout[0].upper() + rollout[1:])
     lines += [f"NOTE: {n}" for n in notes]
     if not live:
         lines.append("No live ResourceOverride yet: every value below would be a first write.")

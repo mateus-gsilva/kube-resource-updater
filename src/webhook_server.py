@@ -529,6 +529,7 @@ def run(
     status_enabled: bool = True,
     status_flush_interval_seconds: int = 30,
     auto_rollout_enabled: bool = False,
+    auto_rollout_default_enabled: bool = False,
     auto_rollout_debounce_seconds: int = 30,
     auto_rollout_max_concurrent: int = 1,
     auto_rollout_min_interval_seconds: int = 0,
@@ -569,17 +570,17 @@ def run(
     cr_event_callback = None
     cr_seed_callback = None
     if auto_rollout_enabled:
-        # Helm-default in the hierarchy is FALSE intentionally: turning the
-        # feature on cluster-wide enables the *machinery* (the trigger
-        # process + apps/* RBAC), but the actual decision is opt-in per
-        # workload / namespace via the `kube-resource-updater.autoRollout`
-        # annotation. Otherwise the chart toggle would surprise an
-        # operator with an immediate rolling-restart of every opted-in
-        # workload as soon as the next sync changes anything.
+        # `auto_rollout_enabled` turns on the *machinery* (the trigger + the
+        # apps/* RBAC). Whether a workload is restarted is opt-in per workload
+        # / namespace via the `kube-resource-updater.autoRollout` annotation;
+        # `auto_rollout_default_enabled` (`webhook.autoRollout.defaultEnabled`,
+        # default false) is what applies when neither sets it. Default false
+        # so the chart toggle never surprises an operator with a rolling
+        # restart of every opted-in workload at the next sync.
         rollout_trigger = RolloutTrigger(
             apps_api=client.AppsV1Api(),
             ns_cache=ns_cache,
-            helm_default_enabled=False,
+            helm_default_enabled=auto_rollout_default_enabled,
             debounce_seconds=auto_rollout_debounce_seconds,
             max_concurrent=auto_rollout_max_concurrent,
             min_interval_seconds=auto_rollout_min_interval_seconds,
@@ -589,10 +590,13 @@ def run(
         rollout_trigger.start()
         cr_event_callback = rollout_trigger.handle_event
         cr_seed_callback = rollout_trigger.seed
-        _log.info("[rollout] auto-rollout enabled (debounce %ds, maxConcurrent %d, "
-                  "minInterval %ds, opt-in per workload/namespace via annotation)",
+        _log.info("[rollout] auto-rollout machinery enabled (debounce %ds, maxConcurrent %d, "
+                  "minInterval %ds); restarts only workloads opted in by the "
+                  "kube-resource-updater.autoRollout annotation (workload > namespace), "
+                  "default when unset: %s (webhook.autoRollout.defaultEnabled)",
                   auto_rollout_debounce_seconds, auto_rollout_max_concurrent,
-                  auto_rollout_min_interval_seconds)
+                  auto_rollout_min_interval_seconds,
+                  "opted in" if auto_rollout_default_enabled else "not opted in")
     else:
         _log.info("[rollout] auto-rollout disabled (webhook.autoRollout.enabled=false)")
 

@@ -39,7 +39,7 @@ The chart is published to GHCR as an OCI artifact; the default `image.repository
 
 ```console
 helm install kube-resource-updater \
-  oci://ghcr.io/mateus-gsilva/charts/kube-resource-updater --version 0.4.0 \
+  oci://ghcr.io/mateus-gsilva/charts/kube-resource-updater --version 0.4.1 \
   --namespace kube-resource-updater --create-namespace \
   --values my-values.yaml
 ```
@@ -377,7 +377,8 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `webhook.restrictToSelectedNamespaces` | Render `kubernetes.io/metadata.name In [config.includeNamespaces]` into the webhook's namespaceSelector, so a defect in the webhook cannot reach any namespace outside the list. Needs a non-empty `config.includeNamespaces` of plain names (no globs) and `config.defaultEnabled: false`, else the render fails. Namespaces opted in only by annotation are NOT reached by the webhook in this mode (the sync still writes their CRs, nothing applies them). The `NotIn` guards (release namespace, kube-system) stay. | `false` |
 | `webhook.validating.enabled` | Reject CR creates/updates whose selector + container set overlaps an existing CR in the same namespace. | `true` |
 | `webhook.hpa.enabled` | Mutate autoscaler targets at admission from ResourceOverride `spec.hpa` (separate webhook entry, `failurePolicy: Ignore`). GitOps engines see drift on `spec.metrics`: see docs/reference.md | `false` |
-| `webhook.autoRollout.enabled` | Cluster-wide default for the auto-rollout hierarchy. Per-workload / per-namespace annotations override this. | `false` |
+| `webhook.autoRollout.enabled` | Turn on the auto-rollout machinery (watcher + apps/* patch RBAC). Restarts nothing by itself: each workload must be opted in by the `kube-resource-updater.autoRollout` annotation (workload > Namespace) or by `defaultEnabled`. | `false` |
+| `webhook.autoRollout.defaultEnabled` | Release-wide default of the opt-in when neither the workload nor its Namespace sets the `kube-resource-updater.autoRollout` annotation. Needs `enabled: true`. An annotation `"false"` still opts a Namespace / workload out. | `false` |
 | `webhook.autoRollout.debounceSeconds` | How long to wait after the last CR change before patching the workload's PodTemplate. | `30` |
 | `webhook.autoRollout.maxConcurrent` | Max workload rollouts in progress at once (0 = unlimited) | `1` |
 | `webhook.autoRollout.minIntervalSeconds` | Minimum seconds between two restarts (0 = no spacing) | `0` |

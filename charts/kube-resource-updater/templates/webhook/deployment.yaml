@@ -168,6 +168,10 @@ spec:
             - name: WEBHOOK_AUTO_ROLLOUT_ENABLED
               value: {{ .Values.webhook.autoRollout.enabled | quote }}
             {{- if .Values.webhook.autoRollout.enabled }}
+            # Hierarchy default for workloads whose Namespace and workload
+            # do not set the kube-resource-updater.autoRollout annotation.
+            - name: WEBHOOK_AUTO_ROLLOUT_DEFAULT_ENABLED
+              value: {{ .Values.webhook.autoRollout.defaultEnabled | default false | quote }}
             - name: WEBHOOK_AUTO_ROLLOUT_DEBOUNCE_SECONDS
               value: {{ .Values.webhook.autoRollout.debounceSeconds | quote }}
             - name: WEBHOOK_AUTO_ROLLOUT_MAX_CONCURRENT

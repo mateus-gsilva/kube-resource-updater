@@ -59,6 +59,13 @@ data:
       releaseName: {{ .Release.Name | quote }}
       {{/* HPA-aware: only changes the wording of the sync's logs / MR text. */}}
       hpaWebhookEnabled: {{ and .Values.webhook.enabled .Values.webhook.hpa.enabled | ternary "true" "false" }}
+      {{- /*
+      Auto-rollout: whether the webhook restarts workloads at all (machinery)
+      and the release-wide default of the per-workload opt-in. The sync only
+      reports them (MR footer, `explain`); the webhook reads its own env.
+      */}}
+      autoRolloutEnabled: {{ and .Values.webhook.enabled .Values.webhook.autoRollout.enabled | ternary "true" "false" }}
+      autoRolloutDefaultEnabled: {{ and .Values.webhook.enabled .Values.webhook.autoRollout.enabled .Values.webhook.autoRollout.defaultEnabled | ternary "true" "false" }}
       {{- $gitApiUrl := .Values.git.apiUrl | default "" }}
       {{- if $gitApiUrl }}
       gitApiUrl: {{ $gitApiUrl | quote }}

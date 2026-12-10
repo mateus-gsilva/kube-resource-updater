@@ -18,7 +18,13 @@ wins; otherwise fall through):
         ↓
     Namespace annotation (same key)
         ↓
-    Helm default (`webhook.autoRollout.enabled`, default false)
+    Release default (`webhook.autoRollout.defaultEnabled`, default false)
+
+`webhook.autoRollout.enabled` only turns this trigger on (the machinery). A
+workload that is not opted in is never restarted; each CR change that skips one
+for that reason is logged once at INFO (`[auto-rollout] ... not enabled for
+this workload`) and counted in
+`resource_updater_webhook_rollout_skipped_not_opted_in_total`.
 
 A debounce window coalesces rapid CR updates that target the same
 workload — a multi-CR MR merge → 1 restart per affected workload, not N.
@@ -174,6 +180,10 @@ class RolloutTrigger:
         # decides whether an event is a real change or a replay.
         self._known: dict[tuple[str, str], tuple] = {}
         self._pending: dict[tuple[str, str, str], _PendingRestart] = {}
+        # (namespace, kind, workload, CR name) -> CR marker last reported as
+        # "not opted in": the INFO line and the counter fire once per CR
+        # generation, not once per event or per replay.
+        self._not_opted_in_reported: dict[tuple[str, str, str, str], tuple[str, int]] = {}
         # Key is (namespace, target_kind, target_name) — kind ("Deployment"
         # / "StatefulSet" / "DaemonSet") matters because workloads of
         # different kinds can share a name in the same namespace.
@@ -242,6 +252,9 @@ class RolloutTrigger:
         if event_type == "DELETED":
             with self._lock:
                 self._known.pop(key, None)
+                for k in [k for k in self._not_opted_in_reported
+                          if k[0] == ro.namespace and k[3] == ro.name]:
+                    del self._not_opted_in_reported[k]
             self._cancel_pending_for_cr(ro.namespace, ro.name)
             return
 
@@ -293,10 +306,7 @@ class RolloutTrigger:
         ns_annotations = self._ns_cache.annotations(ro.namespace)
         for kind, name, workload_annotations in workloads:
             if not is_auto_rollout_enabled(self._helm_default, ns_annotations, workload_annotations):
-                _log.debug(
-                    "[rollout] %s/%s/%s: auto-rollout disabled by hierarchy, skip",
-                    ro.namespace, kind, name,
-                )
+                self._report_not_opted_in(ro, kind, name)
                 continue
             if self._dry_run:
                 _log.info(
@@ -305,6 +315,24 @@ class RolloutTrigger:
                 )
                 continue
             self._schedule(ro.namespace, kind, name, ro.name, _cr_marker(ro))
+
+    def _report_not_opted_in(self, ro: ResourceOverride, kind: str, name: str) -> None:
+        """The CR changed, the machinery is on, and this workload is not opted
+        in: say so once per CR generation. Without it the change is silent and
+        pods keep the old values until some unrelated restart."""
+        marker = _cr_marker(ro)
+        report_key = (ro.namespace, kind, name, ro.name)
+        with self._lock:
+            if self._not_opted_in_reported.get(report_key) == marker:
+                return
+            self._not_opted_in_reported[report_key] = marker
+        _log.info(
+            "[auto-rollout] %s/%s/%s: override changed but auto-rollout is not enabled "
+            "for this workload (annotate Namespace or workload with "
+            "kube-resource-updater.autoRollout: \"true\"); pods pick up new values on next restart",
+            ro.namespace, kind, name,
+        )
+        _metrics.inc("resource_updater_webhook_rollout_skipped_not_opted_in_total", kind=kind)
 
     # ------------------------------------------------------------------ #
     # Internal: workload lookup                                            #

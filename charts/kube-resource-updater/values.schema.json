@@ -352,6 +352,7 @@
           "type": "object",
           "properties": {
             "enabled": { "type": "boolean" },
+            "defaultEnabled": { "type": "boolean" },
             "debounceSeconds": { "type": ["integer", "string"] },
             "maxConcurrent": { "type": ["integer", "string"] },
             "minIntervalSeconds": { "type": ["integer", "string"] },

@@ -35,6 +35,14 @@ selector has no globs, no annotation opt-in and no cluster-wide default.
 {{- end }}
 {{- end }}
 
+{{- /*
+autoRollout.defaultEnabled only feeds the opt-in hierarchy of the rollout
+machinery; without the machinery it would silently do nothing.
+*/}}
+{{- if and .Values.webhook.autoRollout.defaultEnabled (not (and .Values.webhook.enabled .Values.webhook.autoRollout.enabled)) }}
+{{- fail "webhook.autoRollout.defaultEnabled=true needs webhook.enabled=true and webhook.autoRollout.enabled=true: it is the default of the per-workload opt-in of the auto-rollout machinery, which is off, so no workload would be restarted. Enable the machinery or drop defaultEnabled." }}
+{{- end }}
+
 {{- if and .Values.webhook.enabled (not .Values.webhook.autoRollout.enabled) (eq (.Values.webhook.replicaCount | int) 0) }}
 {{- fail "webhook.enabled=true but webhook.replicaCount=0 — admission would never have a backend. Set replicaCount to 1 (single-runner with failurePolicy: Ignore absorbing restart gaps) or 2+ (HA)." }}
 {{- end }}
