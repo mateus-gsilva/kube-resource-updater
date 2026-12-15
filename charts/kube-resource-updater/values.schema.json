@@ -369,7 +369,8 @@
             "debounceSeconds": { "type": ["integer", "string"] },
             "maxConcurrent": { "type": ["integer", "string"] },
             "podIntervalSeconds": { "type": ["integer", "string"] },
-            "observeTimeoutSeconds": { "type": ["integer", "string"] }
+            "observeTimeoutSeconds": { "type": ["integer", "string"] },
+            "skipKubeVersionCheck": { "type": "boolean" }
           }
         },
         "status": {

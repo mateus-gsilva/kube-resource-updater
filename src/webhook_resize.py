@@ -10,6 +10,8 @@ Opt-in, two switches like autoRollout:
 
   1. `webhook.inPlaceResize.enabled` turns on the machinery (this trigger and
      the `pods` get/list + `pods/resize` patch RBAC). On its own it resizes nothing.
+     At start the webhook checks that the apiserver serves `pods/resize`; when it
+     does not, the resizer is not started (logged) and autoRollout works as without it.
   2. Per workload, first layer that sets it wins:
 
          kube-resource-updater.inPlaceResize: "true|false"
@@ -17,36 +19,61 @@ Opt-in, two switches like autoRollout:
      on the Deployment / StatefulSet / DaemonSet, else on its Namespace, else
      `webhook.inPlaceResize.defaultEnabled` (default false).
 
+Scope: only pods the mutating webhook itself would patch are resized. Besides
+the namespace policy (`ns_cache.is_enabled`) and the pod skip annotation, the
+MutatingWebhookConfiguration restricts admission with a namespaceSelector
+(release/system excludes, `restrictToSelectedNamespaces`, the user's
+`webhook.namespaceSelector`) and an `objectSelector`. The chart passes both, as
+rendered for the pod webhook, in `WEBHOOK_IN_PLACE_RESIZE_SCOPE`; they are full
+LabelSelectors (matchLabels + In/NotIn/Exists/DoesNotExist) and are evaluated
+here against the Namespace's labels and the pod's labels.
+
 Precedence over autoRollout: a workload opted in here is NOT restarted by the
 rollout trigger on a CR change. Its pods are resized in place; the rollout is
-the fallback, used (when autoRollout is enabled for the workload) only when a
-pod's change cannot be applied in place:
+the fallback, used (when autoRollout is enabled for the workload) when a pod
+cannot be brought in line in place:
 
   - `infeasible`             the kubelet reports `PodResizePending` reason
                              `Infeasible` (static CPU/memory manager, swap,
                              not enough node capacity ever, ...);
-  - `rejected`               the apiserver refuses the resize (422: QoS change it
-                             validated, node allocatable exceeded, Windows node);
+  - `rejected`               the apiserver refuses the resize (422);
+  - `unsupported_cluster`    the apiserver answers 404 for `pods/resize` on a pod
+                             that exists (no in-place resize on this cluster);
   - `qos_change`             the new resources would change the pod's QoS class;
   - `restart_policy`         a changed resource has `resizePolicy: RestartContainer`
                              and `allowRestartContainer` is off;
   - `request_exceeds_limit`  the new request is above the limit that stays;
-  - `limits_only`            only limits differ and `limits` is off;
-  - `unsupported_change`     a request/limit is removed, or a resource other
-                             than cpu/memory changes.
+  - `limit_increase`         a limit goes UP (or is removed) and `limits` is off:
+                             an OOM / throttle bump only reaches the container
+                             through a restart (a container restart reuses the
+                             pod spec), so it is not held back. Requests are
+                             still resized in place first;
+  - `memory_limit_decrease`  `limits` on, memory limit lowered with a
+                             NotRequired policy on a server older than 1.35
+                             (rejected there);
+  - `unsupported_change`     a request/limit is removed (limits on), or a
+                             resource other than cpu/memory changes;
+  - `pod_not_running`        a pod admitted before the change is not Running
+                             (Pending): nothing can be resized until it runs;
+  - `api_error` / `stale_cache`  listing the pods or reading the CRs kept
+                             failing / the CR cache stayed behind the apiserver.
 
-`Deferred` is not a fallback: the kubelet keeps retrying. With autoRollout off
-(or not enabled for the workload) a fallback is a WARNING and a metric only.
+A limit DECREASE with `limits` off is held (INFO): the pod keeps the higher limit
+until its next natural restart. `Deferred` is not a fallback: the kubelet keeps
+retrying. With autoRollout off (or not enabled for the workload) a fallback is a
+WARNING and a metric only.
 
-Safety rules, enforced per container:
+Safety rules:
 
   - The target is computed by `build_patches`, the very function the admission
     path uses, from the CRs the cache holds now, so a resized pod ends up with
     exactly the resources a new pod would be admitted with.
   - Only cpu/memory REQUESTS are changed by default. Limits only with
     `webhook.inPlaceResize.limits: true`: JVM/.NET/Node runtimes size heap and
-    threads from the limit at start and never re-read it. A limit change that
-    is not applied in place waits for the next natural restart.
+    threads from the limit at start and never re-read it.
+  - Per container: a container a rule skips keeps its values (and its pod falls
+    back), the other containers of the pod are still resized, as long as the
+    pod's QoS class does not change (checked on the result, pod level).
   - Never changes the QoS class, never leaves a request above its limit, never
     touches a container whose `resizePolicy` would restart it (unless
     `allowRestartContainer`). Init containers are never touched (like admission).
@@ -54,7 +81,12 @@ Safety rules, enforced per container:
 Pacing: per workload, a debounce window (`debounceSeconds`) coalesces CR
 changes; then at most `maxConcurrent` pods are being resized at once with at
 least `podIntervalSeconds` between two patches. A pod counts as in progress
-until the kubelet reports the result or `observeTimeoutSeconds` pass.
+until the kubelet reports the result or `observeTimeoutSeconds` pass. Pods
+whose resize is already pending or in progress (spec ahead of
+`status.containerStatuses[].resources`, e.g. resized by another replica) count
+toward the same budget. Replicas walk the pods in the same order and collide on
+the same pod (409, below), so the budget holds across replicas except for the
+moment two replicas each start one pod.
 
 Replicas: every webhook replica sees the same CR event. Coordination needs no
 marker and no extra write permission. Every resize PATCH carries the
@@ -79,9 +111,9 @@ import datetime
 import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from decimal import Decimal
 
 from kubernetes import client
-from kubernetes.client.rest import ApiException
 from kubernetes.utils import parse_quantity
 
 from src import log as _log_module
@@ -97,13 +129,22 @@ _log = _log_module.get(__name__)
 RESIZABLE = ("cpu", "memory")
 # Compare-and-swap rounds on one pod before giving up for this job.
 _CAS_ATTEMPTS = 5
-# Ticks a job waits for a lagging CR cache before resizing anyway is never: it
-# is dropped (the next CR event or watch reconnect brings the cache up to date).
+# Checks (one per tick) a job waits for a lagging CR cache before giving up.
 _STALE_CACHE_DEFERS = 30
+# API errors at job start (pod list, CR read) retried with backoff before giving up.
+_START_ERROR_ATTEMPTS = 5
+_START_BACKOFF_BASE_S = 5
+# `status.containerStatuses[].resources` reports what the runtime applied, which
+# can differ from the spec by cgroup rounding (cpu shares / quota granularity, a
+# page for memory). Within these bounds a value counts as applied.
+_CPU_TOLERANCE = Decimal("0.002")
+_MEMORY_TOLERANCE = Decimal(4096)
+NAME_LABEL = "kubernetes.io/metadata.name"
 
 RESULTS = ("applied", "in_progress", "deferred", "infeasible", "deduplicated", "skipped", "error")
-FALLBACK_REASONS = ("infeasible", "rejected", "qos_change", "restart_policy",
-                    "request_exceeds_limit", "limits_only", "unsupported_change")
+FALLBACK_REASONS = ("infeasible", "rejected", "unsupported_cluster", "qos_change", "restart_policy",
+                    "request_exceeds_limit", "limit_increase", "memory_limit_decrease",
+                    "unsupported_change", "pod_not_running", "api_error", "stale_cache")
 
 
 # --------------------------------------------------------------------------- #
@@ -143,6 +184,12 @@ def _same(a, b) -> bool:
     return _qty(a) == _qty(b)
 
 
+def _greater(a, b) -> bool:
+    """a > b for two quantities; False when either does not parse."""
+    qa, qb = _qty(a), _qty(b)
+    return not isinstance(qa, str) and not isinstance(qb, str) and qa > qb
+
+
 def _diff(cur: dict, want: dict) -> tuple[dict, set[str], set[str]]:
     """`(changed {key: new}, removed keys, all differing keys)` between two
     resource maps, comparing quantities by value (`0.1` == `100m`)."""
@@ -151,14 +198,32 @@ def _diff(cur: dict, want: dict) -> tuple[dict, set[str], set[str]]:
     return changed, removed, set(changed) | removed
 
 
-def qos_class(containers: Iterable[dict], init_containers: Iterable[dict] = ()) -> str:
-    """Kubernetes QoS class from container resources (cpu and memory only)."""
-    all_c = list(containers) + list(init_containers)
+def _nonzero(res: dict) -> dict:
+    """Resource map without zero quantities (Kubernetes ignores them for QoS)."""
+    out = {}
+    for k, v in (res or {}).items():
+        q = _qty(v)
+        if isinstance(q, str) or q != 0:
+            out[k] = v
+    return out
+
+
+def qos_class(containers: Iterable[dict], init_containers: Iterable[dict] = (),
+              pod_resources: dict | None = None) -> str:
+    """Kubernetes QoS class (cpu and memory only, zero quantities ignored). When
+    pod-level `spec.resources` sets cpu/memory they decide, as in the kubelet."""
+    pod_req = {k: v for k, v in _nonzero((pod_resources or {}).get("requests")).items() if k in RESIZABLE}
+    pod_lim = {k: v for k, v in _nonzero((pod_resources or {}).get("limits")).items() if k in RESIZABLE}
+    if pod_req or pod_lim:
+        sources = [(pod_req, pod_lim)]
+    else:
+        sources = []
+        for c in list(containers) + list(init_containers):
+            res = c.get("resources") or {}
+            sources.append((_nonzero(res.get("requests")), _nonzero(res.get("limits"))))
     any_set = False
     guaranteed = True
-    for c in all_c:
-        res = c.get("resources") or {}
-        req, lim = res.get("requests") or {}, res.get("limits") or {}
+    for req, lim in sources:
         for r in RESIZABLE:
             if r in req or r in lim:
                 any_set = True
@@ -178,14 +243,20 @@ class ResizePlan:
     changes: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
     # container -> {"requests": {res: old}, "limits": {res: old}} for the log line
     before: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
-    # (container, reason) skipped; reason in FALLBACK_REASONS
-    skipped: list[tuple[str, str]] = field(default_factory=list)
-    # containers whose limit change waits for the next restart (limits off)
+    # (container, reason): containers (or "*" = the pod) that need a restart to
+    # match admission. Some are skipped entirely (`skipped`), others are resized
+    # in part (a held limit increase): reason in FALLBACK_REASONS.
+    fallbacks: list[tuple[str, str]] = field(default_factory=list)
+    # containers whose limit DECREASE waits for the next restart (limits off)
     held_limits: list[str] = field(default_factory=list)
 
     @property
+    def skipped(self) -> list[tuple[str, str]]:
+        return [(c, r) for c, r in self.fallbacks if c == "*" or c not in self.changes]
+
+    @property
     def fallback_reason(self) -> str | None:
-        return self.skipped[0][1] if self.skipped else None
+        return self.fallbacks[0][1] if self.fallbacks else None
 
     def body(self, resource_version: str | None = None) -> dict:
         """Strategic-merge body for `pods/resize`: containers merge by name and
@@ -201,12 +272,7 @@ class ResizePlan:
 
 
 def _request_exceeds_limit(requests: dict, limits: dict) -> bool:
-    for r in RESIZABLE:
-        if r in requests and r in limits:
-            req, lim = _qty(requests[r]), _qty(limits[r])
-            if not isinstance(req, str) and not isinstance(lim, str) and req > lim:
-                return True
-    return False
+    return any(r in requests and r in limits and _greater(requests[r], limits[r]) for r in RESIZABLE)
 
 
 def _policy(container: dict, resource: str) -> str:
@@ -217,11 +283,13 @@ def _policy(container: dict, resource: str) -> str:
 
 
 def plan_resize(pod: dict, overrides: list[ResourceOverride], *,
-                allow_limits: bool = False, allow_restart_container: bool = False) -> ResizePlan:
+                allow_limits: bool = False, allow_restart_container: bool = False,
+                allow_memory_limit_decrease: bool = True) -> ResizePlan:
     """Plan the in-place resize that brings `pod` to what admission would give it."""
     plan = ResizePlan()
     want_pod = desired_pod(pod, overrides)
-    cur_containers = (pod.get("spec") or {}).get("containers") or []
+    spec = pod.get("spec") or {}
+    cur_containers = spec.get("containers") or []
     want_by_name = {c.get("name"): c for c in (want_pod.get("spec") or {}).get("containers") or []}
     after: list[dict] = []
     for c in cur_containers:
@@ -235,24 +303,38 @@ def plan_resize(pod: dict, overrides: list[ResourceOverride], *,
         after.append(c)
         if not req_keys and not lim_keys:
             continue
-        if (req_keys | lim_keys) - set(RESIZABLE) or req_removed or (allow_limits and lim_removed):
-            plan.skipped.append((name, "unsupported_change"))
+        if (req_keys | lim_keys) - set(RESIZABLE) or req_removed:
+            plan.fallbacks.append((name, "unsupported_change"))
             continue
-        if not allow_limits:
-            if lim_keys:
+        if allow_limits:
+            if lim_removed:
+                # A limit cannot be removed in place: requests go, the pod restarts.
+                plan.fallbacks.append((name, "unsupported_change"))
+                lim_changed = {}
+            elif not allow_memory_limit_decrease and "memory" in lim_changed \
+                    and cur_lim.get("memory") is not None \
+                    and _greater(cur_lim["memory"], lim_changed["memory"]) \
+                    and _policy(c, "memory") != "RestartContainer":
+                plan.fallbacks.append((name, "memory_limit_decrease"))
+                continue
+        elif lim_keys:
+            increase = bool(lim_removed) or any(
+                k in cur_lim and _greater(v, cur_lim[k]) for k, v in lim_changed.items())
+            if increase:
+                plan.fallbacks.append((name, "limit_increase"))
+            else:
                 plan.held_limits.append(name)
             lim_changed = {}
         if not req_changed and not lim_changed:
-            plan.skipped.append((name, "limits_only"))
             continue
         new_req = {**cur_req, **req_changed}
         new_lim = {**cur_lim, **lim_changed}
         if _request_exceeds_limit(new_req, new_lim):
-            plan.skipped.append((name, "request_exceeds_limit"))
+            plan.fallbacks.append((name, "request_exceeds_limit"))
             continue
         if not allow_restart_container and any(
                 _policy(c, r) == "RestartContainer" for r in set(req_changed) | set(lim_changed)):
-            plan.skipped.append((name, "restart_policy"))
+            plan.fallbacks.append((name, "restart_policy"))
             continue
         plan.changes[name] = {"requests": req_changed, "limits": lim_changed}
         plan.before[name] = {"requests": {k: cur_req.get(k) for k in req_changed},
@@ -260,10 +342,11 @@ def plan_resize(pod: dict, overrides: list[ResourceOverride], *,
         after[-1] = {**c, "resources": {**cur, "requests": new_req,
                                         **({"limits": new_lim} if new_lim else {})}}
     if plan.changes:
-        init = (pod.get("spec") or {}).get("initContainers") or []
-        if qos_class(after, init) != qos_class(cur_containers, init):
+        init = spec.get("initContainers") or []
+        pod_res = spec.get("resources")
+        if qos_class(after, init, pod_res) != qos_class(cur_containers, init, pod_res):
             # The apiserver would reject it; the whole pod is left for the rollout.
-            plan.skipped.insert(0, ("*", "qos_change"))
+            plan.fallbacks.insert(0, ("*", "qos_change"))
             plan.changes, plan.before = {}, {}
     return plan
 
@@ -290,21 +373,72 @@ def resize_state(pod: dict) -> tuple[str, str]:
     return "none", ""
 
 
-def _actuated(pod: dict, containers: Iterable[str]) -> bool:
-    """True when `status.containerStatuses[].resources` reflects the spec for
-    every container in `containers`."""
+def _close(resource: str, have, want) -> bool:
+    if have is None or want is None:
+        return have is want
+    a, b = _qty(have), _qty(want)
+    if isinstance(a, str) or isinstance(b, str):
+        return str(have) == str(want)
+    tol = _CPU_TOLERANCE if resource == "cpu" else _MEMORY_TOLERANCE
+    return abs(a - b) <= tol
+
+
+def _actuated(pod: dict, containers: Iterable[str] | None = None) -> bool:
+    """True when `status.containerStatuses[].resources` reflects the spec (cpu,
+    memory; within cgroup rounding) for every container in `containers` (all
+    containers when None). A container with no status resources is not actuated."""
     spec = {c.get("name"): (c.get("resources") or {}) for c in (pod.get("spec") or {}).get("containers") or []}
     status = {s.get("name"): (s.get("resources") or None)
               for s in (pod.get("status") or {}).get("containerStatuses") or []}
-    for name in containers:
+    for name in (spec if containers is None else containers):
         got = status.get(name)
         if got is None:
             return False
         for key in ("requests", "limits"):
             want = {k: v for k, v in (spec.get(name, {}).get(key) or {}).items() if k in RESIZABLE}
             have = got.get(key) or {}
-            if any(not _same(have.get(k), v) for k, v in want.items()):
+            if any(not _close(k, have.get(k), v) for k, v in want.items()):
                 return False
+    return True
+
+
+def _resize_underway(pod: dict) -> bool:
+    """A resize is pending or in progress on this pod (whoever issued it): a resize
+    condition is set, or the status reports resources that lag the spec."""
+    if resize_state(pod)[0] != "none":
+        return True
+    statuses = (pod.get("status") or {}).get("containerStatuses") or []
+    if not any(s.get("resources") for s in statuses):
+        return False  # kubelet does not report resources: nothing to compare
+    return not _actuated(pod, [s.get("name") for s in statuses if s.get("resources")])
+
+
+def label_selector_matches(selector: dict | None, labels: dict | None) -> bool:
+    """Kubernetes LabelSelector semantics (matchLabels + matchExpressions with
+    In / NotIn / Exists / DoesNotExist). An empty or missing selector matches
+    everything, as in an admission webhook's namespaceSelector / objectSelector."""
+    labels = labels or {}
+    selector = selector or {}
+    for k, v in (selector.get("matchLabels") or {}).items():
+        if labels.get(k) != v:
+            return False
+    for expr in selector.get("matchExpressions") or []:
+        key, op = expr.get("key"), expr.get("operator")
+        values = [str(v) for v in expr.get("values") or []]
+        if op == "In":
+            if key not in labels or labels[key] not in values:
+                return False
+        elif op == "NotIn":
+            if key in labels and labels[key] in values:
+                return False
+        elif op == "Exists":
+            if key not in labels:
+                return False
+        elif op == "DoesNotExist":
+            if key in labels:
+                return False
+        else:
+            return False  # unknown operator: the apiserver would reject it; never match
     return True
 
 
@@ -345,6 +479,10 @@ class _Job:
     last_patch_at: datetime.datetime | None = None
     fallback: str | None = None
     stale_defers: int = 0
+    errors: int = 0
+    # Markers the current pod walk started with: `_finish` only completes the
+    # walk when no newer change arrived meanwhile.
+    walk_markers: dict[str, tuple[str, int]] | None = None
 
 
 class InPlaceResizer:
@@ -352,8 +490,12 @@ class InPlaceResizer:
 
     Public surface mirrors `RolloutTrigger`: `seed`, `handle_event`, `start`,
     `stop`, `stats`. `enabled_for(ns_annotations, workload_annotations)` is the
-    predicate the rollout trigger uses to leave these workloads alone.
+    predicate the rollout trigger uses to leave these workloads alone, and
+    `workloads_for(ro)` hands it the workload listing this event already made.
     """
+
+    # The 404 on pods/resize is reported at WARNING once per process.
+    _unsupported_warned = False
 
     def __init__(
         self,
@@ -368,6 +510,8 @@ class InPlaceResizer:
         rollout_trigger=None,
         allow_limits: bool = False,
         allow_restart_container: bool = False,
+        allow_memory_limit_decrease: bool = True,
+        admission_scope: dict | None = None,
         debounce_seconds: int = 30,
         max_concurrent: int = 1,
         pod_interval_seconds: int = 2,
@@ -384,6 +528,10 @@ class InPlaceResizer:
         self._helm_default = helm_default_enabled
         self._allow_limits = allow_limits
         self._allow_restart = allow_restart_container
+        self._allow_mem_limit_decrease = allow_memory_limit_decrease
+        # {"namespaceSelector": {...}, "objectSelector": {...}} of the pod webhook;
+        # None = no MWC restriction known (hand-run webhook, no chart).
+        self._scope = admission_scope
         self._debounce = max(1, int(debounce_seconds))
         self._max_concurrent = max(1, int(max_concurrent))
         self._pod_interval = datetime.timedelta(seconds=max(0, int(pod_interval_seconds)))
@@ -391,6 +539,9 @@ class InPlaceResizer:
         self._dry_run = dry_run
         self._known: dict[tuple[str, str], tuple] = {}
         self._jobs: dict[tuple[str, str, str], _Job] = {}
+        # Last CR event's workload listing, for the rollout trigger handling the
+        # same event (`workloads_for`): (identity, workloads | exception).
+        self._listing: tuple[tuple, object] | None = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -421,6 +572,29 @@ class InPlaceResizer:
     def enabled_for(self, ns_annotations, workload_annotations) -> bool:
         return is_in_place_resize_enabled(self._helm_default, ns_annotations, workload_annotations)
 
+    # ── admission scope ────────────────────────────────────────────────────
+
+    def _namespace_in_scope(self, namespace: str) -> bool:
+        if not self._ns_cache.is_enabled(namespace):
+            return False
+        if self._scope is None:
+            return True
+        try:
+            labels = self._ns_cache.labels(namespace)
+        except Exception:  # noqa: BLE001
+            labels = {}
+        labels = dict(labels) if isinstance(labels, dict) else {}
+        labels.setdefault(NAME_LABEL, namespace)  # set by the apiserver on every Namespace
+        return label_selector_matches(self._scope.get("namespaceSelector"), labels)
+
+    def _pod_in_scope(self, pod: dict) -> bool:
+        meta = pod.get("metadata") or {}
+        if is_workload_skipped(meta.get("annotations") or {}):
+            return False
+        if self._scope is None:
+            return True
+        return label_selector_matches(self._scope.get("objectSelector"), meta.get("labels") or {})
+
     # ── CR events ──────────────────────────────────────────────────────────
 
     def seed(self, overrides: Iterable[ResourceOverride]) -> None:
@@ -428,6 +602,26 @@ class InPlaceResizer:
         with self._lock:
             for ro in overrides:
                 self._known[(ro.namespace, ro.name)] = _resources_signature(ro)
+
+    @staticmethod
+    def _identity(ro: ResourceOverride) -> tuple:
+        return (ro.namespace, ro.name, ro.uid, ro.generation, _resources_signature(ro))
+
+    def workloads_for(self, ro: ResourceOverride) -> list[tuple[str, str, dict[str, str]]]:
+        """`(kind, name, annotations)` of the workloads this CR selects: the listing
+        `handle_event` made for the same event when there is one (so the resizer and
+        the rollout trigger decide on the same workloads, and a failed listing
+        fails both), else a fresh one."""
+        with self._lock:
+            listing = self._listing if self._listing and self._listing[0] == self._identity(ro) else None
+        if listing is None:
+            found = workload_objects_matching(self._apps, ro)
+        elif isinstance(listing[1], Exception):
+            raise listing[1]
+        else:
+            found = listing[1]
+        return [(kind, obj.metadata.name, dict((obj.metadata.annotations if obj.metadata else None) or {}))
+                for kind, obj in found]
 
     def handle_event(self, event_type: str, ro: ResourceOverride,
                      old_ro: ResourceOverride | None) -> None:
@@ -454,10 +648,14 @@ class InPlaceResizer:
             return
         try:
             workloads = workload_objects_matching(self._apps, ro)
-        except ApiException as exc:
+        except Exception as exc:  # noqa: BLE001 — ApiException and transport errors alike
+            with self._lock:
+                self._listing = (self._identity(ro), exc)
             _log.warning("[resize] failed to list workloads in %s: %s — skipping %s",
                          ro.namespace, exc, ro.name)
             return
+        with self._lock:
+            self._listing = (self._identity(ro), workloads)
         ns_annotations = self._ns_cache.annotations(ro.namespace)
         for kind, obj in workloads:
             meta = obj.metadata
@@ -475,9 +673,13 @@ class InPlaceResizer:
             if job is None:
                 job = self._jobs[key] = _Job(fire_at=now)
             # A change during a running job restarts its pod walk after the window
-            # (pods still being observed keep their slot).
+            # (pods still being observed keep their slot). The new walk re-plans
+            # every pod, so the previous walk's verdicts start over too.
             job.fire_at = now + datetime.timedelta(seconds=self._debounce)
             job.queue = None
+            job.fallback = None
+            job.stale_defers = 0
+            job.errors = 0
             job.annotations, job.selector = annotations, selector or job.selector
             job.cr_names.add(ro.name)
             job.markers[ro.name] = _cr_marker(ro)
@@ -507,7 +709,7 @@ class InPlaceResizer:
             if job.queue is None:
                 if job.fire_at > now:
                     continue
-                if not self._start(key, job):
+                if not self._start(key, job, now):
                     continue
             # Local reference: a CR event may reset `job.queue` from the watch thread.
             queue = job.queue
@@ -528,40 +730,76 @@ class InPlaceResizer:
             now = now + datetime.timedelta(seconds=max(self._debounce, 1) + 1)
             self.tick(now)
 
-    def _start(self, key, job: _Job) -> bool:
+    def _start(self, key, job: _Job, now: datetime.datetime) -> bool:
         namespace, kind, name = key
-        if not self._cache_is_current(namespace, job):
+        # The namespace policy / admission scope may have changed during the debounce.
+        if not self._namespace_in_scope(namespace):
+            _log.info("[resize] %s/%s %s: namespace outside the webhook's admission scope — "
+                      "nothing to resize", namespace, kind, name)
+            self._drop(key, job)
+            return False
+        state = self._cache_state(namespace, job)
+        if state == "stale":
             job.stale_defers += 1
             if job.stale_defers >= _STALE_CACHE_DEFERS:
                 _log.warning("[resize] %s/%s %s: CR cache still behind the apiserver after %d "
-                             "checks — dropping this resize", namespace, kind, name, job.stale_defers)
-                with self._lock:
-                    self._jobs.pop(key, None)
+                             "checks — giving up the in-place resize", namespace, kind, name,
+                             job.stale_defers)
+                self._give_up(key, job, "stale_cache")
             return False
+        if state == "error":
+            return self._start_error(key, job, now, "reading the ResourceOverrides")
         try:
             pods = self._core.list_namespaced_pod(
                 namespace, label_selector=",".join(f"{k}={v}" for k, v in sorted(job.selector.items())))
         except Exception as exc:  # noqa: BLE001
-            _log.warning("[resize] could not list pods of %s/%s %s: %s", namespace, kind, name, exc)
-            _metrics.inc("resource_updater_webhook_inplace_resized_total", result="error")
-            with self._lock:
-                self._jobs.pop(key, None)
-            return False
+            return self._start_error(key, job, now, f"listing the pods ({exc})")
         names = []
         for p in getattr(pods, "items", None) or []:
             pd = _as_dict(p)
-            meta = pd.get("metadata") or {}
-            if not pod_owned_by(pd, kind, name):
-                continue
-            names.append(meta.get("name"))
-        job.queue = sorted(names)
+            if pod_owned_by(pd, kind, name):
+                names.append((pd.get("metadata") or {}).get("name"))
+        with self._lock:
+            job.queue = sorted(names)
+            job.walk_markers = dict(job.markers)
+            job.errors = 0
         return True
 
-    def _cache_is_current(self, namespace: str, job: _Job) -> bool:
-        """False while the apiserver holds a newer generation of a contributing CR
-        than this replica's cache: resizing now could write an older value."""
+    def _start_error(self, key, job: _Job, now, what: str) -> bool:
+        namespace, kind, name = key
+        job.errors += 1
+        _metrics.inc("resource_updater_webhook_inplace_resized_total", result="error")
+        if job.errors >= _START_ERROR_ATTEMPTS:
+            _log.warning("[resize] %s/%s %s: %s failed %d times — giving up the in-place resize",
+                         namespace, kind, name, what, job.errors)
+            self._give_up(key, job, "api_error")
+            return False
+        backoff = _START_BACKOFF_BASE_S * (2 ** (job.errors - 1))
+        job.fire_at = now + datetime.timedelta(seconds=backoff)
+        _log.warning("[resize] %s/%s %s: %s failed (attempt %d/%d) — retrying in %ds",
+                     namespace, kind, name, what, job.errors, _START_ERROR_ATTEMPTS, backoff)
+        return False
+
+    def _give_up(self, key, job: _Job, reason: str) -> None:
+        """End this walk with a fallback, so the rollout (when enabled) delivers it."""
+        with self._lock:
+            job.queue = []
+            job.walk_markers = dict(job.markers)
+        self._mark_fallback(job, reason)
+        if not job.in_flight:
+            self._finish(key, job)
+
+    def _drop(self, key, job: _Job) -> None:
+        with self._lock:
+            if self._jobs.get(key) is job:
+                del self._jobs[key]
+
+    def _cache_state(self, namespace: str, job: _Job) -> str:
+        """"ok", "stale" (the apiserver holds a newer generation of a contributing
+        CR than this replica's cache: resizing now could write an older value) or
+        "error" (a CR could not be read)."""
         if self._custom is None or self._cr_get is None:
-            return True
+            return "ok"
         for cr_name in sorted(job.cr_names):
             cached = self._cr_get(namespace, cr_name)
             if cached is None:
@@ -572,17 +810,18 @@ class InPlaceResizer:
             except Exception as exc:  # noqa: BLE001
                 if getattr(exc, "status", None) == 404:
                     continue
-                return False
+                return "error"
             live_gen = int(((live or {}).get("metadata") or {}).get("generation") or 0)
             if live_gen > cached.generation:
-                return False
-        return True
+                return "stale"
+        return "ok"
 
     def _plan(self, pod: dict) -> ResizePlan:
         meta = pod.get("metadata") or {}
         overrides = self._lookup(meta.get("namespace") or "", meta.get("labels") or {})
         return plan_resize(pod, overrides, allow_limits=self._allow_limits,
-                           allow_restart_container=self._allow_restart)
+                           allow_restart_container=self._allow_restart,
+                           allow_memory_limit_decrease=self._allow_mem_limit_decrease)
 
     def _resize_pod(self, key, job: _Job, pod_name: str, now: datetime.datetime) -> None:
         namespace = key[0]
@@ -596,27 +835,46 @@ class InPlaceResizer:
                     _metrics.inc("resource_updater_webhook_inplace_resized_total", result="error")
                 return
             meta = pod.get("metadata") or {}
-            if meta.get("deletionTimestamp") or (pod.get("status") or {}).get("phase") != "Running":
-                return
-            if is_workload_skipped(meta.get("annotations") or {}):
+            if meta.get("deletionTimestamp") or not self._pod_in_scope(pod):
                 return
             plan = self._plan(pod)
-            if plan.fallback_reason:
-                self._skip(job, namespace, pod_name, plan)
+            phase = (pod.get("status") or {}).get("phase")
+            if phase != "Running":
+                if phase == "Pending" and (plan.changes or plan.fallbacks):
+                    # Admitted before the change; nothing can be resized until it runs.
+                    _log.info("[resize] %s/%s is %s with values from before the change — "
+                              "left to the restart fallback", namespace, pod_name, phase)
+                    self._mark_fallback(job, "pod_not_running")
                 return
+            if plan.fallbacks:
+                what = ", ".join(f"{c} ({r})" for c, r in plan.fallbacks)
+                _log.info("[resize] %s/%s: needs a restart to match its ResourceOverride: %s%s",
+                          namespace, pod_name, what,
+                          "; the other changes are resized in place" if plan.changes else "")
+                if not plan.changes:
+                    _metrics.inc("resource_updater_webhook_inplace_resized_total", result="skipped")
+                self._mark_fallback(job, plan.fallback_reason)
+            if plan.held_limits:
+                _log.info("[resize] %s/%s: limit decrease of %s not applied in place "
+                          "(webhook.inPlaceResize.limits=false); it applies at the next restart",
+                          namespace, pod_name, ", ".join(sorted(plan.held_limits)))
             if not plan.changes:
-                # Already at the target: admitted after the change, or resized by
-                # another replica whose PATCH beat ours (our 409).
+                state = resize_state(pod)[0]
+                if state == "infeasible":
+                    # Resized earlier (this walk's predecessor, another replica): the
+                    # kubelet cannot apply it, so the restart still has to happen.
+                    _log.warning("[resize] %s/%s: an earlier resize is Infeasible on its node",
+                                 namespace, pod_name)
+                    self._mark_fallback(job, "infeasible")
+                elif _resize_underway(pod):
+                    # Another replica (or an earlier walk) is resizing it: count it.
+                    job.in_flight[pod_name] = (now + self._observe_timeout, ())
                 if conflicted:
                     _log.info("[resize] %s/%s was already resized for this change by another "
                               "replica — skipping", namespace, pod_name)
                     _metrics.inc("resource_updater_webhook_inplace_resized_total",
                                  result="deduplicated")
                 return
-            if plan.held_limits:
-                _log.info("[resize] %s/%s: limit change of %s not applied in place "
-                          "(webhook.inPlaceResize.limits=false); it applies at the next restart",
-                          namespace, pod_name, ", ".join(sorted(plan.held_limits)))
             if self._dry_run:
                 for c in sorted(plan.changes):
                     _log.info("[resize] DRY RUN: would resize %s/%s %s: %s",
@@ -632,6 +890,7 @@ class InPlaceResizer:
                     conflicted = True
                     continue
                 if status == 404:
+                    self._resize_404(job, namespace, pod_name)
                     return
                 _metrics.inc("resource_updater_webhook_inplace_resized_total", result="error")
                 if status == 422:
@@ -647,18 +906,23 @@ class InPlaceResizer:
                 _log.info("[resize] %s/%s %s: %s", namespace, pod_name, c, describe(plan, c))
             job.in_flight[pod_name] = (now + self._observe_timeout, tuple(sorted(plan.changes)))
             return
-        else:
-            _log.warning("[resize] %s/%s: gave up after %d conflicting writes",
-                         namespace, pod_name, _CAS_ATTEMPTS)
-            _metrics.inc("resource_updater_webhook_inplace_resized_total", result="error")
-            return
+        _log.warning("[resize] %s/%s: gave up after %d conflicting writes",
+                     namespace, pod_name, _CAS_ATTEMPTS)
+        _metrics.inc("resource_updater_webhook_inplace_resized_total", result="error")
 
-    def _skip(self, job: _Job, namespace: str, pod_name: str, plan: ResizePlan) -> None:
-        reason = plan.fallback_reason
-        what = ", ".join(f"{c} ({r})" for c, r in plan.skipped)
-        _log.info("[resize] %s/%s: not resized in place: %s", namespace, pod_name, what)
-        _metrics.inc("resource_updater_webhook_inplace_resized_total", result="skipped")
-        self._mark_fallback(job, reason)
+    def _resize_404(self, job: _Job, namespace: str, pod_name: str) -> None:
+        """404 on pods/resize: the pod is gone, or the cluster has no subresource."""
+        try:
+            self._core.read_namespaced_pod(pod_name, namespace)
+        except Exception:  # noqa: BLE001 — gone (or unreadable): nothing to resize
+            return
+        _metrics.inc("resource_updater_webhook_inplace_resized_total", result="error")
+        if not InPlaceResizer._unsupported_warned:
+            InPlaceResizer._unsupported_warned = True
+            _log.warning("[resize] the apiserver answered 404 for pods/resize on existing pod %s/%s: "
+                         "this cluster does not serve in-place resize (Kubernetes 1.33+); "
+                         "falling back to the restart", namespace, pod_name)
+        self._mark_fallback(job, "unsupported_cluster")
 
     def _mark_fallback(self, job: _Job, reason: str) -> None:
         if job.fallback is None:
@@ -691,7 +955,7 @@ class InPlaceResizer:
                 _log.warning("[resize] %s/%s: resize actuation error: %s",
                              namespace, pod_name, message or "(no message)")
                 result = "error"
-            elif state == "none" and _actuated(pod, containers):
+            elif state == "none" and _actuated(pod, containers or None):
                 result = "applied"
         if result is None and now >= deadline:
             result = "in_progress"
@@ -699,12 +963,17 @@ class InPlaceResizer:
                       namespace, pod_name, int(self._observe_timeout.total_seconds()))
         if result is not None:
             job.in_flight.pop(pod_name, None)
-            _metrics.inc("resource_updater_webhook_inplace_resized_total", result=result)
+            if containers:  # a pod another replica resized was counted by that replica
+                _metrics.inc("resource_updater_webhook_inplace_resized_total", result=result)
 
     def _finish(self, key, job: _Job) -> None:
         with self._lock:
-            if self._jobs.get(key) is job:
-                del self._jobs[key]
+            # A CR change may have restarted the walk (watch thread) after `tick`
+            # decided it was done: then the job stays for the new walk.
+            if self._jobs.get(key) is not job or job.queue is None or job.queue or job.in_flight \
+                    or job.walk_markers != job.markers:
+                return
+            del self._jobs[key]
         if job.fallback is None:
             return
         namespace, kind, name = key
@@ -713,6 +982,6 @@ class InPlaceResizer:
             scheduled = self._rollout.fallback(namespace, kind, name, job.annotations,
                                                dict(job.markers), job.fallback)
         if not scheduled:
-            _log.warning("[resize] %s/%s %s: some pods could not be resized in place (%s) and "
-                         "autoRollout is not enabled for this workload; those pods keep their old "
-                         "values until their next restart", namespace, kind, name, job.fallback)
+            _log.warning("[resize] %s/%s %s: some pods could not be brought in line in place (%s) "
+                         "and autoRollout is not enabled for this workload; those pods keep their "
+                         "old values until their next restart", namespace, kind, name, job.fallback)

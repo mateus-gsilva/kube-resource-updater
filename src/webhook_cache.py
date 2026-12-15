@@ -584,6 +584,9 @@ class NamespaceCache:
         # sync always agree on scope. No policy = annotation-only.
         self._policy = policy or NamespacePolicy()
         self._namespaces: dict[str, dict[str, str]] = {}
+        # Labels per namespace: the in-place resizer evaluates the webhook's
+        # namespaceSelector against them (admission does it in the apiserver).
+        self._labels: dict[str, dict[str, str]] = {}
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._ready = threading.Event()
@@ -643,6 +646,11 @@ class NamespaceCache:
         """
         with self._lock:
             return dict(self._namespaces.get(namespace, {}))
+
+    def labels(self, namespace: str) -> dict[str, str]:
+        """Copy of the namespace's labels, or `{}` when unknown."""
+        with self._lock:
+            return dict(self._labels.get(namespace, {}))
 
     # ------------------------------------------------------------------ #
     # Watch loop                                                           #
@@ -710,13 +718,16 @@ class NamespaceCache:
         self._resource_version = (result.metadata.resource_version
                                   if result.metadata else None)
         new_index: dict[str, dict[str, str]] = {}
+        new_labels: dict[str, dict[str, str]] = {}
         for ns in result.items:
             meta = ns.metadata
             if not meta or not meta.name:
                 continue
             new_index[meta.name] = dict(meta.annotations or {})
+            new_labels[meta.name] = dict(getattr(meta, "labels", None) or {})
         with self._lock:
             self._namespaces = new_index
+            self._labels = new_labels
             self._last_list_at = self._last_event_at = time.time()
         self._ready.set()
         annotated = sum(1 for ann in new_index.values() if is_namespace_enabled(ann))
@@ -754,5 +765,7 @@ class NamespaceCache:
         with self._lock:
             if kind in ("ADDED", "MODIFIED"):
                 self._namespaces[meta.name] = dict(meta.annotations or {})
+                self._labels[meta.name] = dict(getattr(meta, "labels", None) or {})
             elif kind == "DELETED":
                 self._namespaces.pop(meta.name, None)
+                self._labels.pop(meta.name, None)

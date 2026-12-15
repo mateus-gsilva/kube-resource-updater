@@ -17,6 +17,8 @@ All decisions about which workloads to manage live in the CR (selector + contain
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+
 import base64
 import json
 import os
@@ -436,6 +438,131 @@ def _make_validate_handler(cr_cache: ResourceOverrideCache, metrics: _Metrics):
     return validate
 
 
+@dataclass
+class _Triggers:
+    rollout: "RolloutTrigger | None"
+    resizer: "InPlaceResizer | None"
+    event_callback: object
+    seed_callback: object
+    # Filled with the CR cache once it exists (the resizer looks CRs up in it).
+    cr_cache_ref: list = field(default_factory=list)
+
+
+def _resize_supported(core_api) -> bool:
+    """True when the apiserver serves the `pods/resize` subresource (Kubernetes
+    1.33+). Discovery errors count as supported: the runtime 404 handling still
+    falls back per workload."""
+    try:
+        resources = core_api.get_api_resources().resources or []
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("[resize] could not read API discovery (%s); assuming pods/resize is served", exc)
+        return True
+    return any(getattr(r, "name", None) == "pods/resize" for r in resources)
+
+
+def _server_minor(version_api) -> int | None:
+    try:
+        code = version_api.get_code()
+        return int("".join(ch for ch in str(code.minor) if ch.isdigit()))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _build_triggers(ns_cache, custom_objects_api, *, auto_rollout: dict,
+                    in_place_resize: "dict | None", dry_run: bool) -> _Triggers:
+    """Build the auto-rollout trigger and the in-place resizer and the CR cache
+    callbacks that feed them.
+
+    With in-place resize off (or not served by the cluster) the result is the
+    rollout trigger alone, exactly as before the resizer existed. With it on,
+    the resizer is built first so the rollout trigger leaves the workloads opted
+    in to it alone and shares its workload listing; the resizer calls the
+    trigger's `fallback()` for what it cannot resize.
+    """
+    in_place = dict(in_place_resize or {})
+    cr_cache_ref: list = []
+    resizer: InPlaceResizer | None = None
+    if in_place.get("enabled"):
+        core = client.CoreV1Api()
+        if not _resize_supported(core):
+            _log.warning("[resize] webhook.inPlaceResize.enabled=true but the apiserver does not serve "
+                         "pods/resize (Kubernetes 1.33+ needed): in-place resize is NOT started; "
+                         "autoRollout behaves as without it")
+        else:
+            minor = _server_minor(client.VersionApi())
+            resizer = InPlaceResizer(
+                core_api=core,
+                apps_api=client.AppsV1Api(),
+                ns_cache=ns_cache,
+                cr_lookup=lambda ns, labels: cr_cache_ref[0].lookup(ns, labels),
+                cr_get=lambda ns, name: cr_cache_ref[0].get(ns, name),
+                custom_api=custom_objects_api,
+                helm_default_enabled=bool(in_place.get("default_enabled", False)),
+                allow_limits=bool(in_place.get("limits", False)),
+                allow_restart_container=bool(in_place.get("allow_restart_container", False)),
+                # 1.33 / 1.34 reject a memory-limit decrease with a NotRequired policy.
+                allow_memory_limit_decrease=minor is None or minor >= 35,
+                admission_scope=in_place.get("scope"),
+                debounce_seconds=int(in_place.get("debounce_seconds", 30)),
+                max_concurrent=int(in_place.get("max_concurrent", 1)),
+                pod_interval_seconds=int(in_place.get("pod_interval_seconds", 2)),
+                observe_timeout_seconds=int(in_place.get("observe_timeout_seconds", 120)),
+                dry_run=dry_run,
+            )
+    rollout: RolloutTrigger | None = None
+    event_cb = seed_cb = None
+    if auto_rollout.get("enabled"):
+        # `enabled` turns on the *machinery* (the trigger + the apps/* RBAC).
+        # Whether a workload is restarted is opt-in per workload / namespace via
+        # the `kube-resource-updater.autoRollout` annotation; `default_enabled`
+        # (`webhook.autoRollout.defaultEnabled`, default false) applies when
+        # neither sets it.
+        rollout = RolloutTrigger(
+            apps_api=client.AppsV1Api(),
+            ns_cache=ns_cache,
+            helm_default_enabled=bool(auto_rollout.get("default_enabled", False)),
+            debounce_seconds=int(auto_rollout.get("debounce_seconds", 30)),
+            max_concurrent=int(auto_rollout.get("max_concurrent", 1)),
+            min_interval_seconds=int(auto_rollout.get("min_interval_seconds", 0)),
+            rollout_timeout_seconds=int(auto_rollout.get("timeout_seconds", 600)),
+            dry_run=dry_run,
+            in_place_enabled=resizer.enabled_for if resizer is not None else None,
+            workload_lister=resizer.workloads_for if resizer is not None else None,
+        )
+        rollout.start()
+        event_cb, seed_cb = rollout.handle_event, rollout.seed
+        _log.info("[rollout] auto-rollout machinery enabled (debounce %ds, maxConcurrent %d, "
+                  "minInterval %ds); restarts only workloads opted in by the "
+                  "kube-resource-updater.autoRollout annotation (workload > namespace), "
+                  "default when unset: %s (webhook.autoRollout.defaultEnabled)",
+                  int(auto_rollout.get("debounce_seconds", 30)), int(auto_rollout.get("max_concurrent", 1)),
+                  int(auto_rollout.get("min_interval_seconds", 0)),
+                  "opted in" if auto_rollout.get("default_enabled") else "not opted in")
+    else:
+        _log.info("[rollout] auto-rollout disabled (webhook.autoRollout.enabled=false)")
+
+    if resizer is not None:
+        resizer.attach_rollout(rollout)
+        event_cb, seed_cb = _fan_out((resizer.handle_event, resizer.seed), (event_cb, seed_cb))
+        resizer.start()
+        _log.info("[resize] in-place resize enabled (debounce %ss, maxConcurrent %s pods, "
+                  "podInterval %ss, limits %s, allowRestartContainer %s, admission scope %s); "
+                  "resizes only workloads opted in by the kube-resource-updater.inPlaceResize "
+                  "annotation (workload > namespace), default when unset: %s "
+                  "(webhook.inPlaceResize.defaultEnabled); fallback to restart: %s",
+                  in_place.get("debounce_seconds", 30), in_place.get("max_concurrent", 1),
+                  in_place.get("pod_interval_seconds", 2),
+                  str(bool(in_place.get("limits"))).lower(),
+                  str(bool(in_place.get("allow_restart_container"))).lower(),
+                  "from the chart" if in_place.get("scope") is not None else "unknown (not restricted)",
+                  "opted in" if in_place.get("default_enabled") else "not opted in",
+                  "autoRollout (per its own opt-in)" if rollout is not None
+                  else "none (webhook.autoRollout.enabled=false), WARNING only")
+    elif not in_place.get("enabled"):
+        _log.info("[resize] in-place resize disabled (webhook.inPlaceResize.enabled=false)")
+    return _Triggers(rollout, resizer, event_cb, seed_cb, cr_cache_ref)
+
+
 def _fan_out(first: tuple, second: tuple) -> tuple:
     """Event and seed callbacks calling `first` then `second` (either may be None).
     The resizer goes first so the rollout trigger sees the same CR event after it;
@@ -585,91 +712,26 @@ def run(
     ns_cache = NamespaceCache(client.CoreV1Api(), namespace_policy)
     ns_cache.start()
 
-    # Auto-rollout trigger is wired into the CR cache via the event callback,
-    # so we must build it BEFORE starting the cache. The cache fires
-    # ADDED/MODIFIED/DELETED events for every override; the trigger filters
-    # on opt-in hierarchy (workload > namespace > helm-default) and patches
-    # workload PodTemplates with `kubectl.kubernetes.io/restartedAt` so
-    # kubelet rolls them.
-    rollout_trigger: RolloutTrigger | None = None
-    cr_event_callback = None
-    cr_seed_callback = None
-    # In-place resize (`webhook.inPlaceResize.enabled`). Built before the
-    # rollout trigger so the trigger can leave opted-in workloads to it; the
-    # CR cache is wired in after the cache exists (lookup by name / labels).
-    resizer: InPlaceResizer | None = None
-    in_place = dict(in_place_resize or {})
-    cr_cache_ref: list = []
-    if in_place.get("enabled"):
-        resizer = InPlaceResizer(
-            core_api=client.CoreV1Api(),
-            apps_api=client.AppsV1Api(),
-            ns_cache=ns_cache,
-            cr_lookup=lambda ns, labels: cr_cache_ref[0].lookup(ns, labels),
-            cr_get=lambda ns, name: cr_cache_ref[0].get(ns, name),
-            custom_api=custom_objects_api,
-            helm_default_enabled=bool(in_place.get("default_enabled", False)),
-            allow_limits=bool(in_place.get("limits", False)),
-            allow_restart_container=bool(in_place.get("allow_restart_container", False)),
-            debounce_seconds=int(in_place.get("debounce_seconds", 30)),
-            max_concurrent=int(in_place.get("max_concurrent", 1)),
-            pod_interval_seconds=int(in_place.get("pod_interval_seconds", 2)),
-            observe_timeout_seconds=int(in_place.get("observe_timeout_seconds", 120)),
-            dry_run=dry_run,
-        )
-    if auto_rollout_enabled:
-        # `auto_rollout_enabled` turns on the *machinery* (the trigger + the
-        # apps/* RBAC). Whether a workload is restarted is opt-in per workload
-        # / namespace via the `kube-resource-updater.autoRollout` annotation;
-        # `auto_rollout_default_enabled` (`webhook.autoRollout.defaultEnabled`,
-        # default false) is what applies when neither sets it. Default false
-        # so the chart toggle never surprises an operator with a rolling
-        # restart of every opted-in workload at the next sync.
-        rollout_trigger = RolloutTrigger(
-            apps_api=client.AppsV1Api(),
-            ns_cache=ns_cache,
-            helm_default_enabled=auto_rollout_default_enabled,
-            debounce_seconds=auto_rollout_debounce_seconds,
-            max_concurrent=auto_rollout_max_concurrent,
-            min_interval_seconds=auto_rollout_min_interval_seconds,
-            rollout_timeout_seconds=auto_rollout_timeout_seconds,
-            dry_run=dry_run,
-            in_place_enabled=resizer.enabled_for if resizer is not None else None,
-        )
-        rollout_trigger.start()
-        cr_event_callback = rollout_trigger.handle_event
-        cr_seed_callback = rollout_trigger.seed
-        _log.info("[rollout] auto-rollout machinery enabled (debounce %ds, maxConcurrent %d, "
-                  "minInterval %ds); restarts only workloads opted in by the "
-                  "kube-resource-updater.autoRollout annotation (workload > namespace), "
-                  "default when unset: %s (webhook.autoRollout.defaultEnabled)",
-                  auto_rollout_debounce_seconds, auto_rollout_max_concurrent,
-                  auto_rollout_min_interval_seconds,
-                  "opted in" if auto_rollout_default_enabled else "not opted in")
-    else:
-        _log.info("[rollout] auto-rollout disabled (webhook.autoRollout.enabled=false)")
-
-    if resizer is not None:
-        resizer.attach_rollout(rollout_trigger)
-        cr_event_callback, cr_seed_callback = _fan_out(
-            (resizer.handle_event, resizer.seed), (cr_event_callback, cr_seed_callback))
-        resizer.start()
-        _log.info("[resize] in-place resize enabled (debounce %ds, maxConcurrent %d pods, "
-                  "podInterval %ds, limits %s, allowRestartContainer %s); resizes only workloads "
-                  "opted in by the kube-resource-updater.inPlaceResize annotation (workload > "
-                  "namespace), default when unset: %s (webhook.inPlaceResize.defaultEnabled); "
-                  "fallback to restart: %s",
-                  resizer._debounce, resizer._max_concurrent, int(resizer._pod_interval.total_seconds()),
-                  str(resizer._allow_limits).lower(), str(resizer._allow_restart).lower(),
-                  "opted in" if resizer._helm_default else "not opted in",
-                  "autoRollout (per its own opt-in)" if rollout_trigger is not None
-                  else "none (webhook.autoRollout.enabled=false), WARNING only")
-    else:
-        _log.info("[resize] in-place resize disabled (webhook.inPlaceResize.enabled=false)")
+    # The triggers are wired into the CR cache via its event / seed callbacks,
+    # so they are built BEFORE the cache starts (see `_build_triggers`).
+    triggers = _build_triggers(
+        ns_cache, custom_objects_api,
+        auto_rollout={
+            "enabled": auto_rollout_enabled,
+            "default_enabled": auto_rollout_default_enabled,
+            "debounce_seconds": auto_rollout_debounce_seconds,
+            "max_concurrent": auto_rollout_max_concurrent,
+            "min_interval_seconds": auto_rollout_min_interval_seconds,
+            "timeout_seconds": auto_rollout_timeout_seconds,
+        },
+        in_place_resize=in_place_resize, dry_run=dry_run,
+    )
+    rollout_trigger, resizer = triggers.rollout, triggers.resizer
+    cr_event_callback, cr_seed_callback = triggers.event_callback, triggers.seed_callback
 
     cr_cache = ResourceOverrideCache(custom_objects_api, event_callback=cr_event_callback,
                                      seed_callback=cr_seed_callback)
-    cr_cache_ref.append(cr_cache)
+    triggers.cr_cache_ref.append(cr_cache)
     cr_cache.start()
 
     status_updater: StatusUpdater | None = None

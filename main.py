@@ -27,6 +27,7 @@ Environment variables:
 """
 import argparse
 import dataclasses
+import json
 import os
 import subprocess
 import sys
@@ -942,6 +943,22 @@ def _in_place_resize_env(env) -> dict:
             return int(env.get(name, str(default)))
         except ValueError:
             return default
+
+    def _scope(raw: str | None) -> dict | None:
+        # The pod webhook's namespaceSelector + objectSelector as the chart
+        # rendered them. Unparseable = refuse to guess: match nothing.
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            _log.error("[resize] WEBHOOK_IN_PLACE_RESIZE_SCOPE is not a JSON object; "
+                       "no pod is considered in the admission scope")
+            return {"namespaceSelector": {"matchExpressions": [
+                {"key": "kubernetes.io/metadata.name", "operator": "DoesNotExist"}]}}
+        return parsed
     return {
         "enabled": _flag("WEBHOOK_IN_PLACE_RESIZE_ENABLED"),
         "default_enabled": _flag("WEBHOOK_IN_PLACE_RESIZE_DEFAULT_ENABLED"),
@@ -951,6 +968,7 @@ def _in_place_resize_env(env) -> dict:
         "max_concurrent": _int("WEBHOOK_IN_PLACE_RESIZE_MAX_CONCURRENT", 1),
         "pod_interval_seconds": _int("WEBHOOK_IN_PLACE_RESIZE_POD_INTERVAL_SECONDS", 2),
         "observe_timeout_seconds": _int("WEBHOOK_IN_PLACE_RESIZE_OBSERVE_TIMEOUT_SECONDS", 120),
+        "scope": _scope(env.get("WEBHOOK_IN_PLACE_RESIZE_SCOPE")),
     }
 
 

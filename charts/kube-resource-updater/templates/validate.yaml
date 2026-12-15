@@ -47,6 +47,16 @@ machinery; without the machinery it would silently do nothing.
 {{- fail "webhook.inPlaceResize.defaultEnabled=true needs webhook.enabled=true and webhook.inPlaceResize.enabled=true: it is the default of the per-workload opt-in of the in-place resize machinery, which is off, so no pod would be resized. Enable the machinery or drop defaultEnabled." }}
 {{- end }}
 
+{{- /*
+In-place resize needs the pods/resize subresource (Kubernetes 1.33+, GA 1.35).
+`helm template` without a cluster uses Helm's built-in version; pass
+--kube-version, or webhook.inPlaceResize.skipKubeVersionCheck=true when the
+render target is not the cluster. The webhook also checks discovery at start.
+*/}}
+{{- if and .Values.webhook.enabled .Values.webhook.inPlaceResize.enabled (not .Values.webhook.inPlaceResize.skipKubeVersionCheck) (semverCompare "<1.33.0-0" .Capabilities.KubeVersion.Version) }}
+{{- fail (printf "webhook.inPlaceResize.enabled=true needs Kubernetes 1.33+ (the pods/resize subresource; GA in 1.35), but the target is %s. Upgrade the cluster, disable inPlaceResize, or set webhook.inPlaceResize.skipKubeVersionCheck=true if the version Helm sees is not the cluster's." .Capabilities.KubeVersion.Version) }}
+{{- end }}
+
 {{- if and .Values.webhook.enabled (not .Values.webhook.autoRollout.enabled) (eq (.Values.webhook.replicaCount | int) 0) }}
 {{- fail "webhook.enabled=true but webhook.replicaCount=0 — admission would never have a backend. Set replicaCount to 1 (single-runner with failurePolicy: Ignore absorbing restart gaps) or 2+ (HA)." }}
 {{- end }}

@@ -80,7 +80,6 @@ from dataclasses import dataclass, field
 from collections.abc import Callable, Iterable
 
 from kubernetes import client
-from kubernetes.client.rest import ApiException
 
 from src import log as _log_module
 from src import metrics as _metrics
@@ -167,6 +166,7 @@ class RolloutTrigger:
         rollout_timeout_seconds: int = 600,
         dry_run: bool = False,
         in_place_enabled: "Callable[[dict, dict], bool] | None" = None,
+        workload_lister: "Callable[[ResourceOverride], list[tuple[str, str, dict[str, str]]]] | None" = None,
     ):
         self._apps = apps_api
         # `(ns_annotations, workload_annotations) -> bool`: True when the
@@ -174,6 +174,11 @@ class RolloutTrigger:
         # `fallback()` when it cannot resize). None = in-place resize off,
         # every opted-in workload is restarted as before.
         self._in_place_enabled = in_place_enabled
+        # `ro -> [(kind, name, annotations)]`. With in-place resize on, the
+        # resizer's listing of the same CR event, so both decide on the same
+        # workloads (a workload the resizer owns is never skipped here on the
+        # strength of a listing the resizer did not see). None = list here.
+        self._workload_lister = workload_lister
         # config.dryRun: log the restarts that would happen, perform none.
         self._dry_run = dry_run
         self._ns_cache = ns_cache
@@ -302,8 +307,9 @@ class RolloutTrigger:
             return
 
         try:
-            workloads = self._workloads_matching(ro)
-        except ApiException as exc:
+            workloads = (self._workload_lister(ro) if self._workload_lister is not None
+                         else self._workloads_matching(ro))
+        except Exception as exc:  # noqa: BLE001 — ApiException and transport errors alike
             _log.warning(
                 "[rollout] failed to list workloads in %s: %s — skipping rollout for %s",
                 ro.namespace, exc, ro.name,

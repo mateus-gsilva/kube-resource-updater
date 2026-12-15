@@ -145,8 +145,10 @@ CATALOG: tuple[Spec, ...] = (
     _c(PW + "inplace_fallback_total",
        "Workload resizes that could not be completed in place and fell back to autoRollout (or to a "
        "warning when it is not enabled), by reason.", ("reason",),
-       known=(("infeasible",), ("rejected",), ("qos_change",), ("restart_policy",),
-              ("request_exceeds_limit",), ("limits_only",), ("unsupported_change",))),
+       known=tuple((r,) for r in ("infeasible", "rejected", "unsupported_cluster", "qos_change",
+                                  "restart_policy", "request_exceeds_limit", "limit_increase",
+                                  "memory_limit_decrease", "unsupported_change", "pod_not_running",
+                                  "api_error", "stale_cache"))),
     _c(PW + "rollout_errors_total",
        "autoRollout failures by reason (restart_failed | status_read_errors).", ("reason",),
        known=(("restart_failed",), ("status_read_errors",))),

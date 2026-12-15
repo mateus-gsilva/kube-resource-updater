@@ -297,6 +297,26 @@ already required a plain (glob-free) `config.includeNamespaces` and
 {{- end -}}
 
 {{/*
+The pod webhook's namespaceSelector as the MutatingWebhookConfiguration renders
+it (same expressions, same order), as YAML. The in-place resizer receives it
+(with the objectSelector) in WEBHOOK_IN_PLACE_RESIZE_SCOPE so it only resizes
+pods admission would patch; a qa check compares it with the rendered MWC.
+*/}}
+{{- define "kube-resource-updater.webhook.podNamespaceSelector" -}}
+{{- $exprs := list (dict "key" "kubernetes.io/metadata.name" "operator" "NotIn" "values" (list .Release.Namespace)) -}}
+{{- with (include "kube-resource-updater.webhook.restrictedNamespaces" . | fromYamlArray) -}}
+{{- $exprs = append $exprs (dict "key" "kubernetes.io/metadata.name" "operator" "In" "values" .) -}}
+{{- end -}}
+{{- range .Values.webhook.namespaceSelector.matchExpressions -}}
+{{- $exprs = append $exprs . -}}
+{{- end -}}
+{{- range $k, $v := .Values.webhook.namespaceSelector.matchLabels -}}
+{{- $exprs = append $exprs (dict "key" $k "operator" "In" "values" (list (toString $v))) -}}
+{{- end -}}
+{{- dict "matchExpressions" $exprs | toYaml -}}
+{{- end -}}
+
+{{/*
 Webhook TLS mode: "self" (in-process cert reconciler, default) or
 "existingSecret" (operator-provided kubernetes.io/tls Secret + chart caBundle).
 */}}

@@ -391,6 +391,7 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `webhook.inPlaceResize.maxConcurrent` | Pods of one workload being resized at once (a pod counts until the kubelet reports the result or observeTimeoutSeconds pass) | `1` |
 | `webhook.inPlaceResize.podIntervalSeconds` | Minimum seconds between two pod resizes of the same workload | `2` |
 | `webhook.inPlaceResize.observeTimeoutSeconds` | Seconds to watch a resized pod's conditions (PodResizePending / PodResizeInProgress) before moving on | `120` |
+| `webhook.inPlaceResize.skipKubeVersionCheck` | Skip the render-time check that the target Kubernetes is 1.33+ (pods/resize). Only for `helm template` against a version Helm cannot see; the webhook still checks discovery at start. | `false` |
 | `webhook.status.enabled` | Write CR.status.appliedToPodCount + lastAppliedAt; controls the RBAC verb on resourceoverrides/status too. | `false` |
 | `webhook.status.flushIntervalSeconds` | Coalesce window for the status writer (seconds). | `30` |
 | `webhook.metrics.serviceMonitor.enabled` | Create a ServiceMonitor for /metrics | `false` |

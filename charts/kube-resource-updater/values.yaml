@@ -1155,12 +1155,15 @@ webhook:
   ## autoRollout is enabled for it) only for a change that cannot be applied in
   ## place: the kubelet reports the resize Infeasible, the apiserver rejects it,
   ## or a safety rule skips it (QoS class change, RestartContainer resizePolicy,
-  ## request above the limit, limits-only change, removed or non cpu/memory
-  ## resource). Deferred resizes are left to the kubelet, which retries.
+  ## request above the limit, a limit INCREASE with `limits: false`, removed or
+  ## non cpu/memory resource, a Pending pod). Deferred resizes are left to the
+  ## kubelet, which retries. Only pods the mutating webhook would admit are
+  ## touched (its namespaceSelector and objectSelector are passed along).
   ##
   ## Requests only by default: runtimes such as the JVM, .NET and Node size heap
-  ## and threads from the LIMIT at start and do not re-read it; a limit change
-  ## then applies at the next restart. The values are computed by the same code
+  ## and threads from the LIMIT at start and do not re-read it; a limit decrease
+  ## then applies at the next restart, a limit increase (OOM bump) restarts.
+  ## Needs Kubernetes 1.33+ (render fails otherwise, see skipKubeVersionCheck). The values are computed by the same code
   ## as admission, so a resized pod gets exactly what a new pod would.
   inPlaceResize:
     ## @param webhook.inPlaceResize.enabled Turn on the in-place resize machinery (CR watcher + pods get/list + pods/resize patch RBAC). Resizes nothing by itself: each workload must be opted in by the `kube-resource-updater.inPlaceResize` annotation (workload > Namespace) or by `defaultEnabled`. Needs Kubernetes 1.33+ (GA in 1.35).
@@ -1179,6 +1182,8 @@ webhook:
     podIntervalSeconds: 2
     ## @param webhook.inPlaceResize.observeTimeoutSeconds Seconds to watch a resized pod's conditions (PodResizePending / PodResizeInProgress) before moving on
     observeTimeoutSeconds: 120
+    ## @param webhook.inPlaceResize.skipKubeVersionCheck Skip the render-time check that the target Kubernetes is 1.33+ (pods/resize). Only for `helm template` against a version Helm cannot see; the webhook still checks discovery at start.
+    skipKubeVersionCheck: false
 
   ## Status writer — populates ResourceOverride.status.appliedToPodCount and
   ## .status.lastAppliedAt so `kubectl get ro -A` becomes a real adoption

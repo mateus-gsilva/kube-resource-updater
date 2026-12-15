@@ -284,6 +284,11 @@ With in-place resize the running pods of a workload get the new **requests** wit
 | `webhook.inPlaceResize.limits` | Also resize cpu/memory **limits** in place. | `false` |
 | `webhook.inPlaceResize.allowRestartContainer` | Resize a container even when its `resizePolicy` for a changed resource is `RestartContainer`. | `false` |
 | `webhook.inPlaceResize.debounceSeconds` / `maxConcurrent` / `podIntervalSeconds` / `observeTimeoutSeconds` | Pacing, per workload: wait this long after the last CR change, then resize at most `maxConcurrent` pods at once, at least `podIntervalSeconds` apart; a pod counts until the kubelet reports the result or `observeTimeoutSeconds` pass. | `30` / `1` / `2` / `120` |
+| `webhook.inPlaceResize.skipKubeVersionCheck` | Skip the render-time check that the target cluster is 1.33+. | `false` |
+
+**Requirements.** The `pods/resize` subresource exists from Kubernetes 1.33 (GA in 1.35). The chart refuses to render `inPlaceResize.enabled` against an older `.Capabilities.KubeVersion` (`helm template` without a cluster: pass `--kube-version`, or `skipKubeVersionCheck: true`). At start the webhook checks API discovery for `pods/resize`; when it is absent the resizer is not started (WARNING) and autoRollout works as without it. A `404` on a resize of a pod that still exists is reported once at WARNING and falls back (`unsupported_cluster`). On 1.33 and 1.34 a memory **limit** decrease with a `NotRequired` policy is rejected by the apiserver: with `limits: true` the webhook reads the server version at start and falls back (`memory_limit_decrease`) instead of sending it.
+
+**Scope.** Only pods admission would patch are resized: the namespace policy and the `kube-resource-updater.skip` annotation as at admission, plus the pod webhook's `namespaceSelector` (release namespace and `kube-system` excludes, `webhook.restrictToSelectedNamespaces`, `webhook.namespaceSelector`) and `webhook.objectSelector`, which the apiserver applies at admission and the webhook never sees. The chart renders both, exactly as in the MutatingWebhookConfiguration, into `WEBHOOK_IN_PLACE_RESIZE_SCOPE`, and the webhook evaluates them (full LabelSelector semantics) against the Namespace's labels and the pod's labels.
 
 **Precedence over auto-rollout.** A workload with in-place resize enabled is resized in place first and is **not** restarted on a CR change. The restart is only the fallback, and only when `autoRollout` is enabled for that workload too (its own opt-in still applies). Fallback reasons (`resource_updater_webhook_inplace_fallback_total{reason}`):
 
@@ -294,17 +299,24 @@ With in-place resize the running pods of a workload get the new **requests** wit
 | `qos_change` | The new resources would change the pod's QoS class (Guaranteed / Burstable / BestEffort), which a resize cannot do. With limits off, any request change of a Guaranteed pod lands here. |
 | `restart_policy` | A changed resource has `resizePolicy: RestartContainer` and `allowRestartContainer` is off. |
 | `request_exceeds_limit` | The new request is above the limit that stays (limits off). |
-| `limits_only` | Only the limits differ and `limits` is off: nothing can be applied in place. |
-| `unsupported_change` | A request or limit is removed, or a resource other than cpu/memory changes. |
+| `limit_increase` | A limit goes **up** (or is removed) and `limits` is off. An OOM or throttle bump raises the limit; a container restart reuses the pod spec, so only a pod restart delivers it. The requests are still resized in place first. |
+| `memory_limit_decrease` | `limits: true`, a memory limit goes down with a `NotRequired` policy, and the server is older than 1.35. |
+| `unsupported_change` | A request is removed, a limit is removed with `limits: true`, or a resource other than cpu/memory changes. |
+| `unsupported_cluster` | The apiserver answers `404` for `pods/resize` on a pod that exists. |
+| `pod_not_running` | A pod admitted before the change is `Pending`: nothing can be resized until it runs. |
+| `api_error` | Listing the workload's pods, or reading its ResourceOverrides, failed 5 times (retried with backoff 5s, 10s, 20s, 40s). |
+| `stale_cache` | This replica's CR cache stayed behind the apiserver for 30 checks. |
+
+A limit **decrease** with `limits` off is held: the pod keeps its higher limit until its next restart (INFO log), with no restart. A pod one rule leaves partly unresized falls back as a whole (one restart of the workload), but its other changes are still applied in place first.
 
 A `Deferred` resize (the node has no room now) is not a fallback: the kubelet retries it. With `autoRollout` off, or not enabled for the workload, a fallback is a WARNING and the metric only; those pods keep their old values until their next restart. When the fallback restarts the workload, all its pods are replaced, including the ones already resized.
 
-**Safety rules.** The target of each pod is computed by `build_patches`, the very code the admission path uses, from the CRs the cache holds at that moment, so a resized pod gets exactly what a pod admitted now would get. Then, per container:
+**Safety rules.** The target of each pod is computed by `build_patches`, the very code the admission path uses, from the CRs the cache holds at that moment, so a resized pod gets exactly what a pod admitted now would get. Then, per container (a container a rule skips keeps its values; the pod's other containers are still resized):
 
-- only cpu and memory **requests** change by default. JVM, .NET and Node runtimes size heap and thread pools from the **limit** at start and never re-read it, so a new limit would be invisible to them (and a lower memory limit could OOM a heap sized for the old one). A limit change that is not applied in place waits for the next natural restart (INFO log). `webhook.inPlaceResize.limits: true` changes limits too;
-- the QoS class never changes and no request ends up above its limit;
+- only cpu and memory **requests** change by default. JVM, .NET and Node runtimes size heap and thread pools from the **limit** at start and never re-read it, so a new limit would be invisible to them (and a lower memory limit could OOM a heap sized for the old one). A limit decrease waits for the next natural restart; a limit increase falls back to the restart (`limit_increase`, above). `webhook.inPlaceResize.limits: true` changes limits too;
+- the QoS class never changes (checked on the whole pod after the changes, ignoring zero quantities and following pod-level `spec.resources` when set) and no request ends up above its limit;
 - a container whose `resizePolicy` would restart it is left alone unless `allowRestartContainer`;
-- init containers, terminating pods, pods not `Running` and pods annotated `kube-resource-updater.skip: "true"` are left alone; pods that already carry the target (admitted after the change) need no patch.
+- init containers, terminating pods and pods annotated `kube-resource-updater.skip: "true"` are left alone; a `Pending` pod with old values falls back (`pod_not_running`); pods that already carry the target (admitted after the change) need no patch.
 
 The patch is a strategic-merge `PATCH` on `pods/<name>/resize` carrying only the changed values. Each resize is logged:
 
@@ -312,7 +324,7 @@ The patch is a strategic-merge `PATCH` on `pods/<name>/resize` carrying only the
 [resize] acme/api-7c9f-x2x8 app: cpu 90m->63m, memory 608Mi->443Mi
 ```
 
-After the patch the webhook reads the pod's conditions until the result is known: `PodResizeInProgress` is fine, `PodResizePending` with `Infeasible` is a WARNING and a fallback, `Deferred` is left to the kubelet, and the pod counts as `applied` once `status.containerStatuses[].resources` matches the spec. Results are counted in `resource_updater_webhook_inplace_resized_total{result}` (`applied`, `in_progress`, `deferred`, `infeasible`, `deduplicated`, `skipped`, `error`).
+After the patch the webhook reads the pod's conditions until the result is known: `PodResizeInProgress` is fine, `PodResizePending` with `Infeasible` is a WARNING and a fallback, `Deferred` is left to the kubelet, and the pod counts as `applied` once `status.containerStatuses[].resources` matches the spec (within 2m cpu and 4Ki memory, for cgroup rounding). A pod whose resize is already pending or in progress (spec ahead of status, or a resize condition set, e.g. resized by another replica) counts against `maxConcurrent` too, and a pod found `Infeasible` from an earlier resize still falls back. Replicas walk the pods in the same order and collide on the same pod, so the budget holds across replicas except for the moment two replicas each start one pod (at most `maxConcurrent` per replica). Results are counted in `resource_updater_webhook_inplace_resized_total{result}` (`applied`, `in_progress`, `deferred`, `infeasible`, `deduplicated`, `skipped`, `error`).
 
 **Replicas and seed.** Every webhook replica sees the same CR change. Each resize `PATCH` carries the `resourceVersion` the replica just read, so two replicas racing on one pod produce one resize: the other gets `409 Conflict`, re-reads, finds the pod already at the target and counts `deduplicated`. A replica whose CR cache lags the apiserver could resize pods back to an older value, so before resizing a workload each contributing CR is read from the apiserver and the resize waits while the cache holds an older generation. A `rolled-for`-style marker is not used for pods: `pods/resize` only changes container resources and ignores metadata, and writing an annotation would need `patch` on `pods`, which also allows changing a pod's image. As with auto-rollout, the CR list at webhook start (and after every reconnect) only seeds the last-known state: it never resizes anything.
 

@@ -22613,8 +22613,12 @@ def section_in_place_resize() -> None:
            _res(_smp_resize(pod, body))["requests"], _res(admitted)["requests"])
     ro_lim_only = _ro(req={"cpu": "90m", "memory": "608Mi"}, lim={"cpu": "2", "memory": "1Gi"})
     p_lo = R.plan_resize(pod, [ro_lim_only])
-    _check("[limits] a limits-only change with limits off → nothing patched, fallback limits_only",
-           (p_lo.changes, p_lo.fallback_reason), ({}, "limits_only"))
+    _check("[limits] a limits-only INCREASE with limits off → nothing patched in place, fallback "
+           "limit_increase (the restart delivers it)",
+           (p_lo.changes, p_lo.fallback_reason), ({}, "limit_increase"))
+    p_ld = R.plan_resize(pod, [_ro(req={"cpu": "90m", "memory": "608Mi"}, lim={"cpu": "500m", "memory": "1Gi"})])
+    _check("[limits] a limits-only DECREASE with limits off → held, no patch, no fallback",
+           (p_ld.changes, p_ld.fallback_reason, p_ld.held_limits), ({}, None, ["app"]))
 
     # ── 3. QoS ─────────────────────────────────────────────────────────────
     gpod = _pod(req={"cpu": "500m", "memory": "512Mi"}, lim={"cpu": "500m", "memory": "512Mi"})
@@ -22642,7 +22646,7 @@ def section_in_place_resize() -> None:
     # ── 4. request > limit, removal, restart policy ────────────────────────
     p_x = R.plan_resize(pod, [_ro(req={"cpu": "2", "memory": "608Mi"}, lim={"cpu": "3", "memory": "1Gi"})])
     _check("[limit-guard] new request above the limit that stays → skipped request_exceeds_limit",
-           (p_x.changes, p_x.fallback_reason), ({}, "request_exceeds_limit"))
+           (p_x.changes, ("app", "request_exceeds_limit") in p_x.fallbacks), ({}, True))
     p_rm = R.plan_resize(pod, [_ro(req={"cpu": "50m"}, lim={"cpu": "1", "memory": "1Gi"})])
     _check("[removal] a request the CR drops cannot be removed in place → unsupported_change",
            p_rm.fallback_reason, "unsupported_change")
@@ -22864,7 +22868,7 @@ def section_in_place_resize() -> None:
     for r in (r1, r2):
         r.seed([old])
         r.handle_event("MODIFIED", new, old)
-        r._start(("acme", "Deployment", "api"), r._jobs[("acme", "Deployment", "api")])  # lists, no read
+        r._start(("acme", "Deployment", "api"), r._jobs[("acme", "Deployment", "api")], t0)  # lists, no read
     errs: list = []
 
     def _go(r):
@@ -22949,11 +22953,7 @@ def section_in_place_resize() -> None:
                                        "WEBHOOK_IN_PLACE_RESIZE_MAX_CONCURRENT": "x"}),
            {"enabled": True, "default_enabled": False, "limits": True, "allow_restart_container": False,
             "debounce_seconds": 30, "max_concurrent": 1, "pod_interval_seconds": 2,
-            "observe_timeout_seconds": 120})
-    from src import webhook_server as _ws
-    src_run = __import__("inspect").getsource(_ws.run)
-    _check("[disabled] run(): the resizer is only built when in_place_resize['enabled']",
-           'if in_place.get("enabled"):' in src_run and "if resizer is not None:" in src_run, True)
+            "observe_timeout_seconds": 120, "scope": None})
     from src.overrides import KNOWN_KEYS, parse_annotations
     _check("[annotation] inPlaceResize is a known key and parses as a bool",
            ("inPlaceResize" in KNOWN_KEYS,
@@ -22966,6 +22966,283 @@ def section_in_place_resize() -> None:
            "enabled for this workload (namespace annotation" in in_place_line(
                _NS(in_place_resize_enabled=True, in_place_resize_default_enabled=False), "Deployment",
                {"kube-resource-updater.inPlaceResize": "true"}, {}), True)
+    # ══ review fixes (each check proven red on 19a85ec before its fix) ══════
+    import datetime as _dt
+
+    def _safe(label, fn, expected):
+        try:
+            got = fn()
+        except Exception as exc:  # noqa: BLE001 — an API the fix adds is missing: red
+            got = f"raised {type(exc).__name__}: {exc}"
+        _check(label, got, expected)
+
+    def _run_job(rz, crs_old, crs_new, max_ticks=60):
+        rz.seed([crs_old])
+        rz.handle_event("MODIFIED", crs_new, crs_old)
+        rz.drain(max_ticks)
+
+    def _ns_cache(labels=None, enabled=True):
+        n = _MM()
+        n.is_enabled.return_value = enabled
+        n.annotations.return_value = {}
+        n.labels.return_value = dict(labels or {})
+        return n
+
+    # R1 — admission scope: namespaceSelector / objectSelector the MWC applies
+    def _scoped(scope, ns_labels, pod_labels_extra=None):
+        p = _pod("api-abc-1", p_req, p_lim)
+        p["metadata"]["labels"].update(pod_labels_extra or {})
+        core = FakeCore([p])
+        rz = R.InPlaceResizer(core, _apps(), _ns_cache(ns_labels),
+                              lambda ns, labels: [r for r in [new] if r.matches(labels)], True,
+                              debounce_seconds=1, pod_interval_seconds=0, admission_scope=scope)
+        _run_job(rz, old, new)
+        return len(core.patches)
+    ns_sel = {"matchExpressions": [
+        {"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": ["kru-system"]},
+        {"key": "kubernetes.io/metadata.name", "operator": "In", "values": ["globex"]}]}
+    _safe("[scope] restrictToSelectedNamespaces In [globex] → a pod in acme is NOT resized",
+          lambda: _scoped({"namespaceSelector": ns_sel, "objectSelector": {}},
+                          {"kubernetes.io/metadata.name": "acme"}), 0)
+    _safe("[scope] user namespaceSelector label not on the Namespace → not resized",
+          lambda: _scoped({"namespaceSelector": {"matchExpressions": [
+              {"key": "team", "operator": "In", "values": ["web"]}]}, "objectSelector": {}},
+              {"kubernetes.io/metadata.name": "acme"}), 0)
+    _safe("[scope] objectSelector the pod does not satisfy → not resized",
+          lambda: _scoped({"namespaceSelector": {}, "objectSelector": {"matchLabels": {"tier": "web"}}},
+                          {"kubernetes.io/metadata.name": "acme"}), 0)
+    _safe("[scope] namespace and pod inside the scope → resized",
+          lambda: _scoped({"namespaceSelector": {"matchExpressions": [
+              {"key": "team", "operator": "Exists"}]}, "objectSelector": {"matchExpressions": [
+                  {"key": "tier", "operator": "NotIn", "values": ["batch"]}]}},
+              {"kubernetes.io/metadata.name": "acme", "team": "a"}), 1)
+    _safe("[scope] the name label is implied when a cached Namespace lacks it (apiserver sets it)",
+          lambda: _scoped({"namespaceSelector": {"matchExpressions": [
+              {"key": "kubernetes.io/metadata.name", "operator": "In", "values": ["acme"]}]},
+              "objectSelector": {}}, {}), 1)
+    _safe("[scope] NamespaceCache keeps Namespace labels for the selector",
+          lambda: (lambda nc: (nc._apply_event({"type": "ADDED", "object": _NS(metadata=_NS(
+              name="acme", annotations={}, labels={"team": "a"}, resource_version="1"))}),
+              nc.labels("acme"))[1])(__import__("src.webhook_cache", fromlist=["x"]).NamespaceCache(_MM())),
+          {"team": "a"})
+
+    # R2 — a held limit INCREASE is a fallback; a decrease stays held
+    up = _ro(req={"cpu": "63m", "memory": "443Mi"}, lim={"cpu": "1", "memory": "2Gi"})
+    p_up = R.plan_resize(pod, [up])
+    _check("[limits] held limit INCREASE (OOM bump) → requests resized AND fallback limit_increase",
+           (sorted(p_up.changes), p_up.fallback_reason), (["app"], "limit_increase"))
+    _check("[limits] held limit DECREASE stays held, no fallback (unchanged)",
+           (sorted(plan.changes), plan.fallback_reason), (["app"], None))
+    rt = _rollout(wl_ann)
+    core = FakeCore([_pod("api-abc-1", p_req, p_lim)])
+    rz = _resizer(core, [up], apps=_apps(wl_ann), rollout=rt)
+    rz.seed([old])
+    rz.handle_event("MODIFIED", up, old)
+    rz._observe_timeout = _dt.timedelta(seconds=1)
+    rz.drain()
+    _check("[limits] trigger: requests patched in place, restart scheduled to deliver the new limit",
+           (len(core.patches), sorted(rt._pending)), (1, [("acme", "Deployment", "api")]))
+    clr = _ro(req={"cpu": "63m", "memory": "443Mi"}, lim={})
+    _check("[limits] CR clears the limits (limits_set, {}) with limits off → limit_increase fallback",
+           R.plan_resize(pod, [clr]).fallback_reason, "limit_increase")
+
+    # parity — CR clears limits / container without resources
+    adm_clr = _json_patch(pod, patches_to_jsonpatch(build_patches(pod, [clr])))
+    p_clr = R.plan_resize(pod, [clr], allow_limits=True)
+    _check("[parity] CR clears limits, limits on: limits cannot be removed in place → unsupported_change",
+           (p_clr.fallback_reason, "limits" in _res(adm_clr)), ("unsupported_change", False))
+    _check("[parity] ...the requests patched equal admission's",
+           _res(_smp_resize(pod, p_clr.body()))["requests"], _res(adm_clr)["requests"])
+    nores = _pod("api-abc-1")
+    adm_nr = _json_patch(nores, patches_to_jsonpatch(build_patches(nores, [ro])))
+    p_nr = R.plan_resize(nores, [ro], allow_limits=True)
+    _check("[parity] container with no resources (pod Burstable via sidecar), limits on → == admission",
+           _res(_smp_resize(nores, p_nr.body())), _res(adm_nr))
+
+    # R3 — 404 on pods/resize while the pod exists; discovery; chart version gate
+    metrics_mock.reset_mock()
+    rt = _rollout(wl_ann)
+    core = FakeCore([_pod("api-abc-1", p_req, p_lim)])
+    core.patch_namespaced_pod_resize = lambda *a, **k: (_ for _ in ()).throw(ApiException(status=404))
+    rz = _resizer(core, [new], apps=_apps(wl_ann), rollout=rt)
+    with patch.object(R._log, "warning") as warn:
+        _run_job(rz, old, new)
+    _check("[404] resize 404 with the pod present → fallback unsupported_cluster + restart + WARNING",
+           (_metric("resource_updater_webhook_inplace_fallback_total", reason="unsupported_cluster"),
+            sorted(rt._pending), any("pods/resize" in (c.args[0] % c.args[1:]) for c in warn.call_args_list)),
+           (1, [("acme", "Deployment", "api")], True))
+    from src import webhook_server as _ws
+    with_res = _NS(resources=[_NS(name="pods"), _NS(name="pods/resize")])
+    without = _NS(resources=[_NS(name="pods"), _NS(name="pods/status")])
+    _safe("[404] discovery: pods/resize served → supported",
+          lambda: _ws._resize_supported(_MM(**{"get_api_resources.return_value": with_res})), True)
+    _safe("[404] discovery: pods/resize absent → not supported",
+          lambda: _ws._resize_supported(_MM(**{"get_api_resources.return_value": without})), False)
+
+    # behavioural wiring (replaces the old source-grep check)
+    def _wire(in_place, supported=True):
+        with patch("src.webhook_server.client") as kc, \
+                patch("src.webhook_server.RolloutTrigger.start"), \
+                patch("src.webhook_resize.InPlaceResizer.start"):
+            kc.CoreV1Api.return_value.get_api_resources.return_value = with_res if supported else without
+            kc.VersionApi.return_value.get_code.return_value = _NS(major="1", minor="36")
+            return _ws._build_triggers(ns_cache, _MM(), auto_rollout={"enabled": True},
+                                       in_place_resize=in_place, dry_run=False)
+    _safe("[wiring] in-place disabled → no resizer, rollout without the in-place predicate (today's path)",
+          lambda: (lambda t: (t.resizer, t.rollout._in_place_enabled, t.event_callback
+                              == t.rollout.handle_event))(_wire({"enabled": False})), (None, None, True))
+    _safe("[wiring] in-place enabled → resizer built, rollout defers to it, fallback wired",
+          lambda: (lambda t: (t.resizer is not None, t.rollout._in_place_enabled == t.resizer.enabled_for,
+                              t.resizer._rollout is t.rollout))(_wire({"enabled": True})), (True, True, True))
+    _safe("[wiring] enabled but the cluster has no pods/resize → resizer disabled at start",
+          lambda: _wire({"enabled": True}, supported=False).resizer, None)
+
+    # R4 — finish vs schedule race
+    core = FakeCore([_pod("api-abc-1", p_req, p_lim)])
+    rz = _resizer(core, [new])
+    rz.seed([old])
+    rz.handle_event("MODIFIED", new, old)
+    key = ("acme", "Deployment", "api")
+    job = rz._jobs[key]
+    job.queue = []                                   # tick: walk done, nothing in flight
+    newer = _ro(req={"cpu": "50m", "memory": "443Mi"}, lim={"cpu": "1", "memory": "1Gi"}, gen=3)
+    rz._schedule("acme", "Deployment", "api", {}, {"app": "api"}, newer)   # watch thread, mid-finish
+    rz._finish(key, job)
+    _check("[race] a change scheduled while the walk finished is kept (job still pending)",
+           key in rz._jobs and rz._jobs[key].markers.get("api") == ("uid-a", 3), True)
+
+    # R5 — transient errors: retry with backoff, then fallback
+    core = FakeCore([_pod("api-abc-1", p_req, p_lim)])
+    real_list = core.list_namespaced_pod
+    fails = {"n": 2}
+
+    def _flaky(*a, **k):
+        if fails["n"]:
+            fails["n"] -= 1
+            raise ApiException(status=500)
+        return real_list(*a, **k)
+    core.list_namespaced_pod = _flaky
+    rz = _resizer(core, [new])
+    _run_job(rz, old, new, max_ticks=200)
+    _check("[transient] pod list fails twice then works → retried, pod resized", len(core.patches), 1)
+    metrics_mock.reset_mock()
+    rt = _rollout(wl_ann)
+    core = FakeCore([_pod("api-abc-1", p_req, p_lim)])
+    core.list_namespaced_pod = lambda *a, **k: (_ for _ in ()).throw(ApiException(status=500))
+    rz = _resizer(core, [new], apps=_apps(wl_ann), rollout=rt)
+    _run_job(rz, old, new, max_ticks=400)
+    _check("[transient] pod list keeps failing → gives up with fallback api_error, restart scheduled",
+           (_metric("resource_updater_webhook_inplace_fallback_total", reason="api_error"), sorted(rt._pending)),
+           (1, [("acme", "Deployment", "api")]))
+    custom = _MM()
+    custom.get_namespaced_custom_object.side_effect = ApiException(status=500)
+    rz = _resizer(FakeCore([_pod("api-abc-1", p_req, p_lim)]), [new], cr_get=lambda ns, n: new,
+                  custom_api=custom)
+    rz.seed([old])
+    rz.handle_event("MODIFIED", new, old)
+    rz.tick(t0)
+    _safe("[transient] a CR read error is not counted as cache lag",
+          lambda: (rz._jobs[key].stale_defers, rz._jobs[key].errors), (0, 1))
+    rz._jobs[key].stale_defers = 7
+    rz.handle_event("MODIFIED", newer, new)
+    _check("[transient] a new CR change resets the lag counter", rz._jobs[key].stale_defers, 0)
+
+    # R6 — a pod another replica is resizing counts toward maxConcurrent
+    busy = _pod("api-abc-0", {"cpu": "63m", "memory": "443Mi"}, p_lim)
+    busy["status"]["containerStatuses"] = [{"name": "app", "resources": {"requests": p_req, "limits": p_lim}}]
+    busy["status"]["conditions"] = [{"type": "PodResizeInProgress", "status": "True"}]
+    core = FakeCore([busy, _pod("api-abc-1", p_req, p_lim)])
+    rz = _resizer(core, [new], max_concurrent=1)
+    rz.seed([old])
+    rz.handle_event("MODIFIED", new, old)
+    rz.tick(t0)
+    _check("[budget] a pod already resizing (other replica) holds the slot: no second patch this tick",
+           (len(core.patches), rz.stats()[1]), (0, 1))
+
+    # R7 — a Pending pod admitted before the change
+    metrics_mock.reset_mock()
+    rt = _rollout(wl_ann)
+    core = FakeCore([_pod("api-abc-1", p_req, p_lim, phase="Pending")])
+    rz = _resizer(core, [new], apps=_apps(wl_ann), rollout=rt)
+    _run_job(rz, old, new)
+    _check("[pending] Pending pod with old values → fallback pod_not_running, restart scheduled",
+           (_metric("resource_updater_webhook_inplace_fallback_total", reason="pod_not_running"),
+            sorted(rt._pending)), (1, [("acme", "Deployment", "api")]))
+
+    # R8 — one unresizable container no longer blocks the others
+    two = _pod("api-abc-1", p_req, p_lim, policy={"memory": "RestartContainer"})
+    two["spec"]["containers"][1]["resources"] = {"requests": {"cpu": "10m", "memory": "16Mi"}}
+    side = ResourceOverride(
+        namespace="acme", name="api", selector_match_labels={"app": "api"},
+        containers=(ContainerOverride(name="app", requests={"cpu": "90m", "memory": "500Mi"},
+                                      limits={"cpu": "1", "memory": "1Gi"}),
+                    ContainerOverride(name="sidecar", requests={"cpu": "20m", "memory": "16Mi"},
+                                      limits={})), uid="uid-a", generation=2)
+    p_two = R.plan_resize(two, [side])
+    _check("[subset] app skipped (RestartContainer), sidecar still planned, fallback restart_policy",
+           (sorted(p_two.changes), p_two.fallback_reason), (["sidecar"], "restart_policy"))
+    core = FakeCore([two])
+    rz = _resizer(core, [side])
+    _run_job(rz, old, side)
+    _check("[subset] trigger patches the safe container", [b["spec"]["containers"][0]["name"]
+                                                          for _, b in core.patches], ["sidecar"])
+
+    # R9 — memory limit decrease needs 1.35+ with NotRequired
+    dec = _ro(req={"cpu": "63m", "memory": "443Mi"}, lim={"cpu": "1", "memory": "900Mi"})
+    _safe("[1.34] limits on, memory limit decrease on a pre-1.35 server → skipped memory_limit_decrease",
+          lambda: R.plan_resize(pod, [dec], allow_limits=True,
+                                allow_memory_limit_decrease=False).fallback_reason, "memory_limit_decrease")
+    _safe("[1.35+] ...allowed from 1.35",
+          lambda: sorted(R.plan_resize(pod, [dec], allow_limits=True,
+                                       allow_memory_limit_decrease=True).changes), ["app"])
+
+    # nits
+    rz = _resizer(FakeCore([_pod("api-abc-1", p_req, p_lim)]), [new])
+    rz.seed([old])
+    rz.handle_event("MODIFIED", new, old)
+    rz._ns_cache = _ns_cache(enabled=False)
+    rz.tick(t0)
+    _check("[nit] namespace deselected during the debounce → job dropped at start, nothing listed",
+           (rz.stats(), rz._core.lists), ((0, 0), 0))
+    _check("[nit] qos: a zero request counts as unset",
+           R.qos_class([{"name": "a", "resources": {"requests": {"cpu": "0"}}}]), "BestEffort")
+    _safe("[nit] qos: pod-level spec.resources decide when set",
+          lambda: R.qos_class([{"name": "a", "resources": {"requests": {"cpu": "10m"}}}],
+                              pod_resources={"requests": {"cpu": "1", "memory": "1Gi"},
+                                             "limits": {"cpu": "1", "memory": "1Gi"}}), "Guaranteed")
+    inf = _pod("api-abc-1", {"cpu": "63m", "memory": "443Mi"}, p_lim)
+    inf["status"]["conditions"] = [{"type": "PodResizePending", "status": "True", "reason": "Infeasible"}]
+    rt = _rollout(wl_ann)
+    rz = _resizer(FakeCore([inf]), [new], apps=_apps(wl_ann), rollout=rt)
+    _run_job(rz, old, new)
+    _check("[nit] re-walk: a pod already at the target but Infeasible still falls back",
+           sorted(rt._pending), [("acme", "Deployment", "api")])
+    apps_shared = _apps(wl_ann)
+    rz = _resizer(FakeCore([_pod("api-abc-1", p_req, p_lim)]), [new], apps=apps_shared)
+    rt = RolloutTrigger(apps_api=apps_shared, ns_cache=ns_cache, helm_default_enabled=False,
+                        debounce_seconds=1, max_concurrent=0, in_place_enabled=rz.enabled_for,
+                        workload_lister=rz.workloads_for) if "workload_lister" in \
+        __import__("inspect").signature(RolloutTrigger).parameters else None
+    if rt is None:
+        _check("[nit] one workload listing per CR event shared by resizer and rollout", "no lister", "shared")
+    else:
+        for t in (rz, rt):
+            t.seed([old])
+        rz.handle_event("MODIFIED", new, old)
+        rt.handle_event("MODIFIED", new, old)
+        _check("[nit] one workload listing per CR event shared by resizer and rollout",
+               apps_shared.list_namespaced_deployment.call_count, 1)
+    boom = _MM()
+    boom.list_namespaced_deployment.side_effect = RuntimeError("connection reset")
+    rz = _resizer(FakeCore([]), [new], apps=boom)
+    rz.seed([old])
+    _safe("[nit] a non-ApiException listing error does not escape handle_event",
+          lambda: rz.handle_event("MODIFIED", new, old), None)
+    _check("[nit] _actuated tolerates cgroup rounding (status cpu 2m for spec 1m)",
+           R._actuated({"spec": {"containers": [{"name": "a", "resources": {"requests": {"cpu": "1m"}}}]},
+                        "status": {"containerStatuses": [{"name": "a", "resources": {"requests": {"cpu": "2m"}}}]}},
+                       ["a"]), True)
+
     _mp.stop()
 
     # ── 15. chart RBAC only when enabled ───────────────────────────────────
@@ -22979,9 +23256,9 @@ def section_in_place_resize() -> None:
     base = ("config.crWriteback.repoUrl=https://example/repo.git,config.crWriteback.path=o,"
             "config.prometheusUrl=http://qa-prom:9090,gitlab.token=qa,webhook.enabled=true,")
 
-    def _render(extra, show="templates/webhook/rbac.yaml"):
+    def _render(extra, show="templates/webhook/rbac.yaml", args=()):
         r = subprocess.run([helm, "template", "kru", chart_dir, "--set", base + extra,
-                            "--show-only", show], capture_output=True, text=True)
+                            "--show-only", show, *args], capture_output=True, text=True)
         return r.stdout if r.returncode == 0 else "__ERR__" + r.stderr
 
     off = _render("webhook.inPlaceResize.enabled=false")
@@ -23005,6 +23282,46 @@ def section_in_place_resize() -> None:
             'name: WEBHOOK_IN_PLACE_RESIZE_LIMITS\n              value: "true"' in dep_on), (False, True))
     _check("[chart] defaultEnabled without the machinery fails the render",
            _render("webhook.inPlaceResize.defaultEnabled=true").startswith("__ERR__"), True)
+
+    # R1 — the scope the webhook evaluates is the one the MWC renders
+    import json as _json
+    import yaml as _yaml
+    scoped = ("webhook.inPlaceResize.enabled=true,webhook.restrictToSelectedNamespaces=true,"
+              "config.defaultEnabled=false,config.includeNamespaces={acme,globex},"
+              "webhook.namespaceSelector.matchLabels.team=web,webhook.objectSelector.matchLabels.tier=api")
+    dep = _render(scoped, "templates/webhook/deployment.yaml")
+    mwc = _render(scoped, "templates/webhook/mutatingwebhookconfiguration.yaml")
+
+    def _scope_env(text):
+        try:
+            d = _yaml.safe_load(text)
+            env = d["spec"]["template"]["spec"]["containers"][0]["env"]
+            return _json.loads(next(e["value"] for e in env if e["name"] == "WEBHOOK_IN_PLACE_RESIZE_SCOPE"))
+        except Exception as exc:  # noqa: BLE001
+            return f"no scope env ({type(exc).__name__})"
+    try:
+        pod_entry = next(w for w in _yaml.safe_load(mwc)["webhooks"] if w["name"].startswith("pods."))
+        want_scope = {"namespaceSelector": pod_entry.get("namespaceSelector") or {},
+                      "objectSelector": pod_entry.get("objectSelector") or {}}
+    except Exception as exc:  # noqa: BLE001
+        want_scope = f"mwc render failed ({exc})"
+    _check("[chart] scope env == the pod webhook's namespaceSelector + objectSelector in the MWC",
+           _scope_env(dep), want_scope)
+
+    # R3 — chart refuses clusters without pods/resize (< 1.33), overridable
+    _check("[chart] --kube-version 1.32 with inPlaceResize → render fails",
+           _render("webhook.inPlaceResize.enabled=true", args=("--kube-version", "1.32.0")).startswith("__ERR__"),
+           True)
+    _check("[chart] ...unless webhook.inPlaceResize.skipKubeVersionCheck=true",
+           _render("webhook.inPlaceResize.enabled=true,webhook.inPlaceResize.skipKubeVersionCheck=true",
+                   args=("--kube-version", "1.32.0")).startswith("__ERR__"), False)
+    _check("[chart] --kube-version 1.36 renders",
+           _render("webhook.inPlaceResize.enabled=true", args=("--kube-version", "1.36.0")).startswith("__ERR__"),
+           False)
+    _check("[chart] podIntervalSeconds unset → not silently 0 (the webhook falls back to its default 2)",
+           'name: WEBHOOK_IN_PLACE_RESIZE_POD_INTERVAL_SECONDS\n              value: "0"' in
+           _render("webhook.inPlaceResize.enabled=true,webhook.inPlaceResize.podIntervalSeconds=null",
+                   "templates/webhook/deployment.yaml"), False)
 
 
 def main() -> int:

@@ -197,9 +197,14 @@ spec:
             - name: WEBHOOK_IN_PLACE_RESIZE_MAX_CONCURRENT
               value: {{ .Values.webhook.inPlaceResize.maxConcurrent | default 1 | quote }}
             - name: WEBHOOK_IN_PLACE_RESIZE_POD_INTERVAL_SECONDS
-              value: {{ .Values.webhook.inPlaceResize.podIntervalSeconds | default 0 | quote }}
+              value: {{ .Values.webhook.inPlaceResize.podIntervalSeconds | quote }}
             - name: WEBHOOK_IN_PLACE_RESIZE_OBSERVE_TIMEOUT_SECONDS
               value: {{ .Values.webhook.inPlaceResize.observeTimeoutSeconds | default 120 | quote }}
+            # The pod webhook's admission scope (namespaceSelector + objectSelector of
+            # the MutatingWebhookConfiguration): pods admission would never patch are
+            # never resized either.
+            - name: WEBHOOK_IN_PLACE_RESIZE_SCOPE
+              value: {{ dict "namespaceSelector" (include "kube-resource-updater.webhook.podNamespaceSelector" . | fromYaml) "objectSelector" (.Values.webhook.objectSelector | default dict) | toJson | quote }}
             {{- end }}
             # Validating webhook config name so the cert reconciler can
             # patch the VWC's caBundle on first start + on drift. Empty

@@ -15,9 +15,12 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
   `kube-resource-updater.inPlaceResize` annotation (workload > Namespace > `defaultEnabled`), like
   autoRollout. Requests only unless `webhook.inPlaceResize.limits`; the target is computed by the
   admission code itself; the QoS class never changes; containers with a `RestartContainer` resize
-  policy are skipped unless `allowRestartContainer`. A workload opted in here is not restarted on a
-  CR change: it falls back to the autoRollout restart (when enabled for it) only for pods the kubelet
-  reports `Infeasible` or a change that cannot be applied in place. Paced per workload
+  policy are skipped unless `allowRestartContainer`. Only pods the mutating webhook would admit are
+  resized (its namespaceSelector and objectSelector are passed to it). A workload opted in here is
+  not restarted on a CR change: it falls back to the autoRollout restart (when enabled for it) only
+  for pods the kubelet reports `Infeasible`, a limit increase held back by `limits: false` (an OOM
+  bump must still reach the pod), or a change that cannot be applied in place. Needs Kubernetes
+  1.33+: the chart checks the version and the webhook checks for `pods/resize` at start. Paced per workload
   (`maxConcurrent`, `podIntervalSeconds`, debounce), one resize per pod across webhook replicas
   (`resourceVersion`-guarded PATCH), never on webhook start. RBAC (`pods` get/list, `pods/resize`
   patch) is rendered only when enabled. New metrics `resource_updater_webhook_inplace_resized_total`,
