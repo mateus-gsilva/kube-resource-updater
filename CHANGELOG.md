@@ -4,7 +4,7 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
-## Unreleased
+## 0.4.3 — CR selector from labels the pods carry (2026-12-15)
 
 ### Fixed
 
