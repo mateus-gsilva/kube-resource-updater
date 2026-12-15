@@ -659,8 +659,28 @@ def query_mem_request_bytes(
 _load_cache: dict[tuple, int | None] = {}
 
 
+# Pod-name shape per workload kind, after `<name>-`. The load query SUMS across pods, so a bare
+# `<name>-.*` prefix would add the pods of another workload sharing the prefix (`api` vs
+# `api-worker`, a CronJob `api-backup`) whenever the container names match. PromQL regexes are
+# fully anchored.
+_POD_SUFFIX_BY_KIND = {
+    "Deployment": "[a-z0-9]+-[a-z0-9]{5}",       # <rs pod-template-hash>-<5>
+    "Rollout": "[a-z0-9]+-[a-z0-9]{5}",          # Argo Rollouts: same shape as a Deployment
+    "StatefulSet": "[0-9]+",                     # <ordinal>
+    "DaemonSet": "[a-z0-9]{5}",                  # <5>
+    "CronJob": "[0-9]+-[a-z0-9]{5}",             # <job schedule stamp>-<5>
+    "Job": "[a-z0-9]{5}",                        # <5>
+}
+
+
+def workload_pod_regex(target_name: str, kind: str | None) -> str:
+    """RE2 regex (before the label-string escape) matching the pod names of one workload:
+    `<name>-` plus the suffix its controller generates, or any suffix for an unknown kind."""
+    return re.escape(target_name) + "-" + _POD_SUFFIX_BY_KIND.get(kind or "", ".*")
+
+
 def workload_load_query(namespace: str, container: str, target_name: str | None, resource: str,
-                        percentile: float, window: str) -> str:
+                        percentile: float, window: str, kind: str | None = None) -> str:
     """PromQL of the workload-level load of one container: the percentile over the window of
     the per-step SUM across the workload's pods (what an HPA averages over, times replicas).
 
@@ -669,7 +689,8 @@ def workload_load_query(namespace: str, container: str, target_name: str | None,
     (differing only in `id`), and summing them would count that pod twice (for memory, its
     working set twice). `max` keeps one value per pod; the outer `sum by(namespace)` then adds
     the pods up, so the result is one series per workload whatever other labels exist."""
-    sel = _pod_selector(namespace, container, target_name)
+    sel = (f'namespace="{_escape_label_value(namespace)}",container="{_escape_label_value(container)}"'
+           + (f',pod=~"{_escape_label_value(workload_pod_regex(target_name, kind))}"' if target_name else ""))
     if resource == "cpu":
         inner = f"rate(container_cpu_usage_seconds_total{{{sel}}}[1m])"
         step = "1m"
@@ -689,16 +710,17 @@ def query_workload_load(
     resource: str,
     percentile: float = 0.90,
     window: str = "3d",
+    kind: str | None = None,
 ) -> int | None:
     """Workload-level load of one container (millicores for cpu, bytes for memory): the
     percentile of the summed usage across the workload's pods (see `workload_load_query`).
     The HPA headroom check divides it by minReplicas. None when it cannot be read."""
     if not prometheus_url:
         return None
-    key = (prometheus_url, namespace, container, target_name, resource, percentile, window)
+    key = (prometheus_url, namespace, container, target_name, resource, percentile, window, kind)
     if key in _load_cache:
         return _load_cache[key]
-    query = workload_load_query(namespace, container, target_name, resource, percentile, window)
+    query = workload_load_query(namespace, container, target_name, resource, percentile, window, kind)
     kind = "cpu_load" if resource == "cpu" else "mem_load"
     try:
         results = _instant_query(prometheus_url, query, kind, namespace, container)

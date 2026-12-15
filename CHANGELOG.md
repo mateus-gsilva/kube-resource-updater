@@ -8,24 +8,30 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ### Fixed
 
-- `hpaMode: adjust` lowered a request below what the HPA needs when load is uneven across pods. The
-  idle-HPA headroom check compared the scale point with a per-container percentile of the pod
+- `hpaMode: adjust` lowered a cpu request below what the HPA needs when load is uneven across pods.
+  The idle-HPA headroom check compared the scale point with a per-container percentile of the pod
   samples, but the HPA scales on the average across pods at each instant: with one hot pod and the
-  others near idle the check passed, the request dropped, and the HPA scaled out. The check now uses
-  the workload load at minReplicas: the request percentile of the usage summed across the workload's
-  pods (`max by(namespace, pod, container)` first, so a restarted pod's duplicate cAdvisor series is
-  counted once), divided by the autoscaler's `minReplicas`, never less than the per-pod usage. The
-  query runs only when the headroom rule applies; when it fails the per-pod usage is used and the log
-  says so. New setting `hpaHeadroomLoadSignal` (default `true`; config, `HPA_HEADROOM_LOAD_SIGNAL`,
-  namespace / workload annotation) turns it off.
+  others near idle the check passed, the request dropped, and the HPA scaled out. For cpu the check
+  now uses the workload load at minReplicas: the request percentile of the usage summed across the
+  workload's pods (`max by(namespace, pod, container)` first, so a restarted pod's duplicate cAdvisor
+  series is counted once), divided by the autoscaler's `minReplicas`, never less than the per-pod
+  usage. Only the workload's own pods are summed: the pod regex follows the workload kind
+  (`<name>-<hash>-<5>` for a Deployment, `<name>-<ordinal>` for a StatefulSet, ...), so another
+  workload sharing the name prefix is not counted. Memory keeps the per-pod usage: a pod's working
+  set does not shrink when the load is spread over more pods. The query runs only when the headroom
+  rule applies and no container of the scope is held this sync; when it fails the per-pod usage is
+  used and the log says so. New setting `hpaHeadroomLoadSignal` (default `true`; config,
+  `HPA_HEADROOM_LOAD_SIGNAL`, namespace / workload annotation) turns it off.
 - The headroom raise was capped at the current request, so it could stop a drop but never give an
   HPA stuck above minReplicas the scale point it needs to scale back in. It may now go above the
   current request, up to the request that restores the anchored scale point at the bound, and still
-  within `maxChangePercent` (and growOnly / shrinkOnly / the request deadband).
+  within `maxChangePercent`, growOnly / shrinkOnly and the request deadband. This holds for the
+  memory of a container with a fresh OOM or a sticky OOM floor too: the OOM exemption from those
+  bounds covers the OOM-driven value only, and a bounded raise never drops below it.
 - The `[hpa]` line said "request raised so the scale point stays X% above observed usage" even when
   the request did not move. It now gives the real move (`raised 280m -> 330m`, `held at 70m`), the
-  usage and which signal it came from, and why a raise stopped short (`capped by maxChangePercent /
-  a request bound`, or the anchored scale point).
+  usage and which signal it came from, and why a raise stopped short (`capped by maxChangePercent`,
+  `shrinkOnly`, `kept by hpaRequestDeadbandPercent`, or the anchored scale point).
 
 ---
 

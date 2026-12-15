@@ -19438,32 +19438,40 @@ def section_hpa_load_signal() -> None:
     _check("[case-b] hpaHeadroomLoadSignal off: the per-pod usage lets it drop to 50m (the 0.5.0 behaviour)",
            (plan.metrics[0].new_request, plan.metrics[0].usage_signal), (50, "pod"))
 
-    # ── case A: raise above the current request, memory ────────────────
-    # Anchored at 400Mi x 90% (scale point 360Mi); the pods now run 315Mi (scale point 283.5Mi)
-    # and sum to 708Mi over 3 replicas. Back at minReplicas 2 each pod would carry 354Mi.
+    # ── case A: raise above the current request ────────────────────────
+    # Anchored at 400 x 90% (scale point 360); the pods now run 315 (scale point 283.5) and sum
+    # to 708 over 3 replicas. Back at minReplicas 2 each pod would carry 354.
     anchors = {"ref": "HorizontalPodAutoscaler/web",
-               "m": {"memory": {"sp": 400 * M * 90, "src": 90, "set": 90}}}
+               "m": {"cpu": {"sp": 400 * 90, "src": 90, "set": 90}}}
 
     def casea(**kw):
-        return _hpa_plan(containers=[_cs(315 * M, 280 * M, 236 * M, load=708 * M, resource="memory")],
-                         metrics=[H.HpaMetric("memory", "Utilization", 90)], anchors=anchors,
+        return _hpa_plan(containers=[_cs(315, 280, 236, load=708)],
+                         metrics=[H.HpaMetric("cpu", "Utilization", 90)], anchors=anchors,
                          scale_point_headroom=0.5, **kw)
     plan, _ = casea()
     m = plan.metrics[0]
-    _check("[case-a] the headroom raise goes ABOVE the current request (315Mi -> 400Mi)",
-           (m.old_request // M, m.new_request // M), (315, 400))
-    _check("[case-a] ...up to the request that restores the anchored scale point (target 90%, scale point 360Mi)",
-           (m.new_target, round(m.new_scale_point / M, 1)), (90, 360.0))
-    _check("[case-a] the need (354Mi x 1.5 / 90% = 590Mi) is reported with the reason it stopped short",
-           ("short of the 590Mi" in m.detail, "restores the anchored scale point" in m.detail,
-            "raised 280Mi -> 400Mi" in m.detail), (True, True, True))
-    _check("[case-a] the plan writes the raised request", plan.requests, {"app": {"memory": 400 * M}})
+    _check("[case-a] cpu: the headroom raise goes ABOVE the current request (315m -> 400m)",
+           (m.old_request, m.new_request, m.usage_signal), (315, 400, "load"))
+    _check("[case-a] ...up to the request that restores the anchored scale point (target 90%, scale point 360m)",
+           (m.new_target, round(m.new_scale_point, 1)), (90, 360.0))
+    _check("[case-a] the need (354m x 1.5 / 90% = 590m) is reported with the reason it stopped short",
+           ("short of the 590m" in m.detail, "restores the anchored scale point" in m.detail,
+            "raised 280m -> 400m" in m.detail), (True, True, True))
+    _check("[case-a] the plan writes the raised request and marks it as a headroom raise",
+           (plan.requests, plan.headroom_raises), ({"app": {"cpu": 400}}, {("app", "cpu")}))
 
+    # Memory keeps the per-pod signal (a pod's working set does not shrink with more pods);
+    # with the old cap at the current request gone, it raises too: 236Mi x 1.5 / 90% = 394Mi.
+    mem_anchor = {"ref": "HorizontalPodAutoscaler/web",
+                  "m": {"memory": {"sp": 400 * M * 90, "src": 90, "set": 90}}}
+    calls = []
     plan, _ = _hpa_plan(containers=[_cs(315 * M, 280 * M, 236 * M, load=708 * M, resource="memory")],
-                        metrics=[H.HpaMetric("memory", "Utilization", 90)], anchors=anchors,
-                        scale_point_headroom=0.0)
+                        metrics=[H.HpaMetric("memory", "Utilization", 90)], anchors=mem_anchor,
+                        scale_point_headroom=0.5, load_fn=lambda n, r: calls.append((n, r)))
     m = plan.metrics[0]
-    _check("[case-a] a need below the anchor ceiling is met in full and logged as a raise",
+    _check("[case-a] memory: checked against the per-pod usage even when a load is known",
+           (m.usage // M, m.usage_signal, calls), (236, "pod", []))
+    _check("[case-a] memory: raised above the current request, need met in full and logged as a raise",
            (m.new_request // M, "request raised 280Mi -> 394Mi" in m.detail, "short of" in m.detail),
            (394, True, False))
 
@@ -19504,6 +19512,36 @@ def section_hpa_load_signal() -> None:
     _check("[replicas] no minReplicas: the current replica count", a.load_replicas, 4)
     a.min_replicas = 3
     _check("[replicas] minReplicas when set", a.load_replicas, 3)
+
+    # ── a container held this sync (cooldown, health hold) ─────────────
+    held = _cs(70, 50, 20)
+    held.usage_skipped = True
+    calls = []
+    plan, _ = _hpa_plan(containers=[held], metrics=[H.HpaMetric("cpu", "Utilization", 90)],
+                        scale_point_headroom=0.5, load_fn=lambda n, r: calls.append((n, r)) or 150)
+    m = plan.metrics[0]
+    _check("[held] usage_skipped: the load is not queried, the per-pod usage is used",
+           (calls, m.usage_signal, m.new_request), ([], "pod-held", 50))
+    _check("[held] ...and the log says it was not queried because held, not that it failed",
+           (any("not queried" in n for n in plan.notes), any("could not be read" in n for n in plan.notes),
+            "not queried" in m.detail), (True, False, True))
+
+    # ── pod selection: other workloads sharing the name prefix ─────────
+    import re as _re
+    pods = {"Deployment": ("api-7d9f8c6b4-x2k9q", ["api-worker-5b8c9d7f6-ab12c", "api-backup-28471234-zz9qp"]),
+            "StatefulSet": ("api-0", ["api-worker-0", "api-cache-1"]),
+            "DaemonSet": ("api-x2k9q", ["api-worker-ab12c", "api-node-5b8c9d7f6-ab12c"]),
+            "CronJob": ("api-28471234-zz9qp", ["api-worker-28471234-zz9qp", "api-7d9f8c6b4-x2k9q"])}
+    for kind, (own, others) in pods.items():
+        rx = _prom.workload_pod_regex("api", kind)
+        _check(f"[selector] {kind}: its own pod {own} is counted", bool(_re.fullmatch(rx, own)), True)
+        _check(f"[selector] {kind}: pods of workloads sharing the prefix are not counted ({', '.join(others)})",
+               [p for p in others if _re.fullmatch(rx, p)], [])
+    _check("[selector] the load query carries the kind's pod regex",
+           'pod=~"api-[a-z0-9]+-[a-z0-9]{5}"'
+           in _prom.workload_load_query("acme", "app", "api", "cpu", 0.9, "3d", "Deployment"), True)
+    _check("[selector] a dot in the workload name is literal in the regex",
+           _re.fullmatch(_prom.workload_pod_regex("app.api", "StatefulSet"), "appXapi-0"), None)
 
     # ── the PromQL ─────────────────────────────────────────────────────
     captured: list = []
@@ -19555,15 +19593,17 @@ def section_hpa_load_signal() -> None:
                                     "limits": {"cpu": "2", "memory": "512Mi"}}},
              "annotations": {H.HPA_ANCHOR_ANNOTATION: anchor}}
 
-    def run(cap=0.0, load=708):
+    def run(cap=0.0, load=708, extra=None, st=None):
         def fn(cfg):
             cfg.resource.hpa_scale_point_headroom = 0.5
             cfg.resource.max_change_percent = cap
+            if extra:
+                extra(cfg)
         entries, *_ = _hpa_entries(
             containers=[_CRec(container_name="app", template_resources=_tmpl())],
             prom_by_container={"app": _hpa_prom(280, 236, cpu_lim=2000)},
             hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90)])),
-            state=state, cfg_fn=fn, load_fn=lambda *_a: load)
+            state=st or state, cfg_fn=fn, load_fn=lambda *_a: load)
         return entries[0]
     e = run()
     _check("[sync] the raise above the live request reaches the CR (300m -> 400m)",
@@ -19578,6 +19618,36 @@ def section_hpa_load_signal() -> None:
     e = run(load=None)
     _check("[sync] load query fails: per-pod usage 236m x 1.5 / 90% = 394m (capped by the anchor at 400m)",
            (e.containers[0]["requests"]["cpu"], e.hpa_report[0].usage_signal), ("394m", "pod-fallback"))
+    e = run(extra=lambda cfg: setattr(cfg, "shrink_only", True))
+    mp = e.hpa_report[0]
+    _check("[sync] shrinkOnly allows no raise: held at the live 300m, and the log names shrinkOnly",
+           (e.containers[0]["requests"]["cpu"], "held at 300m" in mp.detail,
+            "capped by shrinkOnly" in mp.detail), ("300m", True, True))
+    e = run(extra=lambda cfg: setattr(cfg, "grow_only", True))
+    _check("[sync] growOnly does not stop a raise (300m -> 400m)", e.containers[0]["requests"]["cpu"], "400m")
+    near = dict(state, annotations={H.HPA_ANCHOR_ANNOTATION: _json_mod.dumps(
+        {"ref": "HorizontalPodAutoscaler/web", "m": {"cpu": {"sp": 305 * 90, "src": 90, "set": 90}}})})
+    e = run(st=near)
+    mp = e.hpa_report[0]
+    _check("[sync] a raise within the request deadband (300m -> 305m) is not made, and the log says why",
+           (e.containers[0]["requests"]["cpu"], "kept by hpaRequestDeadbandPercent" in mp.detail),
+           ("300m", True))
+
+    # ── OOM exemption covers OOM-driven values, not a headroom raise ────
+    from src.writeback_webhook import _hpa_apply_moves
+    pay = [{"name": "app", "requests": {"memory": "300Mi"}, "limits": {"memory": "1Gi"}}]
+    cap330 = lambda _n, _r, v: min(v, 330 * M)  # noqa: E731
+    out = _hpa_apply_moves(pay, {"app": {"memory": 400 * M}}, lambda e: e, {"app"}, cap330,
+                           headroom_raises={("app", "memory")})
+    _check("[oom] a headroom raise of an OOM container's memory is still capped (400Mi -> 330Mi)",
+           out[0]["requests"]["memory"], "330Mi")
+    out = _hpa_apply_moves(pay, {"app": {"memory": 400 * M}}, lambda e: e, {"app"}, cap330)
+    _check("[oom] an OOM-driven value stays exempt from the bound (400Mi)",
+           out[0]["requests"]["memory"], "400Mi")
+    out = _hpa_apply_moves(pay, {"app": {"memory": 400 * M}}, lambda e: e, {"app"},
+                           lambda _n, _r, v: 250 * M, headroom_raises={("app", "memory")})
+    _check("[oom] ...and a bounded raise never drops below the request the OOM handling settled on",
+           out[0]["requests"]["memory"], "300Mi")
 
 
 def section_hpa_writeback() -> None:

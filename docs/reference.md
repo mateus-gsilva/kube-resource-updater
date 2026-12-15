@@ -1318,7 +1318,7 @@ Every key in `config:` of [`values.yaml`](../charts/kube-resource-updater/values
 | `kube-resource-updater.hpaTargetMin` / `hpaTargetMax` | int | Bounds in percent (1-100) for an autoscaler target the tool writes. Defaults `50` / `90` |
 | `kube-resource-updater.hpaSkipScaledResources` | bool | `"true"` = never rightsize the resources an autoscaler scales on |
 | `kube-resource-updater.hpaScalePointHeadroom` | float | Fraction above observed usage the scale point must keep when the needed target is out of bounds. Default `"0.2"` |
-| `kube-resource-updater.hpaHeadroomLoadSignal` | bool | `"false"` = check that headroom against the per-pod usage alone instead of the workload load at minReplicas. Default `"true"` |
+| `kube-resource-updater.hpaHeadroomLoadSignal` | bool | `"false"` = check the cpu headroom against the per-pod usage alone instead of the workload load at minReplicas (memory always uses the per-pod usage). Default `"true"` |
 
 Unknown keys log a typo warning at sync time listing the known set. A malformed value (e.g. `oomBumpFactor: "yes"`) falls through to the next layer of the hierarchy rather than crashing.
 
@@ -1930,19 +1930,29 @@ which for a fresh anchor is `round(current_request x current_target / new_reques
 
 #### Headroom signal
 
-An HPA scales on the **average** utilization across the workload's pods at each instant, and it has to fit the whole workload's load into `minReplicas` pods to scale back in. A per-container percentile of the pod samples answers neither: with uneven load (one hot pod, the others near idle) it can sit well below the average the HPA sees, the headroom check passes, the request drops, and the HPA scales out because the average crosses the lowered scale point; and with the load spread over more replicas than `minReplicas`, it never shows that the scale point is too low for the HPA to return to `minReplicas`. With `hpaHeadroomLoadSignal` (default `true`) the usage the headroom is checked against is the **workload load at minReplicas**: the request percentile over the request window of the usage **summed across the workload's pods**, divided by the autoscaler's `minReplicas` (the current replica count when it has none, else 1), summed over the containers the metric is computed over. The per-pod usage is a floor: when it is higher, it is used. The PromQL, per container (memory: `container_memory_working_set_bytes`, step `5m`, the memory percentile / window):
+An HPA scales on the **average** utilization across the workload's pods at each instant, and it has to fit the whole workload's load into `minReplicas` pods to scale back in. A per-container percentile of the pod samples answers neither: with uneven load (one hot pod, the others near idle) it can sit well below the average the HPA sees, the headroom check passes, the request drops, and the HPA scales out because the average crosses the lowered scale point; and with the load spread over more replicas than `minReplicas`, it never shows that the scale point is too low for the HPA to return to `minReplicas`. With `hpaHeadroomLoadSignal` (default `true`) the **cpu** usage the headroom is checked against is the **workload load at minReplicas**: the request percentile over the request window of the usage **summed across the workload's pods**, divided by the autoscaler's `minReplicas` (the current replica count when it has none, else 1), summed over the containers the metric is computed over. The per-pod usage is a floor: when it is higher, it is used. **Memory always uses the per-pod usage**: a pod's working set (a heap, a cache, the runtime) does not shrink when the load is spread over more pods, so the summed working set over `minReplicas` would overstate it and pin memory requests at the ceiling. The PromQL, per container:
 
 ```promql
 quantile_over_time(<cpuPercentile>,
   sum by(namespace)(
     max by(namespace, pod, container)(
-      rate(container_cpu_usage_seconds_total{namespace="<ns>",container="<c>",pod=~"<workload>-.*"}[1m])))
+      rate(container_cpu_usage_seconds_total{namespace="<ns>",container="<c>",pod=~"<pod regex>"}[1m])))
   [<cpuRequestWindow>:1m])
 ```
 
-`max by(namespace, pod, container)` keeps one series per pod: cAdvisor exports the old and the new container of a restarted pod side by side for a few minutes, and summing both would count that pod twice. The query runs only when the headroom rule applies (target out of bounds and the scale point dropping), and not for a container held this sync (cooldown, health hold). When it fails or returns nothing the check falls back to the per-pod usage and logs `the workload load ... could not be read`. The `[hpa]` line names the signal used (`workload load over minReplicas N`, `per-pod usage`) and the real request move: `raised A -> B`, or `held at A` / `raised A -> B, short of the C that keeps the scale point ...` with the reason (`capped by maxChangePercent / a request bound`, or limited to the request that restores the anchored scale point). `hpaHeadroomLoadSignal: "false"` checks the per-pod usage alone (the 0.5.0 behaviour).
+`<pod regex>` matches only the pod names the workload's controller generates, because the query sums across pods and a bare `<workload>-.*` prefix would add another workload sharing the prefix (`api` and `api-worker`, a CronJob `api-backup`) when the container names match:
 
-For memory the signal assumes the summed working set would spread over fewer pods; a fixed per-pod footprint (a JVM heap, a cache) does not, so the signal is conservative there: the request is kept higher than the per-pod usage alone would need.
+| Workload kind | Pod regex |
+|---|---|
+| Deployment, Argo Rollout | `<name>-[a-z0-9]+-[a-z0-9]{5}` |
+| StatefulSet | `<name>-[0-9]+` |
+| DaemonSet, Job | `<name>-[a-z0-9]{5}` |
+| CronJob | `<name>-[0-9]+-[a-z0-9]{5}` |
+| other | `<name>-.*` |
+
+`max by(namespace, pod, container)` keeps one series per pod: cAdvisor exports the old and the new container of a restarted pod side by side for a few minutes, and summing both would count that pod twice. The query runs only when the headroom rule applies (target out of bounds and the scale point dropping), and not when a container of the scope is held this sync (cooldown, health hold): the log then says the load was not queried. When it fails or returns nothing the check falls back to the per-pod usage and logs `the workload load ... could not be read`. The `[hpa]` line names the signal used (`workload load over minReplicas N`, `per-pod usage`) and the real request move: `raised A -> B`, or `held at A` / `raised A -> B, short of the C that keeps the scale point ...` with the reason (`capped by maxChangePercent`, `growOnly`, `shrinkOnly`, `kept by hpaRequestDeadbandPercent`, `capped by a request ceiling or limit`, or limited to the request that restores the anchored scale point). `hpaHeadroomLoadSignal: "false"` checks the per-pod cpu usage alone (the 0.5.0 behaviour).
+
+A headroom raise is bounded like every other move of the step, also for the memory of a container with a fresh OOM or a sticky OOM floor: the OOM exemption from growOnly / shrinkOnly / `maxChangePercent` covers the OOM-driven value only, and a bounded raise never goes below the request the OOM handling settled on.
 
 ### Where it sits in the pipeline
 
@@ -2056,7 +2066,7 @@ Without the webhook, set the target shown in the MR / log by hand (or in git); t
 | `hpaTargetMin` / `hpaTargetMax` | `HPA_TARGET_MIN` / `HPA_TARGET_MAX` | `50` / `90` | Bounds (percent, 1-100) for a target the tool writes. Per-workload override. |
 | `hpaSkipScaledResources` | `HPA_SKIP_SCALED_RESOURCES` | `false` | Never rightsize the resources an autoscaler scales on. Per-workload override. |
 | `hpaScalePointHeadroom` | `HPA_SCALE_POINT_HEADROOM` | `0.2` | Fraction above observed usage the scale point must keep when the needed target is out of bounds (`adjust`). Per-workload override. |
-| `hpaHeadroomLoadSignal` | `HPA_HEADROOM_LOAD_SIGNAL` | `true` | Check that headroom against the workload load at minReplicas (usage summed across pods / minReplicas, never less than the per-pod usage) instead of the per-pod usage alone. See [Headroom signal](#headroom-signal). Per-workload override. |
+| `hpaHeadroomLoadSignal` | `HPA_HEADROOM_LOAD_SIGNAL` | `true` | For cpu, check that headroom against the workload load at minReplicas (usage summed across pods / minReplicas, never less than the per-pod usage) instead of the per-pod usage alone. Memory always uses the per-pod usage. See [Headroom signal](#headroom-signal). Per-workload override. |
 | `hpaRequestDeadbandPercent` | `HPA_REQUEST_DEADBAND_PERCENT` | `2` | A request move the HPA step makes within this percent of the live request (and 5m CPU / 8Mi memory, whichever is larger) is not made: the step sizes around the pods' running requests, which follow what it wrote, so without this the request crawls by a few millicores every sync, rewriting the CR (and restarting the workload with autoRollout). The target and anchor are derived from the kept request. `0` always follows. Per-workload override. **Enable the apply thresholds alongside `hpaMode`** (`minCpuChangeM` / `minCpuChangePercent` ...): they are the general deadband, this one only damps the step's own feedback. |
 | `hpaTargetDeadband` | `HPA_TARGET_DEADBAND` | `2` | A recomputed target within this many points of the one in effect is not written; the anchor is untouched, so nothing accumulates. `0` follows every change. Per-workload override. |
 | `hpaAnchorRetentionHours` | `HPA_ANCHOR_RETENTION_HOURS` | `168` | How long the anchor outlives its autoscaler (absent, no cpu/memory metric, `hpaMode: ignore`); the same autoscaler returning inside the window reuses it. `0` = no grace. Per-workload override. |
