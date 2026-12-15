@@ -62,7 +62,7 @@ Guardrails that apply in both modes: `maxChangePercent` (per-sync change cap, OO
 
 ```bash
 helm install kube-resource-updater \
-  oci://ghcr.io/mateus-gsilva/charts/kube-resource-updater --version 0.4.4 \
+  oci://ghcr.io/mateus-gsilva/charts/kube-resource-updater --version 0.5.0 \
   --namespace kube-resource-updater --create-namespace \
   --set config.prometheusUrl=http://prometheus-operated.monitoring.svc.cluster.local:9090 \
   --set git.token=$GIT_TOKEN \
@@ -91,7 +91,7 @@ Prefer config over annotations? List namespaces (exact names or `*` / `?` globs)
 ## Install from Git
 
 The chart installs straight from this repository, no registry needed: pin a release
-tag (`v<version>`, e.g. `v0.4.4`) and point your tool at `charts/kube-resource-updater`.
+tag (`v<version>`, e.g. `v0.5.0`) and point your tool at `charts/kube-resource-updater`.
 The `common` subchart is vendored and committed under
 `charts/kube-resource-updater/charts/` (locked in `Chart.lock`), so a fresh clone renders
 with no `helm dependency build` and no registry access for it. Keep that archive in git.
@@ -115,7 +115,7 @@ spec:
   project: default
   sources:
     - repoURL: https://github.com/mateus-gsilva/kube-resource-updater.git
-      targetRevision: v0.4.4            # a release tag: v<version>
+      targetRevision: v0.5.0            # a release tag: v<version>
       path: charts/kube-resource-updater
       helm:
         releaseName: kube-resource-updater
@@ -172,7 +172,7 @@ spec:
   interval: 30m
   url: https://github.com/mateus-gsilva/kube-resource-updater.git
   ref:
-    tag: v0.4.4                         # a release tag: v<version>
+    tag: v0.5.0                         # a release tag: v<version>
 ---
 apiVersion: helm.toolkit.fluxcd.io/v2
 kind: HelmRelease
@@ -209,7 +209,7 @@ Keep the values in a `ConfigMap` and reference it with `valuesFrom` if you prefe
 No controller at all: clone a tag and install the directory.
 
 ```bash
-git clone --depth 1 --branch v0.4.4 https://github.com/mateus-gsilva/kube-resource-updater.git
+git clone --depth 1 --branch v0.5.0 https://github.com/mateus-gsilva/kube-resource-updater.git
 helm install kube-resource-updater ./kube-resource-updater/charts/kube-resource-updater \
   --namespace kube-resource-updater --create-namespace \
   --values my-values.yaml
