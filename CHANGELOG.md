@@ -4,6 +4,15 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- The auto-rollout ignored a ResourceOverride whose selector changed while its resources did not. The
+  0.4.3 selector fix corrects such a CR from a label its pods never carried to one they do: its
+  resources were never applied, yet the workload was not restarted and kept running on the old
+  values until its next unrelated restart. The rollout change signature now covers the selector too.
+
 ## 0.4.3 — CR selector from labels the pods carry (2026-12-15)
 
 ### Fixed
