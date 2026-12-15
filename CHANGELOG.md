@@ -4,6 +4,18 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- A workload whose pods carry none of `app.kubernetes.io/{instance,name,component}` (a chart using
+  `run:` or `app:`) got a ResourceOverride selecting `app.kubernetes.io/name: <workload>`, a label its
+  pods never have: the webhook matched no pod, so the recommendation was never applied and the
+  auto-rollout never restarted the workload, with nothing in the logs. The selector now falls back to
+  the workload's own `spec.selector.matchLabels` (then the template's stable labels for a CronJob),
+  and the old guess is used only when the pods really carry it. Existing CRs get the corrected
+  selector on the next sync.
+
 ## 0.4.2 — Throttle signal after restarts, quieter logs (2026-12-15)
 
 ### Fixed

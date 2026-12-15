@@ -1568,6 +1568,39 @@ def section_selector_inference() -> None:
     _check("[partial] only instance → selector keeps just instance",
            s_legacy, {"app.kubernetes.io/instance": "legacy"})
 
+    # ── Pods without any app.kubernetes.io/* label (chart using `run:` / `app:`) ──
+    # Real case: the CR got `app.kubernetes.io/name: <workload>`, a label the pods never carry,
+    # so the webhook matched no pod and the auto-rollout never restarted the workload.
+    run_style = WorkloadRecommendation(
+        name="api-deploy", namespace="acme", target_kind="Deployment", target_name="api-deploy",
+        pod_template_labels={"run": "api-deploy", "service_name": "api-app"},
+        selector_match_labels={"run": "api-deploy"},
+    )
+    s_run = _derive_selector(run_style)
+    _check("[run-style] no recommended labels: the workload's own spec.selector.matchLabels",
+           s_run, {"run": "api-deploy"})
+    _check("[run-style] every selector label is carried by the pods",
+           all(run_style.pod_template_labels.get(k) == v for k, v in s_run.items()), True)
+    no_sel = WorkloadRecommendation(
+        name="nightly", namespace="acme", target_kind="CronJob", target_name="nightly",
+        pod_template_labels={"app": "nightly", "pod-template-hash": "abc", "helm.sh/chart": "x-1"},
+    )
+    s_cron = _derive_selector(no_sel)
+    _check("[run-style] no workload selector (CronJob): stable template labels, never a guessed label",
+           s_cron, {"app": "nightly"})
+    helm_no_label = WorkloadRecommendation(
+        name="web", namespace="acme", target_kind="Deployment", target_name="web",
+        helm_release="globex", pod_template_labels={"app": "web"},
+    )
+    _check("[run-style] release known but pods lack the instance label: no guessed selector",
+           _derive_selector(helm_no_label), {"app": "web"})
+    _check("[run-style] recommended labels still win over the workload selector",
+           _derive_selector(WorkloadRecommendation(
+               name="svc", namespace="acme", target_kind="Deployment", target_name="svc",
+               pod_template_labels={"app.kubernetes.io/name": "svc", "run": "svc"},
+               selector_match_labels={"run": "svc"})),
+           {"app.kubernetes.io/name": "svc"})
+
 
 def section_yaml_rendering_quirks() -> None:
     """ruamel.yaml label-value quoting edges.
