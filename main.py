@@ -248,6 +248,7 @@ def _log_effective_overrides(rec: WorkloadRecommendation, eff: Config, base: Con
         ("hpaTargetMax",     rc.hpa_target_max,           brc.hpa_target_max,          lambda v: f"{v}%"),
         ("hpaSkipScaled",    rc.hpa_skip_scaled_resources, brc.hpa_skip_scaled_resources, str),
         ("hpaHeadroom",      rc.hpa_scale_point_headroom, brc.hpa_scale_point_headroom, lambda v: f"{v:g}"),
+        ("hpaLoadSignal",    rc.hpa_headroom_load_signal, brc.hpa_headroom_load_signal, str),
         ("memPeak",          (rc.mem_peak_window, rc.mem_peak_margin),
          (brc.mem_peak_window, brc.mem_peak_margin), lambda v: f"{v[0] or 'off'}/+{round(v[1]*100)}%"),
         ("memNearMiss",      (rc.mem_near_miss_percent, rc.mem_near_miss_signal),

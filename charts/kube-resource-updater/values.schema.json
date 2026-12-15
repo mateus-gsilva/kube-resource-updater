@@ -118,6 +118,7 @@
         "hpaTargetMax": { "type": ["string", "number"] },
         "hpaSkipScaledResources": { "type": ["boolean", "string"] },
         "hpaScalePointHeadroom": { "type": ["string", "number"] },
+        "hpaHeadroomLoadSignal": { "type": ["boolean", "string"] },
         "hpaTargetDeadband": { "type": ["string", "number"] },
         "hpaRequestDeadbandPercent": { "type": ["string", "number"] },
         "hpaAnchorRetentionHours": { "type": ["string", "number"] },

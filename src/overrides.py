@@ -453,6 +453,7 @@ _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
     "hpaTargetMax":          ("resource", "hpa_target_max",          _parse_hpa_target),
     "hpaSkipScaledResources": ("resource", "hpa_skip_scaled_resources", _parse_bool),
     "hpaScalePointHeadroom": ("resource", "hpa_scale_point_headroom", _parse_hpa_headroom),
+    "hpaHeadroomLoadSignal": ("resource", "hpa_headroom_load_signal", _parse_bool),
     "hpaTargetDeadband":     ("resource", "hpa_target_deadband",     _parse_hpa_deadband),
     "hpaAnchorRetentionHours": ("resource", "hpa_anchor_retention_hours", _parse_hpa_headroom),
     "hpaRequestDeadbandPercent": ("resource", "hpa_request_deadband_percent", _parse_hpa_percent),

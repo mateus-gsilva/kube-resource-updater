@@ -656,6 +656,66 @@ def query_mem_request_bytes(
         return None
 
 
+_load_cache: dict[tuple, int | None] = {}
+
+
+def workload_load_query(namespace: str, container: str, target_name: str | None, resource: str,
+                        percentile: float, window: str) -> str:
+    """PromQL of the workload-level load of one container: the percentile over the window of
+    the per-step SUM across the workload's pods (what an HPA averages over, times replicas).
+
+    The per-pod series are first collapsed with `max by(namespace, pod, container)`: cAdvisor
+    exports the old and the new container of a restarted pod side by side for a few minutes
+    (differing only in `id`), and summing them would count that pod twice (for memory, its
+    working set twice). `max` keeps one value per pod; the outer `sum by(namespace)` then adds
+    the pods up, so the result is one series per workload whatever other labels exist."""
+    sel = _pod_selector(namespace, container, target_name)
+    if resource == "cpu":
+        inner = f"rate(container_cpu_usage_seconds_total{{{sel}}}[1m])"
+        step = "1m"
+    else:
+        inner = f"container_memory_working_set_bytes{{{sel}}}"
+        step = "5m"
+    return (f"quantile_over_time({percentile},"
+            f"sum by(namespace)(max by(namespace, pod, container)({inner}))"
+            f"[{window}:{step}])")
+
+
+def query_workload_load(
+    prometheus_url: str,
+    namespace: str,
+    container: str,
+    target_name: str | None,
+    resource: str,
+    percentile: float = 0.90,
+    window: str = "3d",
+) -> int | None:
+    """Workload-level load of one container (millicores for cpu, bytes for memory): the
+    percentile of the summed usage across the workload's pods (see `workload_load_query`).
+    The HPA headroom check divides it by minReplicas. None when it cannot be read."""
+    if not prometheus_url:
+        return None
+    key = (prometheus_url, namespace, container, target_name, resource, percentile, window)
+    if key in _load_cache:
+        return _load_cache[key]
+    query = workload_load_query(namespace, container, target_name, resource, percentile, window)
+    kind = "cpu_load" if resource == "cpu" else "mem_load"
+    try:
+        results = _instant_query(prometheus_url, query, kind, namespace, container)
+        if not results:
+            _load_cache[key] = None
+            return None
+        v = max(float(r["value"][1]) for r in results)
+        out = round(v * 1000) if resource == "cpu" else round(v)
+    except Exception as exc:
+        _log.warning("Prometheus workload load query failed (%s/%s %s): %s",
+                     namespace, container, resource, _safe_exc(exc))
+        _record_query_error(namespace)
+        out = None
+    _load_cache[key] = out
+    return out
+
+
 def query_restart_count(
     prometheus_url: str,
     namespace: str,

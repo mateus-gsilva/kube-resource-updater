@@ -1013,6 +1013,23 @@ def _hpa_query_usage(cfg, rec, container: str, resource: str) -> int | None:
     return round(v) if v is not None else None
 
 
+def _hpa_query_load(cfg, rec, container: str, resource: str) -> int | None:
+    """Workload-level load of one container (its usage summed across the workload's pods, at
+    the request percentile / window), for the idle-HPA headroom check. None when it cannot be
+    read; the check then falls back to the per-pod usage."""
+    if not cfg.prometheus_url:
+        return None
+    from src.prometheus import query_workload_load
+    rc = cfg.resource
+    pct, window = ((rc.cpu_percentile, rc.cpu_request_window) if resource == "cpu"
+                   else (rc.mem_percentile, rc.mem_request_window))
+    try:
+        return query_workload_load(cfg.prometheus_url, rec.namespace, container, rec.target_name,
+                                   resource, pct, window)
+    except Exception:
+        return None
+
+
 def _log_hpa_manual_summary(entries: list, direct: bool = False) -> None:
     """ONE warning per run listing the autoscaler targets that must change but
     that the webhook does not apply (`webhook.hpa.enabled` off). In gitops
@@ -1280,8 +1297,17 @@ def _apply_hpa(
         jl.warning("  [hpa] %s: the stored scale-point anchor is unreadable (%s) — re-anchoring on "
                      "the autoscaler's own target", who,
                      "malformed" if not stored else f"{stored['dropped']} malformed entr(ies) dropped")
+    load_fn = None
+    if rc.hpa_mode == _hpa.ADJUST and rc.hpa_headroom_load_signal:
+        skipped_usage = set(usage_skipped or ())
+
+        def load_fn(name: str, resource: str) -> int | None:
+            # A container held this sync (cooldown, health hold) is not queried, like its usage.
+            if name in skipped_usage:
+                return None
+            return _hpa_query_load(cfg, rec, name, resource)
     plan = _hpa.plan_autoscaler(a, states, rc, cr_hpa=live_hpa,
-                                anchors=stored, oom_memory_up=oom_memory_up)
+                                anchors=stored, oom_memory_up=oom_memory_up, load_fn=load_fn)
     jl.autoscaler = f"{a.kind}/{a.name}"
     jl.anchor_in = dict(stored or {})
     new_payload = payload if derive_only else _hpa_apply_moves(payload, plan.requests, _settle, oom_containers, _bound)

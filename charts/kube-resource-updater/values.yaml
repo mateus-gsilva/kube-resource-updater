@@ -338,7 +338,7 @@ config:
   ## sync logs and the MR description show the target to set by hand.
   ## Per-workload / per-namespace overrides: `kube-resource-updater.hpaMode`,
   ## `hpaTargetMin`, `hpaTargetMax`, `hpaSkipScaledResources`,
-  ## `hpaScalePointHeadroom`.
+  ## `hpaScalePointHeadroom`, `hpaHeadroomLoadSignal`.
   ## @param config.hpaMode How to treat an autoscaler on a Utilization target: adjust, preserve, preserveUnlessUnderProvisioned or ignore
   hpaMode: ignore
   ## @param config.hpaTargetMin Lowest target (percent) the tool will write to an autoscaler
@@ -349,6 +349,8 @@ config:
   hpaSkipScaledResources: false
   ## @param config.hpaScalePointHeadroom Fraction above observed usage the scale point must keep when the needed target is out of bounds
   hpaScalePointHeadroom: "0.2"
+  ## @param config.hpaHeadroomLoadSignal Check that headroom against the workload load at minReplicas (usage summed across pods / minReplicas, never less than the per-pod usage); false = the per-pod usage alone
+  hpaHeadroomLoadSignal: true
   ## @param config.hpaTargetDeadband A recomputed target within this many points of the one in effect is not written (0 = always follow)
   hpaTargetDeadband: "2"
   ## @param config.hpaRequestDeadbandPercent A request move the HPA step makes within this percent of the live request (and 5m CPU / 8Mi memory) is not made, so the request does not crawl every sync (0 = always follow). Enable the apply thresholds (config.minCpuChangeM ...) alongside hpaMode

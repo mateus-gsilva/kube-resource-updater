@@ -18987,7 +18987,8 @@ def _hc(name, base=None, new=None, usage=None):
 
 
 def _hpa_plan(mode="adjust", containers=None, metrics=None, saturated=False, rc=None,
-              cr_hpa=None, oom_memory_up=False, anchors=None, source_targets=None, **cfg):
+              cr_hpa=None, oom_memory_up=False, anchors=None, source_targets=None, load_fn=None,
+              **cfg):
     from src import hpa as H
     metrics = metrics if metrics is not None else [H.HpaMetric("cpu", "Utilization", 70)]
     a = H.Autoscaler(kind="HorizontalPodAutoscaler", name="web", namespace="acme",
@@ -18996,7 +18997,7 @@ def _hpa_plan(mode="adjust", containers=None, metrics=None, saturated=False, rc=
                      source_targets=source_targets or {})
     rc = rc or _hpa_cfg(mode=mode, **cfg)
     return H.plan_autoscaler(a, containers, rc, cr_hpa=cr_hpa, anchors=anchors,
-                             oom_memory_up=oom_memory_up), rc
+                             oom_memory_up=oom_memory_up, load_fn=load_fn), rc
 
 
 def section_hpa_planning() -> None:
@@ -19320,7 +19321,7 @@ def section_hpa_planning() -> None:
 def _hpa_entries(*, containers, prom_by_container, hpa_lookup, state=None, mode="adjust",
                  failed=(), annotations=None, webhook=False, cfg_fn=None, name="web",
                  target_kind="Deployment", skip_containers=(), pod_requests=None, usage_fn=None,
-                 unreadable=()):
+                 unreadable=(), load_fn=None):
     """Run `_build_entries` for one workload with Prometheus mocked per container."""
     from types import SimpleNamespace
     from src.workload import WorkloadRecommendation as _WRec
@@ -19340,8 +19341,10 @@ def _hpa_entries(*, containers, prom_by_container, hpa_lookup, state=None, mode=
         return SimpleNamespace(**prom_by_container[container.container_name])
 
     usage = usage_fn if usage_fn is not None else (lambda *_a: None)
+    load = load_fn if load_fn is not None else (lambda *_a: None)
     with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", side_effect=_prom), \
-            patch("src.writeback_webhook._hpa_query_usage", side_effect=usage):
+            patch("src.writeback_webhook._hpa_query_usage", side_effect=usage), \
+            patch("src.writeback_webhook._hpa_query_load", side_effect=load):
         entries, held = _build_entries(
             [(rec, cfg)],
             oom_state_lookup={("acme", name): state} if state else None,
@@ -19373,6 +19376,208 @@ def _autoscaler(metrics=None, kind="HorizontalPodAutoscaler", name="web", target
         metrics=metrics if metrics is not None else [H.HpaMetric("cpu", "Utilization", 70)],
         min_replicas=2, max_replicas=10, current_replicas=10 if saturated else 3,
         api_version="keda.sh/v1alpha1" if kind == "ScaledObject" else "autoscaling/v2")
+
+
+def section_hpa_load_signal() -> None:
+    """The idle-HPA headroom checked against the workload load at minReplicas (usage summed
+    across pods / minReplicas), the raise above the current request, the maxChangePercent cap
+    on it, the per-pod fallback and the log wording."""
+    _section("HPA-aware — headroom load signal (sum over pods / minReplicas)")
+
+    import json as _json_mod
+    from unittest.mock import MagicMock
+    from src import hpa as H
+    from src import prometheus as _prom
+    from src.workload import ContainerRecommendation as _CRec
+
+    M = 1024 * 1024
+
+    # ── the setting ─────────────────────────────────────────────────────
+    from src.overrides import KNOWN_KEYS
+    _check("[config] hpaHeadroomLoadSignal defaults to on", ResourceConfig().hpa_headroom_load_signal, True)
+    _check("[config] ...also from a ConfigMap without the key",
+           ResourceConfig.from_dict({}).hpa_headroom_load_signal, True)
+    _check("[config] hpaHeadroomLoadSignal: false from the ConfigMap",
+           ResourceConfig.from_dict({"hpaHeadroomLoadSignal": False}).hpa_headroom_load_signal, False)
+    with patch.dict(os.environ, {"HPA_HEADROOM_LOAD_SIGNAL": "false"}):
+        _check("[env] HPA_HEADROOM_LOAD_SIGNAL=false", ResourceConfig.from_env().hpa_headroom_load_signal, False)
+    _check("[annotation] hpaHeadroomLoadSignal is a known key", "hpaHeadroomLoadSignal" in KNOWN_KEYS, True)
+    eff = resolve_for_workload(_base_config(), {},
+                               {"kube-resource-updater.hpaHeadroomLoadSignal": "false"})
+    _check("[annotation] a workload annotation turns it off", eff.resource.hpa_headroom_load_signal, False)
+    import yaml as _yaml
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "charts",
+                           "kube-resource-updater", "values.yaml")) as f:
+        _check("[values] the chart default is on",
+               _yaml.safe_load(f)["config"].get("hpaHeadroomLoadSignal"), True)
+
+    def _cs(base, new, usage, load=None, resource="cpu", name="app"):
+        c = H.ContainerState(name, baseline={resource: base}, new={resource: new},
+                             usage={resource: usage})
+        if load is not None:
+            c.load[resource] = load
+        return c
+
+    # ── case B: uneven load (one hot pod), cpu ──────────────────────────
+    # 70m request at a 90% target (scale point 63m). The pipeline wants 50m: per-pod usage
+    # 20m x 1.5 = 30m < 50m x 90% = 45m passes the old check, but the pods sum to 150m, so at
+    # minReplicas 2 the average is 75m and the HPA would scale out below the lowered scale point.
+    caseb = lambda load=150, **kw: _hpa_plan(  # noqa: E731
+        containers=[_cs(70, 50, 20, load=load)], metrics=[H.HpaMetric("cpu", "Utilization", 90)],
+        scale_point_headroom=0.5, **kw)
+    plan, _ = caseb()
+    m = plan.metrics[0]
+    _check("[case-b] uneven load: the request is not lowered below what sum / minReplicas needs (stays 70m)",
+           (m.new_request, plan.requests), (70, {"app": {"cpu": 70}}))
+    _check("[case-b] the headroom was checked against the workload load (150m / 2 = 75m)",
+           (m.usage, m.usage_signal, m.load_replicas), (75, "load", 2))
+    _check("[case-b] the log names the signal and says the request was held, not raised",
+           ("workload load over minReplicas 2" in m.detail, "request held at 70m" in m.detail,
+            "request raised" in m.detail), (True, True, False))
+    plan, _ = caseb(headroom_load_signal=False)
+    _check("[case-b] hpaHeadroomLoadSignal off: the per-pod usage lets it drop to 50m (the 0.5.0 behaviour)",
+           (plan.metrics[0].new_request, plan.metrics[0].usage_signal), (50, "pod"))
+
+    # ── case A: raise above the current request, memory ────────────────
+    # Anchored at 400Mi x 90% (scale point 360Mi); the pods now run 315Mi (scale point 283.5Mi)
+    # and sum to 708Mi over 3 replicas. Back at minReplicas 2 each pod would carry 354Mi.
+    anchors = {"ref": "HorizontalPodAutoscaler/web",
+               "m": {"memory": {"sp": 400 * M * 90, "src": 90, "set": 90}}}
+
+    def casea(**kw):
+        return _hpa_plan(containers=[_cs(315 * M, 280 * M, 236 * M, load=708 * M, resource="memory")],
+                         metrics=[H.HpaMetric("memory", "Utilization", 90)], anchors=anchors,
+                         scale_point_headroom=0.5, **kw)
+    plan, _ = casea()
+    m = plan.metrics[0]
+    _check("[case-a] the headroom raise goes ABOVE the current request (315Mi -> 400Mi)",
+           (m.old_request // M, m.new_request // M), (315, 400))
+    _check("[case-a] ...up to the request that restores the anchored scale point (target 90%, scale point 360Mi)",
+           (m.new_target, round(m.new_scale_point / M, 1)), (90, 360.0))
+    _check("[case-a] the need (354Mi x 1.5 / 90% = 590Mi) is reported with the reason it stopped short",
+           ("short of the 590Mi" in m.detail, "restores the anchored scale point" in m.detail,
+            "raised 280Mi -> 400Mi" in m.detail), (True, True, True))
+    _check("[case-a] the plan writes the raised request", plan.requests, {"app": {"memory": 400 * M}})
+
+    plan, _ = _hpa_plan(containers=[_cs(315 * M, 280 * M, 236 * M, load=708 * M, resource="memory")],
+                        metrics=[H.HpaMetric("memory", "Utilization", 90)], anchors=anchors,
+                        scale_point_headroom=0.0)
+    m = plan.metrics[0]
+    _check("[case-a] a need below the anchor ceiling is met in full and logged as a raise",
+           (m.new_request // M, "request raised 280Mi -> 394Mi" in m.detail, "short of" in m.detail),
+           (394, True, False))
+
+    # No ratchet: in bounds (or the scale point not dropping) the load signal changes nothing.
+    calls = []
+    plan, _ = _hpa_plan(containers=[_cs(1000, 800, 500)],
+                        load_fn=lambda n, r: calls.append((n, r)) or 10_000)
+    _check("[no-ratchet] needed target in bounds: no raise and the load is not even queried",
+           (plan.metrics[0].new_request, plan.metrics[0].request_action, calls), (800, "", []))
+    plan, _ = _hpa_plan(containers=[_cs(1000, 2000, 900, load=10_000)])
+    _check("[no-ratchet] a request growing past the low bound is not raised further",
+           (plan.metrics[0].new_request, plan.metrics[0].request_action), (2000, ""))
+
+    # ── fallback: the load query fails ─────────────────────────────────
+    calls = []
+    plan, _ = caseb(load=None, load_fn=lambda n, r: calls.append((n, r)))
+    m = plan.metrics[0]
+    _check("[fallback] the load is read lazily, once per container and resource", calls, [("app", "cpu")])
+    _check("[fallback] unreadable load: the per-pod usage is used (lowered to 50m as in 0.5.0)",
+           (m.new_request, m.usage, m.usage_signal), (50, 20, "pod-fallback"))
+    _check("[fallback] ...and the log says which signal was used",
+           ("the workload load could not be read" in m.detail,
+            any("could not be read" in n for n in plan.notes)), (True, True))
+    plan, _ = _hpa_plan(containers=[_cs(70, 50, None, load=150)],
+                        metrics=[H.HpaMetric("cpu", "Utilization", 90)], scale_point_headroom=0.5)
+    _check("[fallback] unknown per-pod usage but a known load: checked against the load, not held",
+           (plan.metrics[0].new_request, plan.metrics[0].request_action), (70, "raised-for-headroom"))
+    plan, _ = _hpa_plan(containers=[_cs(70, 50, 40, load=40)],
+                        metrics=[H.HpaMetric("cpu", "Utilization", 90)], scale_point_headroom=0.5)
+    _check("[floor] a per-pod usage above the load (40m > 40m / 2) is the one checked",
+           (plan.metrics[0].usage, plan.metrics[0].usage_signal, plan.metrics[0].new_request),
+           (40, "pod", 67))
+
+    a = H.Autoscaler(kind="HorizontalPodAutoscaler", name="w", namespace="acme",
+                     target_kind="Deployment", target_name="w")
+    _check("[replicas] no minReplicas and no status: the load is spread over 1 replica", a.load_replicas, 1)
+    a.current_replicas = 4
+    _check("[replicas] no minReplicas: the current replica count", a.load_replicas, 4)
+    a.min_replicas = 3
+    _check("[replicas] minReplicas when set", a.load_replicas, 3)
+
+    # ── the PromQL ─────────────────────────────────────────────────────
+    captured: list = []
+
+    def _get(url, params=None, **kw):
+        captured.append((params or {}).get("query", ""))
+        resp = MagicMock()
+        resp.raise_for_status = MagicMock()
+        resp.json.return_value = {"data": {"result": [{"metric": {}, "value": [0, "0.15"]}]}}
+        return resp
+    _prom._load_cache.clear()
+    with patch.object(_prom.requests, "get", side_effect=_get):
+        v = _prom.query_workload_load("http://prom:9090", "acme", "app", "web", "cpu", 0.9, "3d")
+    _check("[promql] cpu: percentile over time of the per-step SUM across the workload's pods",
+           captured[0],
+           'quantile_over_time(0.9,sum by(namespace)(max by(namespace, pod, container)('
+           'rate(container_cpu_usage_seconds_total{namespace="acme",container="app",pod=~"web-.*"}[1m])'
+           '))[3d:1m])')
+    _check("[promql] cpu result in millicores (0.15 cores -> 150m)", v, 150)
+    _check("[promql] memory: working set, 5m step",
+           _prom.workload_load_query("acme", "app", "web", "memory", 0.95, "8d"),
+           'quantile_over_time(0.95,sum by(namespace)(max by(namespace, pod, container)('
+           'container_memory_working_set_bytes{namespace="acme",container="app",pod=~"web-.*"}'
+           '))[8d:5m])')
+    _check("[promql] duplicate cAdvisor series of a restarted pod are collapsed per pod before the sum",
+           captured[0].index("max by(namespace, pod, container)") > captured[0].index("sum by(namespace)"),
+           True)
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("connection refused")
+    _prom._load_cache.clear()
+    _prom.reset_query_errors()
+    with patch.object(_prom.requests, "get", side_effect=_boom), _LogCapture("src.prometheus") as cap:
+        v = _prom.query_workload_load("http://prom:9090", "acme", "app", "web", "cpu", 0.9, "3d")
+    _check("[promql] a failing query returns None (the planner falls back) and logs a warning",
+           (v, "workload load query failed" in cap.text), (None, True))
+    _check("[promql] ...and marks the namespace as having had a query error",
+           "acme" in _prom.query_error_namespaces(), True)
+    _prom._load_cache.clear()
+    _prom.reset_query_errors()
+
+    # ── in the sync: maxChangePercent caps the raise ────────────────────
+    def _tmpl():
+        return {"requests": {"cpu": "300m", "memory": "256Mi"},
+                "limits": {"cpu": "2", "memory": "512Mi"}}
+    anchor = _json_mod.dumps({"ref": "HorizontalPodAutoscaler/web",
+                              "m": {"cpu": {"sp": 400 * 90, "src": 90, "set": 90}}})
+    state = {"containers": {"app": {"requests": {"cpu": "300m", "memory": "256Mi"},
+                                    "limits": {"cpu": "2", "memory": "512Mi"}}},
+             "annotations": {H.HPA_ANCHOR_ANNOTATION: anchor}}
+
+    def run(cap=0.0, load=708):
+        def fn(cfg):
+            cfg.resource.hpa_scale_point_headroom = 0.5
+            cfg.resource.max_change_percent = cap
+        entries, *_ = _hpa_entries(
+            containers=[_CRec(container_name="app", template_resources=_tmpl())],
+            prom_by_container={"app": _hpa_prom(280, 236, cpu_lim=2000)},
+            hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90)])),
+            state=state, cfg_fn=fn, load_fn=lambda *_a: load)
+        return entries[0]
+    e = run()
+    _check("[sync] the raise above the live request reaches the CR (300m -> 400m)",
+           (e.containers[0]["requests"]["cpu"], e.hpa_report[0].usage_signal), ("400m", "load"))
+    e = run(cap=10)
+    mp = e.hpa_report[0]
+    _check("[sync] maxChangePercent 10 caps the raise at the live request + 10% (330m)",
+           e.containers[0]["requests"]["cpu"], "330m")
+    _check("[sync] ...and the log says it was capped, with the real before -> after",
+           ("raised 280m -> 330m" in mp.detail, "capped by maxChangePercent" in mp.detail,
+            mp.request_action), (True, True, "raised-for-headroom"))
+    e = run(load=None)
+    _check("[sync] load query fails: per-pod usage 236m x 1.5 / 90% = 394m (capped by the anchor at 400m)",
+           (e.containers[0]["requests"]["cpu"], e.hpa_report[0].usage_signal), ("394m", "pod-fallback"))
 
 
 def section_hpa_writeback() -> None:
@@ -23503,6 +23708,7 @@ def main() -> int:
     section_hpa_config()
     section_hpa_discovery()
     section_hpa_planning()
+    section_hpa_load_signal()
     section_hpa_writeback()
     section_hpa_unknown_state()
     section_hpa_running_pods()
