@@ -27,6 +27,7 @@ Environment variables:
 """
 import argparse
 import dataclasses
+import json
 import os
 import subprocess
 import sys
@@ -901,6 +902,7 @@ def cmd_webhook(args: argparse.Namespace) -> int:
     except ValueError:
         auto_rollout_timeout = 600
     hpa_enabled = os.environ.get("WEBHOOK_HPA_ENABLED", "false").lower() in ("1", "true", "yes")
+    in_place_resize = _in_place_resize_env(os.environ)
     run_webhook(
         port=args.port,
         cert_dir=args.cert_dir,
@@ -914,6 +916,7 @@ def cmd_webhook(args: argparse.Namespace) -> int:
         auto_rollout_max_concurrent=auto_rollout_max_concurrent,
         auto_rollout_min_interval_seconds=auto_rollout_min_interval,
         auto_rollout_timeout_seconds=auto_rollout_timeout,
+        in_place_resize=in_place_resize,
         # Same policy the sync uses. The webhook knows its own namespace even
         # when the ConfigMap predates `releaseNamespace`.
         dry_run=cfg.dry_run,
@@ -927,6 +930,50 @@ def cmd_webhook(args: argparse.Namespace) -> int:
     )
     _telemetry.shutdown()
     return 0
+
+
+_SCOPE_INVALID = object()
+
+
+def _in_place_resize_env(env) -> dict:
+    """`webhook.inPlaceResize.*` as the chart passes it (WEBHOOK_IN_PLACE_RESIZE_*).
+    Defaults mirror the chart; a malformed number falls back to its default."""
+    def _flag(name: str) -> bool:
+        return env.get(name, "false").lower() in ("1", "true", "yes")
+
+    def _int(name: str, default: int) -> int:
+        try:
+            return int(env.get(name, str(default)))
+        except ValueError:
+            return default
+
+    def _scope(raw: str | None) -> dict | None:
+        # The pod webhook's namespaceSelector + objectSelector as the chart
+        # rendered them. Unparseable → _SCOPE_INVALID.
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            return _SCOPE_INVALID
+        return parsed
+    scope = _scope(env.get("WEBHOOK_IN_PLACE_RESIZE_SCOPE"))
+    return {
+        "enabled": _flag("WEBHOOK_IN_PLACE_RESIZE_ENABLED"),
+        "default_enabled": _flag("WEBHOOK_IN_PLACE_RESIZE_DEFAULT_ENABLED"),
+        "limits": _flag("WEBHOOK_IN_PLACE_RESIZE_LIMITS"),
+        "allow_restart_container": _flag("WEBHOOK_IN_PLACE_RESIZE_ALLOW_RESTART_CONTAINER"),
+        "debounce_seconds": _int("WEBHOOK_IN_PLACE_RESIZE_DEBOUNCE_SECONDS", 30),
+        "max_concurrent": _int("WEBHOOK_IN_PLACE_RESIZE_MAX_CONCURRENT", 1),
+        "pod_interval_seconds": _int("WEBHOOK_IN_PLACE_RESIZE_POD_INTERVAL_SECONDS", 2),
+        "observe_timeout_seconds": _int("WEBHOOK_IN_PLACE_RESIZE_OBSERVE_TIMEOUT_SECONDS", 120),
+        "scope": None if scope is _SCOPE_INVALID else scope,
+        # A scope the webhook cannot read disables the resizer (see _build_triggers):
+        # guessing it could resize pods admission never patches.
+        "scope_invalid": scope is _SCOPE_INVALID,
+    }
 
 
 def main() -> int:

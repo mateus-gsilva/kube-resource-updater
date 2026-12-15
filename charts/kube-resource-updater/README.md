@@ -383,6 +383,15 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `webhook.autoRollout.maxConcurrent` | Max workload rollouts in progress at once (0 = unlimited) | `1` |
 | `webhook.autoRollout.minIntervalSeconds` | Minimum seconds between two restarts (0 = no spacing) | `0` |
 | `webhook.autoRollout.rolloutTimeoutSeconds` | Seconds a restarted workload counts against maxConcurrent before its slot is released (also released after 3 consecutive status read errors) | `600` |
+| `webhook.inPlaceResize.enabled` | Turn on the in-place resize machinery (CR watcher + pods get/list + pods/resize patch RBAC). Resizes nothing by itself: each workload must be opted in by the `kube-resource-updater.inPlaceResize` annotation (workload > Namespace) or by `defaultEnabled`. Needs Kubernetes 1.33+ (GA in 1.35). | `false` |
+| `webhook.inPlaceResize.defaultEnabled` | Release-wide default of the opt-in when neither the workload nor its Namespace sets the `kube-resource-updater.inPlaceResize` annotation. Needs `enabled: true`. | `false` |
+| `webhook.inPlaceResize.limits` | Also LOWER (or add) cpu/memory limits in place; limit increases are always applied. Off by default: JVM/.NET/Node runtimes derive heap and threads from the limit at start, so a lower limit could OOM a heap sized for the old one. | `false` |
+| `webhook.inPlaceResize.allowRestartContainer` | Resize containers whose `resizePolicy` for a changed resource is `RestartContainer` (the kubelet restarts that container). Off: such containers are skipped and fall back to the rollout. | `false` |
+| `webhook.inPlaceResize.debounceSeconds` | How long to wait after the last CR change before resizing a workload's pods. | `30` |
+| `webhook.inPlaceResize.maxConcurrent` | Pods of one workload being resized at once (a pod counts until the kubelet reports the result or observeTimeoutSeconds pass) | `1` |
+| `webhook.inPlaceResize.podIntervalSeconds` | Minimum seconds between two pod resizes of the same workload | `2` |
+| `webhook.inPlaceResize.observeTimeoutSeconds` | Seconds to watch a resized pod's conditions (PodResizePending / PodResizeInProgress) before moving on | `120` |
+| `webhook.inPlaceResize.skipKubeVersionCheck` | Skip the render-time check that the target Kubernetes is 1.33+ (pods/resize). Only for `helm template` against a version Helm cannot see; the webhook still checks discovery at start. | `false` |
 | `webhook.status.enabled` | Write CR.status.appliedToPodCount + lastAppliedAt; controls the RBAC verb on resourceoverrides/status too. | `false` |
 | `webhook.status.flushIntervalSeconds` | Coalesce window for the status writer (seconds). | `30` |
 | `webhook.metrics.serviceMonitor.enabled` | Create a ServiceMonitor for /metrics | `false` |

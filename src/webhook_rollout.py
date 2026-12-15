@@ -59,6 +59,13 @@ or `rollout_timeout_seconds`, or three status reads in a row fail), and at least
 two restarts. The rest stay queued — a sync that changes 50 CRs rolls the
 workloads one after another, not all together.
 
+In-place resize (`src/webhook_resize.py`, `webhook.inPlaceResize.enabled`) takes
+precedence: a workload opted in to it is not restarted here on a CR change. The
+resizer patches its running pods in place and calls `fallback()` only for a
+change it cannot apply in place (Infeasible on the node, a QoS change, a
+RestartContainer policy, ...). `fallback()` then schedules the normal restart,
+still subject to this workload's autoRollout opt-in.
+
 Skips when the spec didn't actually change. The CR cache passes the
 old + new container payloads; we only fire when at least one
 `requests` / `limits` field differs. Edits that only touch labels,
@@ -70,10 +77,9 @@ import datetime
 import hashlib
 import threading
 from dataclasses import dataclass, field
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 from kubernetes import client
-from kubernetes.client.rest import ApiException
 
 from src import log as _log_module
 from src import metrics as _metrics
@@ -159,8 +165,20 @@ class RolloutTrigger:
         min_interval_seconds: int = 0,
         rollout_timeout_seconds: int = 600,
         dry_run: bool = False,
+        in_place_enabled: "Callable[[dict, dict], bool] | None" = None,
+        workload_lister: "Callable[[ResourceOverride], list[tuple[str, str, dict[str, str]]]] | None" = None,
     ):
         self._apps = apps_api
+        # `(ns_annotations, workload_annotations) -> bool`: True when the
+        # in-place resizer owns this workload's CR changes (it calls
+        # `fallback()` when it cannot resize). None = in-place resize off,
+        # every opted-in workload is restarted as before.
+        self._in_place_enabled = in_place_enabled
+        # `ro -> [(kind, name, annotations)]`. With in-place resize on, the
+        # resizer's listing of the same CR event, so both decide on the same
+        # workloads (a workload the resizer owns is never skipped here on the
+        # strength of a listing the resizer did not see). None = list here.
+        self._workload_lister = workload_lister
         # config.dryRun: log the restarts that would happen, perform none.
         self._dry_run = dry_run
         self._ns_cache = ns_cache
@@ -289,8 +307,9 @@ class RolloutTrigger:
             return
 
         try:
-            workloads = self._workloads_matching(ro)
-        except ApiException as exc:
+            workloads = (self._workload_lister(ro) if self._workload_lister is not None
+                         else self._workloads_matching(ro))
+        except Exception as exc:  # noqa: BLE001 — ApiException and transport errors alike
             _log.warning(
                 "[rollout] failed to list workloads in %s: %s — skipping rollout for %s",
                 ro.namespace, exc, ro.name,
@@ -306,6 +325,13 @@ class RolloutTrigger:
 
         ns_annotations = self._ns_cache.annotations(ro.namespace)
         for kind, name, workload_annotations in workloads:
+            if self._in_place_enabled is not None and self._in_place_enabled(
+                    ns_annotations, workload_annotations):
+                _log.debug(
+                    "[rollout] %s/%s %s: in-place resize is enabled for this workload; "
+                    "restart only on its fallback", ro.namespace, kind, name,
+                )
+                continue
             if not is_auto_rollout_enabled(self._helm_default, ns_annotations, workload_annotations):
                 self._report_not_opted_in(ro, kind, name)
                 continue
@@ -316,6 +342,34 @@ class RolloutTrigger:
                 )
                 continue
             self._schedule(ro.namespace, kind, name, ro.name, _cr_marker(ro))
+
+    def fallback(
+        self,
+        namespace: str,
+        kind: str,
+        name: str,
+        workload_annotations: dict[str, str],
+        cr_markers: "dict[str, tuple[str, int]]",
+        reason: str,
+    ) -> bool:
+        """Restart a workload the in-place resizer could not bring in line.
+
+        Same opt-in as a CR change (workload > namespace > defaultEnabled), same
+        debounce, rate limit and replica dedupe (`rolled-for` marker). Returns
+        True when a restart was scheduled, False when autoRollout is not enabled
+        for the workload (the caller logs the WARNING)."""
+        ns_annotations = self._ns_cache.annotations(namespace)
+        if not is_auto_rollout_enabled(self._helm_default, ns_annotations, workload_annotations):
+            return False
+        if self._dry_run:
+            _log.info("[rollout] DRY RUN: would restart %s %s/%s (in-place resize fallback: %s)",
+                      kind, namespace, name, reason)
+            return True
+        for cr_name, marker in sorted(cr_markers.items()):
+            self._schedule(namespace, kind, name, cr_name, marker)
+        _log.info("[rollout] %s %s/%s: restart scheduled as in-place resize fallback (%s)",
+                  kind, namespace, name, reason)
+        return True
 
     def _report_not_opted_in(self, ro: ResourceOverride, kind: str, name: str) -> None:
         """The CR changed, the machinery is on, and this workload is not opted
@@ -352,20 +406,9 @@ class RolloutTrigger:
         doesn't work as a server-side filter. Listing the whole namespace is
         cheap (≤ a few dozen workloads per namespace in practice).
         """
-        deps = self._apps.list_namespaced_deployment(ro.namespace).items
-        sts = self._apps.list_namespaced_stateful_set(ro.namespace).items
-        dss = self._apps.list_namespaced_daemon_set(ro.namespace).items
-
-        out: list[tuple[str, str, dict[str, str]]] = []
-        for kind, items in (("Deployment", deps), ("StatefulSet", sts), ("DaemonSet", dss)):
-            for item in items:
-                tmpl = (item.spec.template if item.spec else None)
-                tmpl_meta = (tmpl.metadata if tmpl else None)
-                tmpl_labels = (tmpl_meta.labels if tmpl_meta else None) or {}
-                if _labels_match(ro.selector_match_labels, tmpl_labels):
-                    annotations = (item.metadata.annotations if item.metadata else None) or {}
-                    out.append((kind, item.metadata.name, dict(annotations)))
-        return out
+        return [(kind, item.metadata.name,
+                 dict((item.metadata.annotations if item.metadata else None) or {}))
+                for kind, item in workload_objects_matching(self._apps, ro)]
 
     # ------------------------------------------------------------------ #
     # Internal: debounce + apply                                           #
@@ -701,6 +744,24 @@ class RolloutTrigger:
 # --------------------------------------------------------------------------- #
 # Helpers                                                                      #
 # --------------------------------------------------------------------------- #
+
+def workload_objects_matching(apps: client.AppsV1Api, ro: ResourceOverride) -> list[tuple[str, object]]:
+    """`(kind, object)` for every Deployment, StatefulSet and DaemonSet in the CR's
+    namespace whose pod template labels satisfy the CR's selector. Shared by the
+    rollout trigger and the in-place resizer so both act on the same workloads."""
+    deps = apps.list_namespaced_deployment(ro.namespace).items
+    sts = apps.list_namespaced_stateful_set(ro.namespace).items
+    dss = apps.list_namespaced_daemon_set(ro.namespace).items
+    out: list[tuple[str, object]] = []
+    for kind, items in (("Deployment", deps), ("StatefulSet", sts), ("DaemonSet", dss)):
+        for item in items:
+            tmpl = (item.spec.template if item.spec else None)
+            tmpl_meta = (tmpl.metadata if tmpl else None)
+            tmpl_labels = (tmpl_meta.labels if tmpl_meta else None) or {}
+            if _labels_match(ro.selector_match_labels, tmpl_labels):
+                out.append((kind, item))
+    return out
+
 
 def _labels_match(selector: dict[str, str], labels: dict[str, str]) -> bool:
     """Standard matchLabels semantics: every (k, v) in the selector must

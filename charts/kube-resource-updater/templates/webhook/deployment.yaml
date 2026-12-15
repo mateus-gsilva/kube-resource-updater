@@ -181,6 +181,31 @@ spec:
             - name: WEBHOOK_AUTO_ROLLOUT_TIMEOUT_SECONDS
               value: {{ .Values.webhook.autoRollout.rolloutTimeoutSeconds | default 600 | quote }}
             {{- end }}
+            # In-place resize toggle, paired with the pods/resize RBAC gate in
+            # templates/webhook/rbac.yaml.
+            - name: WEBHOOK_IN_PLACE_RESIZE_ENABLED
+              value: {{ .Values.webhook.inPlaceResize.enabled | quote }}
+            {{- if .Values.webhook.inPlaceResize.enabled }}
+            - name: WEBHOOK_IN_PLACE_RESIZE_DEFAULT_ENABLED
+              value: {{ .Values.webhook.inPlaceResize.defaultEnabled | default false | quote }}
+            - name: WEBHOOK_IN_PLACE_RESIZE_LIMITS
+              value: {{ .Values.webhook.inPlaceResize.limits | default false | quote }}
+            - name: WEBHOOK_IN_PLACE_RESIZE_ALLOW_RESTART_CONTAINER
+              value: {{ .Values.webhook.inPlaceResize.allowRestartContainer | default false | quote }}
+            - name: WEBHOOK_IN_PLACE_RESIZE_DEBOUNCE_SECONDS
+              value: {{ .Values.webhook.inPlaceResize.debounceSeconds | default 30 | quote }}
+            - name: WEBHOOK_IN_PLACE_RESIZE_MAX_CONCURRENT
+              value: {{ .Values.webhook.inPlaceResize.maxConcurrent | default 1 | quote }}
+            - name: WEBHOOK_IN_PLACE_RESIZE_POD_INTERVAL_SECONDS
+              value: {{ .Values.webhook.inPlaceResize.podIntervalSeconds | quote }}
+            - name: WEBHOOK_IN_PLACE_RESIZE_OBSERVE_TIMEOUT_SECONDS
+              value: {{ .Values.webhook.inPlaceResize.observeTimeoutSeconds | default 120 | quote }}
+            # The pod webhook's admission scope (namespaceSelector + objectSelector of
+            # the MutatingWebhookConfiguration): pods admission would never patch are
+            # never resized either.
+            - name: WEBHOOK_IN_PLACE_RESIZE_SCOPE
+              value: {{ dict "namespaceSelector" (include "kube-resource-updater.webhook.podNamespaceSelector" . | fromYaml) "objectSelector" (.Values.webhook.objectSelector | default dict) | toJson | quote }}
+            {{- end }}
             # Validating webhook config name so the cert reconciler can
             # patch the VWC's caBundle on first start + on drift. Empty
             # string short-circuits every VWC code path; the chart only
