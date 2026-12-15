@@ -42,6 +42,10 @@ _log = logging.getLogger(__name__)
 # Every annotation the tool reads — and the ONLY ones it reads — start with
 # this prefix. Keys outside the prefix are ignored entirely (no warning).
 ANNOTATION_PREFIX = "kube-resource-updater."
+# The tool's own state lives under `kube-resource-updater.io/` (rolled-for, oom-floor,
+# throttle-floor, ...). It shares ANNOTATION_PREFIX but is written by the tool, not set by an
+# operator, so it is skipped instead of reported as an unknown configuration key.
+STATE_ANNOTATION_PREFIX = "kube-resource-updater.io/"
 
 # Opt-in marker. Only valid on a Namespace; ignored on workloads.
 OPT_IN_KEY = "enabled"
@@ -498,7 +502,7 @@ def parse_annotations(
         return out
 
     for raw_key, raw_val in annotations.items():
-        if not raw_key.startswith(ANNOTATION_PREFIX):
+        if not raw_key.startswith(ANNOTATION_PREFIX) or raw_key.startswith(STATE_ANNOTATION_PREFIX):
             continue
         key = raw_key[len(ANNOTATION_PREFIX):]
 

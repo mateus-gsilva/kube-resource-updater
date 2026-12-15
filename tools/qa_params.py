@@ -22085,6 +22085,113 @@ def section_autorollout_opt_in_visibility() -> None:
            (True, True))
 
 
+def section_container_restart_series() -> None:
+    """A restarted container must not break the safety queries or trip the annotation check.
+
+    cAdvisor exports the old and the new container of a pod side by side for a few minutes
+    after a restart (an OOM kill, a liveness failure); the two series differ only in `id`.
+    An unaggregated one-to-one `/ on(namespace, pod, container)` then fails the whole query
+    with "found duplicate series for the match group" (seen as a 422 from Mimir), so the
+    throttle signal was never available right after the restarts it exists for. Every
+    operand of such a division must be aggregated per (namespace, pod, container) first.
+
+    The tool's own state annotations (`kube-resource-updater.io/rolled-for` on a rolled-out
+    workload) share the configuration prefix and were reported as unknown keys every run.
+    """
+    _section("container restart: duplicate cAdvisor series, tool state annotations")
+
+    import io
+    import logging
+    import re
+    from src import prometheus as _P
+    from src.overrides import ANNOTATION_PREFIX, parse_annotations
+
+    def run_queries(responses, fn):
+        calls = []
+
+        def fake(url, query, kind, ns, container):
+            calls.append((kind, query))
+            return responses.get(kind, [])
+        _P.reset_safety_cache()
+        with patch.object(_P, "_instant_query", side_effect=fake), \
+                patch.object(_P, "detect_scrape_interval", return_value="15s"):
+            fn()
+        return calls
+
+    def vec(v):
+        return [{"metric": {}, "value": [0, str(v)]}]
+
+    agg = "by(namespace, pod, container)("
+    one_to_one = "/ on(namespace, pod, container) "
+
+    def unaggregated_operands(q):
+        """Operands of a one-to-one division that are not an aggregation per pod/container."""
+        bad = []
+        for m in re.finditer(re.escape(one_to_one), q):
+            right = q[m.end():].lstrip("(")
+            if not re.match(r"(sum|max|min|avg) by\(namespace, pod, container\)\(", right):
+                bad.append(("right", right[:60]))
+            left = q[:m.start()].rstrip()
+            # walk back over the balanced left operand
+            depth, i = 0, len(left) - 1
+            while i >= 0:
+                if left[i] == ")":
+                    depth += 1
+                elif left[i] == "(":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                i -= 1
+            head = left[:i].rstrip()
+            if not (head.endswith(agg[:-1]) or head.endswith(agg[:-1] + "(") or
+                    re.search(r"(sum|max|min|avg) by\(namespace, pod, container\)$", head)):
+                inner = left[i:]
+                if not re.match(r"\((sum|max|min|avg) by\(namespace, pod, container\)\(", inner):
+                    bad.append(("left", left[max(0, i - 40):i + 60]))
+        return bad
+
+    throttle_calls = run_queries(
+        {"cpu_limit_running": vec(1.0), "cpu_throttle": vec(0.9), "cpu_throttle_samples": vec(300)},
+        lambda: _P.query_cpu_throttle("http://p", "acme", "app", "api", "7d", floor_m=1250, min_ratio=0.1))
+    near_calls = run_queries(
+        {"mem_near_miss": vec(0.99)},
+        lambda: _P.query_mem_near_miss("http://p", "acme", "app", "api", "8d", 0.95))
+    cpu_quota = _P._cpu_limit_pod(1, 'namespace="acme",container="app"')
+    queries = [q for _k, q in throttle_calls + near_calls] + [cpu_quota]
+    divisions = [q for q in queries if one_to_one in q]
+    _check("[restart] the safety queries do divide one-to-one per pod (the checks below are not vacuous)",
+           len(divisions) >= 3, True)
+    _check("[restart] every operand of a one-to-one division is aggregated per (namespace, pod, container)",
+           [b for q in divisions for b in unaggregated_operands(q)], [])
+    q = dict(throttle_calls)["cpu_throttle"]
+    _check("[restart] throttle ratio sums throttled and total periods per pod before dividing",
+           ("sum by(namespace, pod, container)(rate(container_cpu_cfs_throttled_periods_total" in q,
+            "sum by(namespace, pod, container)(rate(container_cpu_cfs_periods_total" in q), (True, True))
+    _check("[restart] the detector itself flags the pre-fix shape",
+           bool(unaggregated_operands(
+               "(rate(x{a}[5m]) / on(namespace, pod, container) (rate(y{a}[5m]) > 0.1))")), True)
+
+    buf = io.StringIO()
+    h = logging.StreamHandler(buf)
+    lg = logging.getLogger("src.overrides")
+    lg.addHandler(h)
+    try:
+        out = parse_annotations({
+            "kube-resource-updater.io/rolled-for": "3f1c-uid/7",
+            "kube-resource-updater.io/oom-floor.app": "576Mi",
+            ANNOTATION_PREFIX + "autoRollout": "true",
+            ANNOTATION_PREFIX + "cpuPercentlie": "95",
+        }, scope="workload", source="acme/api")
+    finally:
+        lg.removeHandler(h)
+    log = buf.getvalue()
+    _check("[restart] tool state annotations are not reported as unknown configuration keys",
+           ("io/rolled-for" in log, "io/oom-floor" in log), (False, False))
+    _check("[restart] a real typo is still reported", "cpuPercentlie" in log, True)
+    _check("[restart] configuration keys next to state annotations still parse",
+           (out.get("autoRollout"), any(k.startswith("io/") for k in out)), (True, False))
+
+
 def main() -> int:
     section_grow_shrink()
     section_floors()
@@ -22229,6 +22336,7 @@ def main() -> int:
     section_autorollout_opt_in_visibility()
     section_memory_safety_and_throttle()
     section_safety_review_fixes()
+    section_container_restart_series()
     section_pipeline_fuzz()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()
