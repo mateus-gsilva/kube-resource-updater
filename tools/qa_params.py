@@ -18110,6 +18110,141 @@ def section_rollout_marker_union() -> None:
     _mp.stop()
 
 
+def section_held_container_log_wording() -> None:
+    """A held (placeholder) workload is never logged as "[DRY RUN] would apply".
+
+    A workload whose containers were all held back (no committed CR to preserve,
+    so the container is omitted) or that computed nothing is carried forward as a
+    placeholder entry flagged `dry_run` purely so the write-back leaves it alone.
+    That flag used to leak into the log: on a LIVE release a held workload read
+    "[DRY RUN] would apply ResourceOverride ns/name (created)" although nothing is
+    applied for a hold and the run is not a dry run.
+    """
+    _section("held workload — log says held, not dry run")
+
+    import contextlib
+    from types import SimpleNamespace
+    from src.config import CrWritebackConfig as _CRW
+    from src.workload import ContainerRecommendation, WorkloadRecommendation
+    from src.writeback_webhook import (
+        PruneScope, WebhookEntry, _apply_direct, _build_entries, write_back_webhook_all,
+    )
+
+    M = 1024 * 1024
+    cfg = _base_config()
+    cfg.prometheus_url = "http://prom:9090"
+    cfg.resource.health_gate_enabled = True
+    rec = WorkloadRecommendation(
+        name="api", namespace="acme", target_kind="Deployment", target_name="api",
+        containers=[ContainerRecommendation(container_name="app")],
+    )
+    garbage = SimpleNamespace(cpu_request_m=527, memory_request_bytes=691 * M,
+                              cpu_limit_m=2108, memory_limit_bytes=2073 * M)
+
+    def _held_entries(state=None):
+        """The real placeholder: a crash-looping workload, nothing committed to preserve."""
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch("src.health.query_restart_count", return_value=47))
+            stack.enter_context(patch("src.health.query_cpu_sample_count", return_value=4320))
+            stack.enter_context(patch("src.health.query_mem_sample_count", return_value=2304))
+            stack.enter_context(patch("src.writeback_webhook._query_prom_values", return_value=garbage))
+            entries, held = _build_entries([(rec, cfg)], oom_state_lookup=state)
+        return entries, held
+
+    held_entries, held_report = _held_entries()
+    ph = held_entries[0]
+    _check("[held-log] the held workload is a placeholder entry (no containers, carried forward)",
+           (len(held_entries), ph.containers, ph.dry_run), (1, [], True))
+    _check("[held-log] the placeholder says why: held, with the container and the hold reason",
+           (getattr(ph, "carried_reason", "").startswith("held, app: "),
+            held_report[0].reason in getattr(ph, "carried_reason", "")), (True, True))
+
+    applied_entry = WebhookEntry(namespace="acme", cr_name="web", selector_labels={"app": "web"},
+                                 containers=[{"name": "app", "requests": {"cpu": "200m"}}])
+
+    def _direct(entries, dry, state=None):
+        co, core = MagicMock(), MagicMock()
+        co.api_client.call_api.return_value = {"metadata": {}, "spec": {"containers": [
+            {"name": "app", "requests": {"cpu": "200m"}}]}}
+        co.list_cluster_custom_object.return_value = {"items": []}
+        co.list_namespaced_custom_object.return_value = {"items": []}
+        with patch("src.writeback_webhook._log") as log:
+            _apply_direct(entries, state_lookup=state or {}, global_dry_run=dry, custom_objects_api=co,
+                          core_v1_api=core, prune_scope=PruneScope())
+        msgs = [c.args[0] % c.args[1:] for c in log.info.call_args_list]
+        return msgs, co.api_client.call_api.called
+
+    # 1. live + held: said as held, with the reason; nothing applied
+    msgs, applied = _direct([ph], dry=False)
+    mine = [m for m in msgs if "acme/api" in m]
+    _check("[held-log] live+held: exactly one line about the workload", len(mine), 1)
+    _check("[held-log] live+held: it says not applied and carries the hold reason",
+           ("not applied" in mine[0] and held_report[0].reason in mine[0] and "held" in mine[0]), True)
+    _check("[held-log] live+held: never '[DRY RUN]' nor 'would apply'",
+           any("DRY RUN" in m or "would apply" in m for m in msgs), False)
+    _check("[held-log] live+held: nothing applied", applied, False)
+
+    # 1b. the same with a live CR present: it used to read "would apply ... (app: removed)"
+    live = {"containers": {"app": {"requests": {"cpu": "100m"}}}, "annotations": {}, "labels": {},
+            "managed_fields": [], "selector": {"app": "api"}, "uid": "u1", "resource_version": "3"}
+    msgs, applied = _direct([ph], dry=False, state={("acme", "api"): live})
+    _check("[held-log] live+held with a live CR: held line, no dry-run wording, nothing applied",
+           (any("not applied" in m and "acme/api" in m for m in msgs),
+            any("DRY RUN" in m or "would apply" in m for m in msgs), applied), (True, False, False))
+
+    # 2. dry run + held: still no "would apply" (nothing would be applied), marked as a dry run
+    msgs, applied = _direct([ph], dry=True)
+    mine = [m for m in msgs if "acme/api" in m]
+    _check("[held-log] dry-run+held: held wording under the dry-run tag, never 'would apply'",
+           (len(mine), mine[0].startswith("[DRY RUN] ") and "not applied" in mine[0]
+            and held_report[0].reason in mine[0], any("would apply" in m for m in msgs)),
+           (1, True, False))
+    _check("[held-log] dry-run+held: nothing applied", applied, False)
+
+    # 3. live + applied: unchanged wording
+    msgs, applied = _direct([applied_entry], dry=False)
+    _check("[held-log] live+applied: '[direct] applied ResourceOverride acme/web (created)'",
+           "[direct] applied ResourceOverride acme/web (created)" in msgs, True)
+    _check("[held-log] live+applied: no dry-run wording, the apply happened",
+           (any("DRY RUN" in m or "not applied" in m for m in msgs), applied), (False, True))
+
+    # 4. dry run + a real entry: the dry-run wording is kept
+    msgs, applied = _direct([applied_entry], dry=True)
+    _check("[held-log] dry-run+changed: '[DRY RUN] would apply ResourceOverride acme/web (created)'",
+           "[DRY RUN] would apply ResourceOverride acme/web (created)" in msgs, True)
+    # per-workload dryRun on a real entry behaves the same on a live run
+    per_wl = WebhookEntry(namespace="acme", cr_name="web", selector_labels={"app": "web"},
+                          containers=[{"name": "app", "requests": {"cpu": "200m"}}], dry_run=True)
+    msgs, applied = _direct([per_wl], dry=False)
+    _check("[held-log] per-workload dryRun entry on a live run: still '[DRY RUN] would apply'",
+           ("[DRY RUN] would apply ResourceOverride acme/web (created)" in msgs, applied), (True, False))
+
+    # 5. gitops: a held placeholder is not a "[DRY RUN]" entry on a live run
+    def _gitops(entries, dry):
+        with patch("src.writeback_webhook._build_entries", return_value=(entries, [])), \
+             patch("src.writeback_webhook._commit_repo", return_value=[]), \
+             patch("src.writeback_webhook._log") as log:
+            write_back_webhook_all(
+                workloads_with_configs=[(None, None)], cr_writeback=_CRW(repo_url="https://x", path="o"),
+                provider=None, git_author_name="", git_author_email="", dry_run=dry,
+                writeback_mode="gitops")
+        return [c.args[0] % c.args[1:] for c in log.info.call_args_list]
+
+    msgs = _gitops([ph], dry=False)
+    _check("[held-log] gitops live+held: no '[DRY RUN]' line, one held line with the reason",
+           (any("DRY RUN" in m for m in msgs),
+            [m for m in msgs if "acme" in m and "not written" in m and held_report[0].reason in m] != []),
+           (False, True))
+    msgs = _gitops([ph], dry=True)
+    _check("[held-log] gitops dry-run+held: the dry-run lines stay",
+           any(m.startswith("[DRY RUN] webhook mode") for m in msgs), True)
+    msgs = _gitops([per_wl, ph], dry=False)
+    _check("[held-log] gitops live: a real per-workload dry-run entry keeps '[DRY RUN]', the hold does not",
+           (sum(1 for m in msgs if m.startswith("[DRY RUN] webhook mode — 0 entry(ies) direct push, 1")),
+            sum(1 for m in msgs if m.startswith("[DRY RUN] ns=acme  cr=api")),
+            sum(1 for m in msgs if "not written" in m)), (1, 0, 1))
+
+
 def section_pipeline_fuzz() -> None:
     """Bridges tools/qa_fuzz.py: a seeded fuzz of the per-workload pipeline across three syncs
     plus the regressions of the cross-feature review. Its PASS/FAIL lines print inline."""
@@ -22085,6 +22220,113 @@ def section_autorollout_opt_in_visibility() -> None:
            (True, True))
 
 
+def section_container_restart_series() -> None:
+    """A restarted container must not break the safety queries or trip the annotation check.
+
+    cAdvisor exports the old and the new container of a pod side by side for a few minutes
+    after a restart (an OOM kill, a liveness failure); the two series differ only in `id`.
+    An unaggregated one-to-one `/ on(namespace, pod, container)` then fails the whole query
+    with "found duplicate series for the match group" (seen as a 422 from Mimir), so the
+    throttle signal was never available right after the restarts it exists for. Every
+    operand of such a division must be aggregated per (namespace, pod, container) first.
+
+    The tool's own state annotations (`kube-resource-updater.io/rolled-for` on a rolled-out
+    workload) share the configuration prefix and were reported as unknown keys every run.
+    """
+    _section("container restart: duplicate cAdvisor series, tool state annotations")
+
+    import io
+    import logging
+    import re
+    from src import prometheus as _P
+    from src.overrides import ANNOTATION_PREFIX, parse_annotations
+
+    def run_queries(responses, fn):
+        calls = []
+
+        def fake(url, query, kind, ns, container):
+            calls.append((kind, query))
+            return responses.get(kind, [])
+        _P.reset_safety_cache()
+        with patch.object(_P, "_instant_query", side_effect=fake), \
+                patch.object(_P, "detect_scrape_interval", return_value="15s"):
+            fn()
+        return calls
+
+    def vec(v):
+        return [{"metric": {}, "value": [0, str(v)]}]
+
+    agg = "by(namespace, pod, container)("
+    one_to_one = "/ on(namespace, pod, container) "
+
+    def unaggregated_operands(q):
+        """Operands of a one-to-one division that are not an aggregation per pod/container."""
+        bad = []
+        for m in re.finditer(re.escape(one_to_one), q):
+            right = q[m.end():].lstrip("(")
+            if not re.match(r"(sum|max|min|avg) by\(namespace, pod, container\)\(", right):
+                bad.append(("right", right[:60]))
+            left = q[:m.start()].rstrip()
+            # walk back over the balanced left operand
+            depth, i = 0, len(left) - 1
+            while i >= 0:
+                if left[i] == ")":
+                    depth += 1
+                elif left[i] == "(":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                i -= 1
+            head = left[:i].rstrip()
+            if not (head.endswith(agg[:-1]) or head.endswith(agg[:-1] + "(") or
+                    re.search(r"(sum|max|min|avg) by\(namespace, pod, container\)$", head)):
+                inner = left[i:]
+                if not re.match(r"\((sum|max|min|avg) by\(namespace, pod, container\)\(", inner):
+                    bad.append(("left", left[max(0, i - 40):i + 60]))
+        return bad
+
+    throttle_calls = run_queries(
+        {"cpu_limit_running": vec(1.0), "cpu_throttle": vec(0.9), "cpu_throttle_samples": vec(300)},
+        lambda: _P.query_cpu_throttle("http://p", "acme", "app", "api", "7d", floor_m=1250, min_ratio=0.1))
+    near_calls = run_queries(
+        {"mem_near_miss": vec(0.99)},
+        lambda: _P.query_mem_near_miss("http://p", "acme", "app", "api", "8d", 0.95))
+    cpu_quota = _P._cpu_limit_pod(1, 'namespace="acme",container="app"')
+    queries = [q for _k, q in throttle_calls + near_calls] + [cpu_quota]
+    divisions = [q for q in queries if one_to_one in q]
+    _check("[restart] the safety queries do divide one-to-one per pod (the checks below are not vacuous)",
+           len(divisions) >= 3, True)
+    _check("[restart] every operand of a one-to-one division is aggregated per (namespace, pod, container)",
+           [b for q in divisions for b in unaggregated_operands(q)], [])
+    q = dict(throttle_calls)["cpu_throttle"]
+    _check("[restart] throttle ratio sums throttled and total periods per pod before dividing",
+           ("sum by(namespace, pod, container)(rate(container_cpu_cfs_throttled_periods_total" in q,
+            "sum by(namespace, pod, container)(rate(container_cpu_cfs_periods_total" in q), (True, True))
+    _check("[restart] the detector itself flags the pre-fix shape",
+           bool(unaggregated_operands(
+               "(rate(x{a}[5m]) / on(namespace, pod, container) (rate(y{a}[5m]) > 0.1))")), True)
+
+    buf = io.StringIO()
+    h = logging.StreamHandler(buf)
+    lg = logging.getLogger("src.overrides")
+    lg.addHandler(h)
+    try:
+        out = parse_annotations({
+            "kube-resource-updater.io/rolled-for": "3f1c-uid/7",
+            "kube-resource-updater.io/oom-floor.app": "576Mi",
+            ANNOTATION_PREFIX + "autoRollout": "true",
+            ANNOTATION_PREFIX + "cpuPercentlie": "95",
+        }, scope="workload", source="acme/api")
+    finally:
+        lg.removeHandler(h)
+    log = buf.getvalue()
+    _check("[restart] tool state annotations are not reported as unknown configuration keys",
+           ("io/rolled-for" in log, "io/oom-floor" in log), (False, False))
+    _check("[restart] a real typo is still reported", "cpuPercentlie" in log, True)
+    _check("[restart] configuration keys next to state annotations still parse",
+           (out.get("autoRollout"), any(k.startswith("io/") for k in out)), (True, False))
+
+
 def main() -> int:
     section_grow_shrink()
     section_floors()
@@ -22229,6 +22471,8 @@ def main() -> int:
     section_autorollout_opt_in_visibility()
     section_memory_safety_and_throttle()
     section_safety_review_fixes()
+    section_container_restart_series()
+    section_held_container_log_wording()
     section_pipeline_fuzz()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()

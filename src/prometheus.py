@@ -1182,9 +1182,16 @@ def query_cpu_throttle(prometheus_url: str, namespace: str, container: str,
         out = Throttle("error" if had_error else "no_limit")
         _safety_cache[key] = out
         return out
-    ratio = (f"(rate(container_cpu_cfs_throttled_periods_total{{{sel}}}[5m]) "
+    # Both sides summed per (namespace, pod, container) before the one-to-one division: a
+    # container that restarts (an OOM kill, a liveness failure) leaves cAdvisor exporting the old
+    # and the new container side by side for a few minutes, differing only in `id`, and an
+    # unaggregated `/ on(namespace, pod, container)` then fails the whole query with
+    # "found duplicate series for the match group" -- exactly in the window that matters most.
+    ratio = (f"(sum by(namespace, pod, container)"
+             f"(rate(container_cpu_cfs_throttled_periods_total{{{sel}}}[5m])) "
              f"/ on(namespace, pod, container) "
-             f"(rate(container_cpu_cfs_periods_total{{{sel}}}[5m]) > {THROTTLE_MIN_PERIODS_PER_S:g}))")
+             f"(sum by(namespace, pod, container)"
+             f"(rate(container_cpu_cfs_periods_total{{{sel}}}[5m])) > {THROTTLE_MIN_PERIODS_PER_S:g}))")
     if floor_m > 0:
         ratio = (f"({ratio} and on(namespace, pod, container) "
                  f"({_cpu_limit_pod(variant, sel)} >= {floor_m / 1000:g}))")

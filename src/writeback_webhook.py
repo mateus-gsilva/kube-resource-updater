@@ -243,6 +243,11 @@ class WebhookEntry:
     # `kube-resource-updater.dryRun: "true"` resolved into Config.dry_run but
     # was never consumed per-workload, so the CR was still written silently.
     dry_run: bool = False
+    # Set only on a placeholder entry (no containers): why nothing was computed for
+    # this workload this sync (a sample-quality hold, no data, a build error). The
+    # entry carries the committed CR forward and applies nothing — it is `dry_run`
+    # for that mechanism only, and must never be logged as a dry run.
+    carried_reason: str = ""
     # HPA-aware (see src/hpa.py): the CR's `spec.hpa` block, the per-metric
     # plans behind it (logs / MR description only, never rendered into the CR)
     # and whether the webhook applies an autoscaler change at admission.
@@ -438,21 +443,30 @@ def write_back_webhook_all(
     dry_entries = [e for e in entries if e.dry_run or dry_run]
     write_entries = [e for e in entries if not (e.dry_run or dry_run)]
 
-    if dry_entries:
-        direct_dry_n = sum(1 for e in dry_entries if not e.create_mr)
-        mr_dry_n = len(dry_entries) - direct_dry_n
+    # A placeholder (held, no data, build error) is excluded from the write too, but
+    # on a live run it is not a dry run: it gets its own line with its reason.
+    carried_entries = [e for e in dry_entries if e.carried_reason and not dry_run]
+    dry_log_entries = [e for e in dry_entries if not (e.carried_reason and not dry_run)]
+    if dry_log_entries:
+        direct_dry_n = sum(1 for e in dry_log_entries if not e.create_mr)
+        mr_dry_n = len(dry_log_entries) - direct_dry_n
         _log.info(
             "[DRY RUN] webhook mode — %d entry(ies) direct push, %d entry(ies) via MR"
             " (excluded from git write)",
             direct_dry_n, mr_dry_n,
         )
-        for e in dry_entries:
+        for e in dry_log_entries:
             _log.info(
                 "[DRY RUN] ns=%s  cr=%s  containers=%d  mode=%s  file=%s",
                 e.namespace, e.cr_name, len(e.containers),
                 "MR" if e.create_mr else "direct",
                 _cr_relpath(e, cr_writeback.path),
             )
+    for e in carried_entries:
+        _log.info(
+            "[webhook] ns=%s  cr=%s  not written — %s; the committed CR is carried forward as it is",
+            e.namespace, e.cr_name, e.carried_reason,
+        )
 
     if not write_entries:
         return None
@@ -720,6 +734,7 @@ def _build_entries(
             out.append(WebhookEntry(
                 namespace=rec.namespace, cr_name=cr_name, selector_labels=selector,
                 containers=[], create_mr=cfg.create_mr, dry_run=True,
+                carried_reason="its ResourceOverride could not be computed (see [workload-error])",
             ))
             continue
         held_report.extend(
@@ -739,6 +754,9 @@ def _build_entries(
             out.append(WebhookEntry(
                 namespace=rec.namespace, cr_name=cr_name, selector_labels=selector,
                 containers=[], create_mr=cfg.create_mr, dry_run=True,
+                carried_reason=(
+                    "held, " + "; ".join(f"{c}: {r}" for c, r in sorted(held.items()))
+                    if held else "no recommendation was computed this sync"),
             ))
             continue
         hpa_section = hpa_out.get("section")
@@ -4441,6 +4459,13 @@ def _apply_direct(
                 "disjoint selection), or this release was renamed or moved: set config.owner to "
                 "the owner its CRs already carry, or list that owner in config.adoptOwners.",
                 e.namespace, e.cr_name, live_owner, owner)
+            continue
+        if e.carried_reason:
+            # A placeholder (held, no data, build error): nothing is applied or deleted,
+            # whether or not this is a dry run, so it is never a "would apply".
+            _log.info("%s[direct] ResourceOverride %s/%s not applied — %s; the committed CR is "
+                      "left as it is", "[DRY RUN] " if global_dry_run else "",
+                      e.namespace, e.cr_name, e.carried_reason)
             continue
         body = _direct_apply_body(e, live)
         if _direct_unchanged(body, live):
