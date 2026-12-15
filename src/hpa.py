@@ -411,6 +411,10 @@ class ContainerState:
     # False for a container the tool does not size (skipContainers, or one
     # injected at admission): its request is part of the pod sum but not ours.
     sized: bool = True
+    # True when the container's usage was left unqueried on purpose because the
+    # container is held this sync anyway (cooldown, health hold): an unknown
+    # usage is then expected, not a gap in the data.
+    usage_skipped: bool = False
 
     def hold_value(self, resource: str):
         v = self.held.get(resource, self.baseline.get(resource))
@@ -816,9 +820,18 @@ def plan_autoscaler(
                 continue
             p1 = fixed + sum(cur[c][r] for c in managed)
             action = "held-usage-unknown"
-            plan.notes.append(
-                f"{r}: observed usage of the pod's containers is unknown, so the scale-point "
-                f"headroom cannot be checked — the request is held at its current value")
+            by_scope = {c.name: c for c in containers}
+            unknown = [by_scope[n] for n in scope if by_scope[n].usage.get(r) is None]
+            if unknown and all(c.usage_skipped for c in unknown):
+                # Not queried on purpose: these containers keep their current values this
+                # sync (cooldown, health hold), so there is no headroom to check.
+                plan.notes.append(
+                    f"INFO {r}: observed usage was not queried (the container is held this "
+                    f"sync) — the request is held at its current value")
+            else:
+                plan.notes.append(
+                    f"{r}: observed usage of the pod's containers is unknown, so the scale-point "
+                    f"headroom cannot be checked — the request is held at its current value")
         elif new_p1 != p1 and managed and _spread(cur, managed, r, fixed, new_p1):
             for c in managed:
                 plan.requests.setdefault(c, {})[r] = cur[c][r]

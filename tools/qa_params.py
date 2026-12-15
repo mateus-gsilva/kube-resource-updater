@@ -160,6 +160,7 @@ Run:
 #   section_autorollout_opt_in_visibility          autoRollout — defaultEnabled, not-opted-in log once per generation + metric
 #   section_memory_safety_and_throttle             0.4.0 memory safety (peak window, near-miss, floor decay) + throttle-aware CPU
 #   section_safety_review_fixes                    0.4.0 review fixes: keys, throttle cap, near-miss, decay, reset, cost
+#   section_log_noise_and_oom_from                 Held-usage log level + OOM bump 'from' is the running limit
 #   section_pipeline_fuzz                          Seeded pipeline fuzz + regressions (tools/qa_fuzz.py — bridged)
 #   section_overrides_unit_file                    Overrides unit tests (tools/test_overrides.py — bridged)
 #   section_live_prometheus                        (dynamic title)
@@ -21832,7 +21833,8 @@ def _fix_part_decay() -> None:
 
     from types import SimpleNamespace
 
-    def fake_step(payload, *, derive_only=False, oom_memory_up=False, oom_containers=(), oom_limits=None):
+    def fake_step(payload, *, derive_only=False, oom_memory_up=False, oom_containers=(), oom_limits=None,
+                  usage_skipped=()):
         seen["containers"] = set(oom_containers)
         seen["up"] = oom_memory_up
         return payload, {}, [], {}, SimpleNamespace(flush=lambda: None, outcome="none", plan=[])
@@ -22382,6 +22384,132 @@ def section_container_restart_series() -> None:
            (out.get("autoRollout"), any(k.startswith("io/") for k in out)), (True, False))
 
 
+def section_log_noise_and_oom_from() -> None:
+    """Held containers log INFO (not WARNING) for the usage they never queried; the OOM bump
+    reads from the limit the container ran with.
+
+    1. Cooldown (and a health hold) skip the Prometheus fetch on purpose, so the usage the HPA
+       headroom check needs is unknown by design. The request is held either way; only the log
+       level was wrong. A usage that should have been read and was not stays a WARNING.
+    2. `[oom-bump]`, the `oom-boost-history` annotation and the decision record named the limit
+       the pipeline held before the bump (the pod template's under keepLimits) as "from". After a
+       first bump the container runs with the bumped limit, so the second bump read
+       `384Mi -> 864Mi` where the container was killed at 576Mi.
+    """
+    _section("log noise (held usage) and OOM bump 'from' = running limit")
+
+    import logging as _logging
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    from src import hpa as H
+    from src.workload import ContainerRecommendation as _CRec
+    from src.writeback_webhook import LAST_CHANGED_ANNOTATION
+
+    M = 1024 * 1024
+
+    class _Levels(_LogCapture):
+        """`<LEVEL> <message>` lines of one logger."""
+        def __init__(self, name):
+            super().__init__(name)
+            self.handler.setFormatter(_logging.Formatter("%(levelname)s %(message)s"))
+
+        def lines(self, needle):
+            return [ln for ln in self.text.splitlines() if needle in ln]
+
+    def _tmpl(cpu="600m"):
+        return {"requests": {"cpu": cpu, "memory": "256Mi"}, "limits": {"cpu": "2", "memory": "512Mi"}}
+    app = lambda: _CRec(container_name="app", template_resources=_tmpl())  # noqa: E731
+    side = lambda: _CRec(container_name="side", template_resources=_tmpl("400m"))  # noqa: E731
+    hold = "headroom cannot be checked"
+    pod = {("acme", "web"): {"app": {"cpu": 600, "memory": 256 * M}}}
+    lookup = lambda: _hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 70)]))  # noqa: E731
+
+    def _live(hours_ago):
+        ts = (_dt.now(_tz.utc) - _td(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return {"annotations": {LAST_CHANGED_ANNOTATION: ts},
+                "containers": {"app": {"requests": {"cpu": "150m", "memory": "256Mi"},
+                                       "limits": {"cpu": "2", "memory": "512Mi"}}}}
+
+    def _cooldown(cfg):
+        cfg.resource.cooldown_hours = 6
+
+    # ── 1. cooldown: usage not queried on purpose ────────────────────────
+    with _Levels("src.writeback_webhook") as cap:
+        entries, *_ = _hpa_entries(containers=[app()], prom_by_container={}, hpa_lookup=lookup(),
+                                   state=_live(1), cfg_fn=_cooldown, pod_requests=pod)
+    e = entries[0]
+    _check("[cooldown-hpa] the request is still held (behaviour unchanged)",
+           (e.containers[0]["requests"]["cpu"], e.hpa_report[0].request_action), ("150m", "held-usage-unknown"))
+    _check("[cooldown-hpa] no WARNING about the unknown usage: it was not queried on purpose",
+           [ln for ln in cap.lines(hold) if ln.startswith("WARNING")], [])
+    _check("[cooldown-hpa] ...it is one INFO line that says why",
+           [ln.split("]", 1)[1].strip() for ln in cap.lines("was not queried") if ln.startswith("INFO")],
+           ["acme/web HorizontalPodAutoscaler/web: cpu: observed usage was not queried (the container is "
+            "held this sync) — the request is held at its current value"])
+    _check("[cooldown-hpa] nothing at WARNING or above in the whole HPA step",
+           [ln for ln in cap.lines("[hpa]") if ln.startswith(("WARNING", "ERROR"))], [])
+
+    # ── 1b. genuinely missing usage stays a WARNING ──────────────────────
+    with _Levels("src.writeback_webhook") as cap:
+        entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(150, None, 600)},
+                                   hpa_lookup=lookup(), state=_live(100), cfg_fn=_cooldown, pod_requests=pod)
+    _check("[missing-usage] not in cooldown, the query returned nothing: the request is held and it is a WARNING",
+           (entries[0].hpa_report[0].request_action,
+            len([ln for ln in cap.lines(hold) if ln.startswith("WARNING")]),
+            len(cap.lines("was not queried"))), ("held-usage-unknown", 1, 0))
+    with _Levels("src.writeback_webhook") as cap:
+        entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(150, None, 600)},
+                                   hpa_lookup=lookup(), pod_requests=pod)
+    _check("[missing-usage] no CR yet: same, WARNING",
+           len([ln for ln in cap.lines(hold) if ln.startswith("WARNING")]), 1)
+    # A cooled container does not excuse the unknown usage of a container nobody held: the
+    # injected/unsized sidecar's query came back empty, so the headroom is unchecked for real.
+    pod2 = {("acme", "web"): {"app": {"cpu": 600, "memory": 256 * M}, "side": {"cpu": 400, "memory": 256 * M}}}
+    with _Levels("src.writeback_webhook") as cap:
+        entries, *_ = _hpa_entries(containers=[app(), side()], prom_by_container={}, skip_containers=["side"],
+                                   hpa_lookup=lookup(), state=_live(1), cfg_fn=_cooldown, pod_requests=pod2,
+                                   usage_fn=lambda *a: None)
+    _check("[missing-usage] cooldown on the sized container but the unsized sidecar's usage is missing: WARNING",
+           (len([ln for ln in cap.lines(hold) if ln.startswith("WARNING")]), len(cap.lines("was not queried"))),
+           (1, 0))
+
+    # ── 2. OOM bump: "from" is the limit the container ran with ──────────
+    K = _safety_kit()
+    W = K.W
+    tmpl = {"requests": {"memory": "64Mi"}, "limits": {"memory": "384Mi"}}
+    cfg = K.mk_cfg(memory_limit_policy="keepLimits")
+    ev1 = W.OomEvent("ns", "api", "app", "2026-12-09T11:00:00Z", 384 * M)
+    with _Levels("src.writeback_webhook") as cap:
+        e1, a1, r1, _s = K.build(cfg, events={"app": ev1}, template=tmpl)
+    hist = W.history_annotation_key("app")
+    _check("[oom-from] first bump: template == running limit, so one value and no pre-bump note",
+           ([ln.split("]", 1)[1].strip() for ln in cap.lines("[oom-bump]")],
+            a1[hist].split(" ", 1)[1], K.stage(r1, "oom_bump")["detail"]["trap_limit_bytes"] // M),
+           (["ns/api/app: 384Mi → 576Mi (×1.5)"], "384Mi→576Mi (×1.5)", 384))
+    ev2 = W.OomEvent("ns", "api", "app", "2026-12-09T11:30:00Z", 576 * M)
+    with _Levels("src.writeback_webhook") as cap:
+        e2, a2, r2, _s = K.build(cfg, state=K.nxt(e1, a1), events={"app": ev2}, template=tmpl)
+    _check("[oom-from] second bump log: from the 576Mi it was killed at; the template's 384Mi is named, not the origin",
+           [ln.split("]", 1)[1].strip() for ln in cap.lines("[oom-bump]")],
+           ["ns/api/app: 576Mi (pre-bump 384Mi) → 864Mi (×1.5)"])
+    _check("[oom-from] second bump annotation: 576Mi→864Mi (was 384Mi→864Mi), the first entry kept",
+           [ln.split(" ", 1)[1] for ln in a2[hist].splitlines()],
+           ["576Mi→864Mi (×1.5)", "384Mi→576Mi (×1.5)"])
+    _check("[oom-from] the written limit and the sticky floor are unchanged by the relabel",
+           (K.ml(e2), a2[W.floor_annotation_key("app")]), ("864Mi", "864Mi"))
+    bump = next(r for r in r2 if r["resource"] == "memory")["inputs"]["oom"]["bump"]
+    _check("[oom-from] the decision record carries the running limit as from_bytes, the pipeline's as pre_bump_bytes",
+           (bump["from_bytes"] // M, bump["pre_bump_bytes"] // M, bump["to_bytes"] // M), (576, 384, 864))
+    bump1 = next(r for r in r1 if r["resource"] == "memory")["inputs"]["oom"]["bump"]
+    _check("[oom-from] ...and no pre_bump_bytes when they are the same value (first bump)",
+           (bump1["from_bytes"] // M, "pre_bump_bytes" in bump1), (384, False))
+    from src.explain import render as _render
+    from src.workload import ContainerRecommendation as _C2, WorkloadRecommendation as _WR
+    txt = _render(_WR(name="api", namespace="ns", target_kind="Deployment", target_name="api",
+                      containers=[_C2(container_name="app")]), K.mk_cfg(), r2, [], live=True)
+    _check("[oom-from] explain names the running limit in MiB, not the trap in raw bytes",
+           ("running_limit=576Mi" in txt, "trap_limit_bytes" in txt), (True, False))
+
+
 def main() -> int:
     section_grow_shrink()
     section_floors()
@@ -22528,6 +22656,7 @@ def main() -> int:
     section_safety_review_fixes()
     section_container_restart_series()
     section_held_container_log_wording()
+    section_log_noise_and_oom_from()
     section_pipeline_fuzz()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()

@@ -793,11 +793,12 @@ def _build_entries(
 def _hpa_step_for(rec, cfg, oom_state, autoscalers, failed_namespaces, unreadable_namespaces,
                   pod_requests_lookup):
     """The HPA step of one workload as the callable `_build_containers_payload` runs."""
-    def step(payload, *, oom_memory_up, oom_containers, oom_limits=None, derive_only=False):
+    def step(payload, *, oom_memory_up, oom_containers, oom_limits=None, derive_only=False,
+             usage_skipped=()):
         return _apply_hpa(
             rec, cfg, payload,
             oom_state=oom_state, oom_memory_up=oom_memory_up, oom_containers=oom_containers,
-            oom_limits=oom_limits, derive_only=derive_only,
+            oom_limits=oom_limits, derive_only=derive_only, usage_skipped=usage_skipped,
             unreadable_namespaces=unreadable_namespaces,
             autoscalers=autoscalers, failed_namespaces=failed_namespaces,
             pod_requests=(pod_requests_lookup or {}).get((rec.namespace, rec.target_name))
@@ -807,7 +808,8 @@ def _hpa_step_for(rec, cfg, oom_state, autoscalers, failed_namespaces, unreadabl
     return step
 
 
-def _hpa_container_states(rec, payload: list[dict], prev_res: dict, pod_requests: dict | None = None) -> list:
+def _hpa_container_states(rec, payload: list[dict], prev_res: dict, pod_requests: dict | None = None,
+                           usage_skipped=()) -> list:
     """Per-container inputs for the HPA planner, in canonical units: what pods
     run with today, what the pipeline just recommended, the usage the
     recommendation was built from, and the value to hold a request at.
@@ -846,6 +848,7 @@ def _hpa_container_states(rec, payload: list[dict], prev_res: dict, pod_requests
                  "memory": _parse_memory_bytes(now["memory"]) if "memory" in now else None},
             usage={"cpu": c.observed_cpu_m, "memory": c.observed_memory_bytes},
             sized=c.container_name not in skipped,
+            usage_skipped=c.container_name in usage_skipped,
         ))
     for name, req in (pod_requests or {}).items():
         if name not in seen:
@@ -1095,7 +1098,7 @@ def _apply_hpa(
     oom_state: dict | None, oom_memory_up: bool, autoscalers: dict, failed_namespaces: set[str],
     pod_requests: dict | None = None, pods_known: bool = False,
     oom_containers=(), oom_limits: dict | None = None, unreadable_namespaces=(),
-    derive_only: bool = False,
+    derive_only: bool = False, usage_skipped=(),
 ) -> tuple[list[dict], dict | None, list, dict, "_HpaJournal"]:
     """HPA-aware step: `(payload, spec.hpa block | None, per-metric plans, CR annotations,
     journal)`; the journal holds the log lines, which the caller flushes only for the
@@ -1264,7 +1267,7 @@ def _apply_hpa(
         return _unknown("no running pod of the workload could be read, so the pod-level request sum "
                         "(including containers injected at admission) is unknown", code="no_running_pod")
 
-    states = _hpa_container_states(rec, payload, prev_res, pod_requests)
+    states = _hpa_container_states(rec, payload, prev_res, pod_requests, usage_skipped)
     if rc.hpa_mode == _hpa.ADJUST:
         # The headroom check needs the usage of EVERY container the metric is
         # computed over — also the ones the tool does not size.
@@ -2008,7 +2011,8 @@ def _build_containers_payload(
     docs/reference.md. A near-miss is a soft OOM event: it takes the OOM bump path.
 
     `hpa_step` (optional) is the HPA-aware step: `hpa_step(payload, oom_memory_up=,
-    oom_containers=)` returns `(payload, spec.hpa, per-metric plans, CR annotations,
+    oom_containers=, usage_skipped=)` (the containers whose usage was not queried because
+    they are held this sync) returns `(payload, spec.hpa, per-metric plans, CR annotations,
     journal)`. It runs on the value that would be written, BEFORE the apply
     thresholds look at it (so a request it raises for headroom is what the deadband
     compares), and again on the held values when the thresholds hold the workload
@@ -2227,6 +2231,9 @@ def _build_containers_payload(
     # (container, wanted values, oom_driven) for the apply-threshold step.
     threshold_rows: list[tuple[str, dict, bool]] = []
     drs: list = []
+    # Containers whose Prometheus values are not queried this sync (cooldown, health hold): the
+    # HPA step reads their unknown usage as expected, not as missing data.
+    usage_skipped: set[str] = set()
     for c in kept:
         dr = _decisions.begin(rec, c, cfg, live=prev_res_lookup.get(c.container_name),
                               oom_state=oom_state)
@@ -2257,6 +2264,7 @@ def _build_containers_payload(
                 "limits": dict(cooled.get("limits") or {}),
             }
             source_name = "cooldown"
+            usage_skipped.add(c.container_name)
             dr.source("cooldown", res)
         elif verdict.held:
             held[c.container_name] = verdict.detail
@@ -2287,6 +2295,7 @@ def _build_containers_payload(
                 )
                 dr.omit("health_hold_no_committed_cr")
                 continue
+            usage_skipped.add(c.container_name)
             _log.warning(
                 "  [health-hold] %s/%s/%s: %s — recommendation NOT recomputed; "
                 "the values already committed to the ResourceOverride are kept "
@@ -2921,14 +2930,24 @@ def _build_containers_payload(
             bump_took_effect = final_lim_bytes >= post_bump_lim_bytes and final_lim_bytes > prev_lim_bytes_pre_bump
 
             if bump_took_effect:
-                dr.oom_applied(from_bytes=prev_lim_bytes_pre_bump, to_bytes=final_lim_bytes,
-                               factor=rc.oom_bump_factor)
+                # "From" is the limit the container was running with when it was killed (the
+                # trap), not the limit the pipeline held before the bump: after an earlier bump
+                # the running limit is above the pod template's, which is what the pipeline
+                # starts from under keepLimits / raiseLimitsIfNeeded.
+                from_lim_bytes = ev.trap_limit_bytes or prev_lim_bytes_pre_bump
+                from_txt = _fmt_memory(str(from_lim_bytes)) if from_lim_bytes else "—"
+                if prev_lim_bytes_pre_bump and prev_lim_bytes_pre_bump != from_lim_bytes:
+                    from_txt += f" (pre-bump {_fmt_memory(str(prev_lim_bytes_pre_bump))})"
+                dr.oom_applied(from_bytes=from_lim_bytes, to_bytes=final_lim_bytes,
+                               factor=rc.oom_bump_factor,
+                               pre_bump_bytes=(prev_lim_bytes_pre_bump
+                                               if prev_lim_bytes_pre_bump != from_lim_bytes else None))
                 if oom_floor_enabled:
                     out_floor[c.container_name] = max(
                         prior_floor.get(c.container_name, 0), oom_bump_target_bytes,
                     )
                 history_entry = _format_oom_boost_entry({
-                    "from": _fmt_memory(str(prev_lim_bytes_pre_bump)) if prev_lim_bytes_pre_bump else "—",
+                    "from": _fmt_memory(str(from_lim_bytes)) if from_lim_bytes else "—",
                     "to": _fmt_memory(str(final_lim_bytes)),
                     "bump_factor": rc.oom_bump_factor,
                     "kind": ev.kind,
@@ -2940,11 +2959,10 @@ def _build_containers_payload(
                     # A new event doubles the delay before the floor may decay (capped).
                     out_backoff[name] = min(DECAY_BACKOFF_CAP, prior_backoff.get(name, 1) * 2)
                 _log.info(
-                    "  [oom-bump] %s/%s/%s: %s → %s (trap=%s, ×%g%s)",
+                    "  [oom-bump] %s/%s/%s: %s → %s (×%g%s)",
                     rec.namespace, rec.target_name, c.container_name,
-                    _fmt_memory(str(prev_lim_bytes_pre_bump)) if prev_lim_bytes_pre_bump else "—",
+                    from_txt,
                     _fmt_memory(str(final_lim_bytes)),
-                    _fmt_memory(str(ev.trap_limit_bytes)),
                     rc.oom_bump_factor,
                     f", near-miss at {(ev.peak_ratio or 0) * 100:.0f}% of the limit" if ev.kind == "near-miss" else "",
                 )
@@ -3081,7 +3099,7 @@ def _build_containers_payload(
                 pl, derive_only=derive_only,
                 oom_memory_up=bool(events) or bool(floor_names),
                 oom_containers={p["name"] for p in pl if p["name"] in events or p["name"] in floor_names},
-                oom_limits=oom_limits)
+                oom_limits=oom_limits, usage_skipped=usage_skipped)
         hpa_state["payload"], *hpa_state["rest"], hpa_state["journal"] = _run_hpa(payload)
         hpa_state["probe"] = bool(threshold_rows and prev_res_lookup)
         if hpa_state["probe"]:

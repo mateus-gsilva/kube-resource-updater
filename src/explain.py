@@ -362,6 +362,10 @@ def _stage_line(st: dict, resource: str) -> str:
         if b.get(field) != a.get(field):
             moves.append(f"{field} {_fmt(b.get(field), resource)} -> {_fmt(a.get(field), resource)}")
     extra = {k: v for k, v in detail.items() if v not in (None, False)}
+    if st["stage"] == "oom_bump" and "trap_limit_bytes" in extra:
+        # The stage's before/after is the pipeline's value; the bump itself starts from the limit
+        # the container ran with when it was killed, which can be higher (an earlier bump).
+        extra["running_limit"] = _fmt(extra.pop("trap_limit_bytes"), resource)
     note = f"   ({', '.join(f'{k}={v}' for k, v in extra.items())})" if extra else ""
     return f"      {name} FIRED  {'; '.join(moves)}{note}"
 

@@ -4,6 +4,26 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- A workload in cooldown (or held by the health gate) logged a WARNING per autoscaled resource,
+  "observed usage of the pod's containers is unknown, so the scale-point headroom cannot be
+  checked". Those containers skip the Prometheus fetch on purpose, so the unknown usage is expected,
+  and the request was already held. It is now one INFO line saying the usage was not queried. A
+  usage that should have been read and came back empty is still a WARNING, and the request is held
+  in both cases as before.
+- The `[oom-bump]` log, the `oom-boost-history` annotation and the decision record named the limit
+  the pipeline held before the bump as the bump's origin, which under `keepLimits` and
+  `raiseLimitsIfNeeded` is the pod template's. After a first bump the container runs with the bumped
+  limit, so the second bump read `384Mi → 864Mi` for a container killed at 576Mi. The origin is now
+  the limit the container ran with (`576Mi → 864Mi`); the log adds `(pre-bump 384Mi)` when the two
+  differ, and the decision record keeps it as `pre_bump_bytes`. The written limit and the sticky
+  floor are unchanged. The `trap=` field of the log is gone, since it is now the origin itself.
+
+---
+
 ## 0.4.4 — Rollout on selector change (2026-12-15)
 
 ### Fixed
