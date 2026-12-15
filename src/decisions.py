@@ -320,8 +320,13 @@ class ContainerDecision:
         """What a safety signal (`mem_peak`, `near_miss`, `cpu_throttle`) measured and decided."""
         self.safety[signal] = {k: v for k, v in facts.items() if v is not None}
 
-    def oom_applied(self, *, from_bytes: int, to_bytes: int, factor: float) -> None:
+    def oom_applied(self, *, from_bytes: int, to_bytes: int, factor: float,
+                    pre_bump_bytes: int | None = None) -> None:
+        """`from_bytes` is the limit the container ran with when it was killed; `pre_bump_bytes`
+        the limit the pipeline held before the bump, recorded only when it differs."""
         self.oom_bump = {"from_bytes": from_bytes, "to_bytes": to_bytes, "factor": factor}
+        if pre_bump_bytes:
+            self.oom_bump["pre_bump_bytes"] = pre_bump_bytes
 
     def note_query(self, kind: str, result: str, seconds: float, series: int | None) -> None:
         self.queries.append({"kind": kind, "result": result, "series": series,

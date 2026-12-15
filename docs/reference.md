@@ -151,7 +151,7 @@ INFO  === my-app ===  (workloads=2)
 INFO    my-app-api  containers=1
 INFO    my-app-worker  containers=2
 INFO  [oom] detected 1 fresh OOM event(s) across 1 workload(s); memory will be bumped where dedupe says new.
-INFO    [oom-bump] my-app/my-app-worker/worker: 256Mi → 384Mi (trap=256Mi, ×1.5)
+INFO    [oom-bump] my-app/my-app-worker/worker: 256Mi → 384Mi (×1.5)
 INFO  [OK] my-app: manifests/kube-resource-updater/my-app.resource-override.yaml
 INFO    my-app-api/api  req=cpu:280m (+18%) mem:412Mi (+12%)  lim=cpu:1120m (+20%) mem:1236Mi
 INFO    my-app-worker/worker  req=cpu:120m (+5%) mem:128Mi  lim=cpu:480m mem:384Mi (+50%)
@@ -164,7 +164,7 @@ INFO  -> namespaces: my-app
 
 Key lines:
 - `[config] cpu / mem` — effective defaults after annotations resolve
-- `[oom-bump]` — fresh OOMKilled was detected; this sync bumps the limit
+- `[oom-bump]` — fresh OOMKilled was detected; this sync bumps the limit, from the limit the container ran with (`576Mi (pre-bump 384Mi) → 864Mi` when the pipeline held a different value before the bump)
 - `[OK] my-app: ...resource-override.yaml` — one CR file per namespace; one document per workload inside
 - `MR: ...` — the GitLab MR URL (or `Pushed:` URL when `createMr: false`)
 
@@ -1550,7 +1550,7 @@ The request scales proportionally so `lim / req` stays at `memoryLimitMultiplier
 |---|---|---|
 | `kube-resource-updater.io/oom-floor.<container>` | quantity (e.g. `760Mi`) | Sticky minimum. Every subsequent sync clamps memory request/limit UP to this value. Only written when `oomFloorEnabled` resolves true. |
 | `kube-resource-updater.io/oom-last-event.<container>` | RFC3339Z | Durable dedupe — the bump fires only when a more-recent OOM `finishedAt` is observed. |
-| `kube-resource-updater.io/oom-boost-history.<container>` | multi-line, FIFO 10 | Audit trail. Each line: `<RFC3339Z> <from>→<to> (×<factor>)`. Older entries roll off. |
+| `kube-resource-updater.io/oom-boost-history.<container>` | multi-line, FIFO 10 | Audit trail. Each line: `<RFC3339Z> <from>→<to> (×<factor>)`, `<from>` being the limit the container ran with when it was killed. Older entries roll off. |
 
 ### Convergence example
 
