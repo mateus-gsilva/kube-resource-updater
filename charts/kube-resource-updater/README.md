@@ -39,7 +39,7 @@ The chart is published to GHCR as an OCI artifact; the default `image.repository
 
 ```console
 helm install kube-resource-updater \
-  oci://ghcr.io/mateus-gsilva/charts/kube-resource-updater --version 0.4.4 \
+  oci://ghcr.io/mateus-gsilva/charts/kube-resource-updater --version 0.5.0 \
   --namespace kube-resource-updater --create-namespace \
   --values my-values.yaml
 ```

@@ -4,7 +4,7 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
-## Unreleased
+## 0.5.0 — In-place pod resize (2026-12-15)
 
 ### Added
 
