@@ -13,14 +13,19 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
   subresource (Kubernetes 1.35+ GA) instead of restarting them, so singletons, StatefulSets and JVMs
   get the new requests without a restart. Opt-in per workload with the
   `kube-resource-updater.inPlaceResize` annotation (workload > Namespace > `defaultEnabled`), like
-  autoRollout. Requests only unless `webhook.inPlaceResize.limits`; the target is computed by the
+  autoRollout. Requests and limit increases (an OOM bump reaches the pod at once); limit decreases
+  only with `webhook.inPlaceResize.limits`, else they wait for the next restart; the target is computed by the
   admission code itself; the QoS class never changes; containers with a `RestartContainer` resize
   policy are skipped unless `allowRestartContainer`. Only pods the mutating webhook would admit are
   resized (its namespaceSelector and objectSelector are passed to it). A workload opted in here is
   not restarted on a CR change: it falls back to the autoRollout restart (when enabled for it) only
-  for pods the kubelet reports `Infeasible`, a limit increase held back by `limits: false` (an OOM
-  bump must still reach the pod), or a change that cannot be applied in place. Needs Kubernetes
-  1.33+: the chart checks the version and the webhook checks for `pods/resize` at start. Paced per workload
+  for pods the kubelet reports `Infeasible` or a change that cannot be applied in place. Needs
+  Kubernetes 1.33+: the chart checks the version and the webhook checks for `pods/resize` at start.
+  Upgrade note: `helm template` without a cluster uses the Helm client's built-in Kubernetes
+  version; on Helm 3 clients where that is older than 1.33, rendering with
+  `webhook.inPlaceResize.enabled: true` fails unless `--kube-version` or
+  `webhook.inPlaceResize.skipKubeVersionCheck: true` is passed (Argo CD passes the cluster's
+  version). Paced per workload
   (`maxConcurrent`, `podIntervalSeconds`, debounce), one resize per pod across webhook replicas
   (`resourceVersion`-guarded PATCH), never on webhook start. RBAC (`pods` get/list, `pods/resize`
   patch) is rendered only when enabled. New metrics `resource_updater_webhook_inplace_resized_total`,

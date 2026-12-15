@@ -1155,14 +1155,15 @@ webhook:
   ## autoRollout is enabled for it) only for a change that cannot be applied in
   ## place: the kubelet reports the resize Infeasible, the apiserver rejects it,
   ## or a safety rule skips it (QoS class change, RestartContainer resizePolicy,
-  ## request above the limit, a limit INCREASE with `limits: false`, removed or
-  ## non cpu/memory resource, a Pending pod). Deferred resizes are left to the
+  ## request above the limit, a removed limit or request, a non cpu/memory
+  ## resource, a Pending pod). Deferred resizes are left to the
   ## kubelet, which retries. Only pods the mutating webhook would admit are
   ## touched (its namespaceSelector and objectSelector are passed along).
   ##
-  ## Requests only by default: runtimes such as the JVM, .NET and Node size heap
-  ## and threads from the LIMIT at start and do not re-read it; a limit decrease
-  ## then applies at the next restart, a limit increase (OOM bump) restarts.
+  ## Requests and limit INCREASES by default (an OOM bump reaches the pod at
+  ## once). Runtimes such as the JVM, .NET and Node size heap and threads from
+  ## the LIMIT at start and do not re-read it, so a limit decrease (or a limit
+  ## added where there was none) waits for the next restart unless `limits: true`.
   ## Needs Kubernetes 1.33+ (render fails otherwise, see skipKubeVersionCheck). The values are computed by the same code
   ## as admission, so a resized pod gets exactly what a new pod would.
   inPlaceResize:
@@ -1170,7 +1171,7 @@ webhook:
     enabled: false
     ## @param webhook.inPlaceResize.defaultEnabled Release-wide default of the opt-in when neither the workload nor its Namespace sets the `kube-resource-updater.inPlaceResize` annotation. Needs `enabled: true`.
     defaultEnabled: false
-    ## @param webhook.inPlaceResize.limits Also resize cpu/memory LIMITS in place. Off by default: JVM/.NET/Node runtimes derive heap and threads from the limit at start and will not see the new value.
+    ## @param webhook.inPlaceResize.limits Also LOWER (or add) cpu/memory limits in place; limit increases are always applied. Off by default: JVM/.NET/Node runtimes derive heap and threads from the limit at start, so a lower limit could OOM a heap sized for the old one.
     limits: false
     ## @param webhook.inPlaceResize.allowRestartContainer Resize containers whose `resizePolicy` for a changed resource is `RestartContainer` (the kubelet restarts that container). Off: such containers are skipped and fall back to the rollout.
     allowRestartContainer: false

@@ -43,23 +43,26 @@ cannot be brought in line in place:
   - `restart_policy`         a changed resource has `resizePolicy: RestartContainer`
                              and `allowRestartContainer` is off;
   - `request_exceeds_limit`  the new request is above the limit that stays;
-  - `limit_increase`         a limit goes UP (or is removed) and `limits` is off:
-                             an OOM / throttle bump only reaches the container
-                             through a restart (a container restart reuses the
-                             pod spec), so it is not held back. Requests are
-                             still resized in place first;
+  - `limit_removal`          the CR removes a limit: a limit cannot be removed in
+                             place. The other changes are still resized first;
   - `memory_limit_decrease`  `limits` on, memory limit lowered with a
                              NotRequired policy on a server older than 1.35
                              (rejected there);
-  - `unsupported_change`     a request/limit is removed (limits on), or a
-                             resource other than cpu/memory changes;
+  - `unsupported_change`     a request is removed, or a resource other than
+                             cpu/memory changes;
   - `pod_not_running`        a pod admitted before the change is not Running
                              (Pending): nothing can be resized until it runs;
-  - `api_error` / `stale_cache`  listing the pods or reading the CRs kept
-                             failing / the CR cache stayed behind the apiserver.
+  - `api_error`              listing the pods or reading the CRs kept failing.
 
-A limit DECREASE with `limits` off is held (INFO): the pod keeps the higher limit
-until its next natural restart. `Deferred` is not a fallback: the kubelet keeps
+A CR cache that stays behind the apiserver is never a fallback: the job is
+dropped and the cache's catch-up event reschedules it (a restart from a stale
+replica would not be deduplicated against a replica that resized in place, and
+pods it admits would get the old values).
+
+With `limits` off a limit INCREASE is applied in place (an OOM / throttle bump
+reaches the container at once; a runtime that sized itself from the old limit is
+no worse off), while a DECREASE, or a limit added where there was none, is held
+(INFO): it applies at the next natural restart. `Deferred` is not a fallback: the kubelet keeps
 retrying. With autoRollout off (or not enabled for the workload) a fallback is a
 WARNING and a metric only.
 
@@ -68,9 +71,10 @@ Safety rules:
   - The target is computed by `build_patches`, the very function the admission
     path uses, from the CRs the cache holds now, so a resized pod ends up with
     exactly the resources a new pod would be admitted with.
-  - Only cpu/memory REQUESTS are changed by default. Limits only with
-    `webhook.inPlaceResize.limits: true`: JVM/.NET/Node runtimes size heap and
-    threads from the limit at start and never re-read it.
+  - By default cpu/memory requests and limit INCREASES are changed; lowering or
+    adding a limit needs `webhook.inPlaceResize.limits: true`: JVM/.NET/Node
+    runtimes size heap and threads from the limit at start and never re-read it,
+    so a lower limit could OOM a heap sized for the old one.
   - Per container: a container a rule skips keeps its values (and its pod falls
     back), the other containers of the pod are still resized, as long as the
     pod's QoS class does not change (checked on the result, pod level).
@@ -143,8 +147,8 @@ NAME_LABEL = "kubernetes.io/metadata.name"
 
 RESULTS = ("applied", "in_progress", "deferred", "infeasible", "deduplicated", "skipped", "error")
 FALLBACK_REASONS = ("infeasible", "rejected", "unsupported_cluster", "qos_change", "restart_policy",
-                    "request_exceeds_limit", "limit_increase", "memory_limit_decrease",
-                    "unsupported_change", "pod_not_running", "api_error", "stale_cache")
+                    "request_exceeds_limit", "limit_removal", "memory_limit_decrease",
+                    "unsupported_change", "pod_not_running", "api_error")
 
 
 # --------------------------------------------------------------------------- #
@@ -245,10 +249,12 @@ class ResizePlan:
     before: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
     # (container, reason): containers (or "*" = the pod) that need a restart to
     # match admission. Some are skipped entirely (`skipped`), others are resized
-    # in part (a held limit increase): reason in FALLBACK_REASONS.
+    # in part (a removed limit): reason in FALLBACK_REASONS.
     fallbacks: list[tuple[str, str]] = field(default_factory=list)
     # containers whose limit DECREASE waits for the next restart (limits off)
     held_limits: list[str] = field(default_factory=list)
+    # containers that get a limit where they had none; held like a decrease (limits off)
+    added_limits: list[str] = field(default_factory=list)
 
     @property
     def skipped(self) -> list[tuple[str, str]]:
@@ -306,25 +312,29 @@ def plan_resize(pod: dict, overrides: list[ResourceOverride], *,
         if (req_keys | lim_keys) - set(RESIZABLE) or req_removed:
             plan.fallbacks.append((name, "unsupported_change"))
             continue
-        if allow_limits:
-            if lim_removed:
-                # A limit cannot be removed in place: requests go, the pod restarts.
-                plan.fallbacks.append((name, "unsupported_change"))
-                lim_changed = {}
-            elif not allow_memory_limit_decrease and "memory" in lim_changed \
+        if lim_removed:
+            # A limit cannot be removed in place (and removing one is not an increase
+            # that can be applied safely): the rest goes in place, the pod restarts.
+            plan.fallbacks.append((name, "limit_removal"))
+            lim_changed = {}
+        elif allow_limits:
+            if not allow_memory_limit_decrease and "memory" in lim_changed \
                     and cur_lim.get("memory") is not None \
                     and _greater(cur_lim["memory"], lim_changed["memory"]) \
                     and _policy(c, "memory") != "RestartContainer":
                 plan.fallbacks.append((name, "memory_limit_decrease"))
                 continue
-        elif lim_keys:
-            increase = bool(lim_removed) or any(
-                k in cur_lim and _greater(v, cur_lim[k]) for k, v in lim_changed.items())
-            if increase:
-                plan.fallbacks.append((name, "limit_increase"))
-            else:
+        elif lim_changed:
+            # limits off: an INCREASE is applied in place (a runtime that sized itself
+            # from the old limit is no worse off, and an OOM / throttle bump reaches
+            # the container now); a decrease, or a limit added where there was none,
+            # waits for the next natural restart.
+            raised = {k: v for k, v in lim_changed.items() if k in cur_lim and _greater(v, cur_lim[k])}
+            if any(k not in cur_lim for k in lim_changed):
+                plan.added_limits.append(name)
+            if any(k in cur_lim and k not in raised for k in lim_changed):
                 plan.held_limits.append(name)
-            lim_changed = {}
+            lim_changed = raised
         if not req_changed and not lim_changed:
             continue
         new_req = {**cur_req, **req_changed}
@@ -402,15 +412,20 @@ def _actuated(pod: dict, containers: Iterable[str] | None = None) -> bool:
     return True
 
 
+def _reported_containers(pod: dict) -> list[str]:
+    """Containers whose status reports resources (a crash-looping or terminated
+    container may report none: it cannot show a resize either way)."""
+    return [s.get("name") for s in (pod.get("status") or {}).get("containerStatuses") or []
+            if s.get("resources")]
+
+
 def _resize_underway(pod: dict) -> bool:
     """A resize is pending or in progress on this pod (whoever issued it): a resize
-    condition is set, or the status reports resources that lag the spec."""
+    condition is set, or a reported container's resources lag the spec."""
     if resize_state(pod)[0] != "none":
         return True
-    statuses = (pod.get("status") or {}).get("containerStatuses") or []
-    if not any(s.get("resources") for s in statuses):
-        return False  # kubelet does not report resources: nothing to compare
-    return not _actuated(pod, [s.get("name") for s in statuses if s.get("resources")])
+    reported = _reported_containers(pod)
+    return bool(reported) and not _actuated(pod, reported)
 
 
 def label_selector_matches(selector: dict | None, labels: dict | None) -> bool:
@@ -742,10 +757,14 @@ class InPlaceResizer:
         if state == "stale":
             job.stale_defers += 1
             if job.stale_defers >= _STALE_CACHE_DEFERS:
+                # Never a restart: another replica with a current cache resizes these
+                # pods (no rolled-for marker would dedupe our restart), and pods this
+                # replica admitted from its stale cache would get the old values. The
+                # cache's catch-up event reschedules the workload here.
                 _log.warning("[resize] %s/%s %s: CR cache still behind the apiserver after %d "
-                             "checks — giving up the in-place resize", namespace, kind, name,
-                             job.stale_defers)
-                self._give_up(key, job, "stale_cache")
+                             "checks — dropping this resize; the cache's catch-up event "
+                             "reschedules it", namespace, kind, name, job.stale_defers)
+                self._drop(key, job)
             return False
         if state == "error":
             return self._start_error(key, job, now, "reading the ResourceOverrides")
@@ -858,6 +877,10 @@ class InPlaceResizer:
                 _log.info("[resize] %s/%s: limit decrease of %s not applied in place "
                           "(webhook.inPlaceResize.limits=false); it applies at the next restart",
                           namespace, pod_name, ", ".join(sorted(plan.held_limits)))
+            if plan.added_limits:
+                _log.info("[resize] %s/%s: limit added to %s (none before) not applied in place "
+                          "(webhook.inPlaceResize.limits=false); it applies at the next restart",
+                          namespace, pod_name, ", ".join(sorted(plan.added_limits)))
             if not plan.changes:
                 state = resize_state(pod)[0]
                 if state == "infeasible":
@@ -955,7 +978,7 @@ class InPlaceResizer:
                 _log.warning("[resize] %s/%s: resize actuation error: %s",
                              namespace, pod_name, message or "(no message)")
                 result = "error"
-            elif state == "none" and _actuated(pod, containers or None):
+            elif state == "none" and _actuated(pod, containers or _reported_containers(pod)):
                 result = "applied"
         if result is None and now >= deadline:
             result = "in_progress"

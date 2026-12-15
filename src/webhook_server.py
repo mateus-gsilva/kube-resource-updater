@@ -482,7 +482,11 @@ def _build_triggers(ns_cache, custom_objects_api, *, auto_rollout: dict,
     in_place = dict(in_place_resize or {})
     cr_cache_ref: list = []
     resizer: InPlaceResizer | None = None
-    if in_place.get("enabled"):
+    if in_place.get("enabled") and in_place.get("scope_invalid"):
+        _log.error("[resize] WEBHOOK_IN_PLACE_RESIZE_SCOPE is not a JSON object: the webhook cannot "
+                   "tell which pods admission patches, so in-place resize is NOT started; "
+                   "autoRollout handles every workload as without it")
+    elif in_place.get("enabled"):
         core = client.CoreV1Api()
         if not _resize_supported(core):
             _log.warning("[resize] webhook.inPlaceResize.enabled=true but the apiserver does not serve "

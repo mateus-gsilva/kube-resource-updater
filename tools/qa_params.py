@@ -22613,9 +22613,9 @@ def section_in_place_resize() -> None:
            _res(_smp_resize(pod, body))["requests"], _res(admitted)["requests"])
     ro_lim_only = _ro(req={"cpu": "90m", "memory": "608Mi"}, lim={"cpu": "2", "memory": "1Gi"})
     p_lo = R.plan_resize(pod, [ro_lim_only])
-    _check("[limits] a limits-only INCREASE with limits off → nothing patched in place, fallback "
-           "limit_increase (the restart delivers it)",
-           (p_lo.changes, p_lo.fallback_reason), ({}, "limit_increase"))
+    _check("[limits] a limits-only INCREASE with limits off → applied in place (N2), no fallback",
+           (p_lo.changes, p_lo.fallback_reason),
+           ({"app": {"requests": {}, "limits": {"cpu": "2"}}}, None))
     p_ld = R.plan_resize(pod, [_ro(req={"cpu": "90m", "memory": "608Mi"}, lim={"cpu": "500m", "memory": "1Gi"})])
     _check("[limits] a limits-only DECREASE with limits off → held, no patch, no fallback",
            (p_ld.changes, p_ld.fallback_reason, p_ld.held_limits), ({}, None, ["app"]))
@@ -22644,7 +22644,9 @@ def section_in_place_resize() -> None:
            "Burstable")
 
     # ── 4. request > limit, removal, restart policy ────────────────────────
-    p_x = R.plan_resize(pod, [_ro(req={"cpu": "2", "memory": "608Mi"}, lim={"cpu": "3", "memory": "1Gi"})])
+    # Since limit increases apply in place a valid CR cannot reach this; the guard
+    # stays as defence in depth (a CR the CRD's CEL rule would reject: request > limit).
+    p_x = R.plan_resize(pod, [_ro(req={"cpu": "2", "memory": "608Mi"}, lim={"cpu": "1", "memory": "1Gi"})])
     _check("[limit-guard] new request above the limit that stays → skipped request_exceeds_limit",
            (p_x.changes, ("app", "request_exceeds_limit") in p_x.fallbacks), ({}, True))
     p_rm = R.plan_resize(pod, [_ro(req={"cpu": "50m"}, lim={"cpu": "1", "memory": "1Gi"})])
@@ -22953,7 +22955,7 @@ def section_in_place_resize() -> None:
                                        "WEBHOOK_IN_PLACE_RESIZE_MAX_CONCURRENT": "x"}),
            {"enabled": True, "default_enabled": False, "limits": True, "allow_restart_container": False,
             "debounce_seconds": 30, "max_concurrent": 1, "pod_interval_seconds": 2,
-            "observe_timeout_seconds": 120, "scope": None})
+            "observe_timeout_seconds": 120, "scope": None, "scope_invalid": False})
     from src.overrides import KNOWN_KEYS, parse_annotations
     _check("[annotation] inPlaceResize is a known key and parses as a bool",
            ("inPlaceResize" in KNOWN_KEYS,
@@ -23026,11 +23028,20 @@ def section_in_place_resize() -> None:
               nc.labels("acme"))[1])(__import__("src.webhook_cache", fromlist=["x"]).NamespaceCache(_MM())),
           {"team": "a"})
 
-    # R2 — a held limit INCREASE is a fallback; a decrease stays held
+    # R2 / N2 — with limits off a limit INCREASE is applied in place (an OOM bump
+    # reaches the pod at once); a decrease stays held; a removal falls back
     up = _ro(req={"cpu": "63m", "memory": "443Mi"}, lim={"cpu": "1", "memory": "2Gi"})
     p_up = R.plan_resize(pod, [up])
-    _check("[limits] held limit INCREASE (OOM bump) → requests resized AND fallback limit_increase",
-           (sorted(p_up.changes), p_up.fallback_reason), (["app"], "limit_increase"))
+    _check("[limits] limit INCREASE (OOM bump), limits off → requests AND the raised limit resized in place, "
+           "no fallback",
+           (p_up.body()["spec"]["containers"], p_up.fallback_reason),
+           ([{"name": "app", "resources": {"requests": {"cpu": "63m", "memory": "443Mi"},
+                                           "limits": {"memory": "2Gi"}}}], None))
+    mixed = _ro(req={"cpu": "63m", "memory": "443Mi"}, lim={"cpu": "500m", "memory": "2Gi"})
+    p_mx = R.plan_resize(pod, [mixed])
+    _check("[limits] mixed: memory limit up applied, cpu limit down held",
+           (p_mx.changes["app"]["limits"], p_mx.held_limits, p_mx.fallback_reason),
+           ({"memory": "2Gi"}, ["app"], None))
     _check("[limits] held limit DECREASE stays held, no fallback (unchanged)",
            (sorted(plan.changes), plan.fallback_reason), (["app"], None))
     rt = _rollout(wl_ann)
@@ -23040,17 +23051,23 @@ def section_in_place_resize() -> None:
     rz.handle_event("MODIFIED", up, old)
     rz._observe_timeout = _dt.timedelta(seconds=1)
     rz.drain()
-    _check("[limits] trigger: requests patched in place, restart scheduled to deliver the new limit",
-           (len(core.patches), sorted(rt._pending)), (1, [("acme", "Deployment", "api")]))
+    _check("[limits] trigger: requests and the raised limit patched in place, NO restart",
+           (len(core.patches), core.pods["api-abc-1"]["spec"]["containers"][0]["resources"]["limits"],
+            sorted(rt._pending)), (1, {"cpu": "1", "memory": "2Gi"}, []))
     clr = _ro(req={"cpu": "63m", "memory": "443Mi"}, lim={})
-    _check("[limits] CR clears the limits (limits_set, {}) with limits off → limit_increase fallback",
-           R.plan_resize(pod, [clr]).fallback_reason, "limit_increase")
+    _check("[limits] CR clears the limits (limits_set, {}) with limits off → limit_removal fallback",
+           R.plan_resize(pod, [clr]).fallback_reason, "limit_removal")
+    # N5 — a limit the CR adds where none existed is "added", not a "decrease"
+    bpod2 = _pod("api-abc-1", p_req, {"cpu": "1"})
+    p_add = R.plan_resize(bpod2, [_ro(req=p_req, lim={"cpu": "1", "memory": "1Gi"})])
+    _safe("[limits] a limit added where none existed (limits off) → held as 'added', not as a decrease",
+          lambda: (p_add.held_limits, p_add.added_limits, p_add.fallback_reason), ([], ["app"], None))
 
     # parity — CR clears limits / container without resources
     adm_clr = _json_patch(pod, patches_to_jsonpatch(build_patches(pod, [clr])))
     p_clr = R.plan_resize(pod, [clr], allow_limits=True)
-    _check("[parity] CR clears limits, limits on: limits cannot be removed in place → unsupported_change",
-           (p_clr.fallback_reason, "limits" in _res(adm_clr)), ("unsupported_change", False))
+    _check("[parity] CR clears limits, limits on: limits cannot be removed in place → limit_removal",
+           (p_clr.fallback_reason, "limits" in _res(adm_clr)), ("limit_removal", False))
     _check("[parity] ...the requests patched equal admission's",
            _res(_smp_resize(pod, p_clr.body()))["requests"], _res(adm_clr)["requests"])
     nores = _pod("api-abc-1")
@@ -23097,7 +23114,44 @@ def section_in_place_resize() -> None:
     _safe("[wiring] enabled but the cluster has no pods/resize → resizer disabled at start",
           lambda: _wire({"enabled": True}, supported=False).resizer, None)
 
-    # R4 — finish vs schedule race
+    # N1 — a replica whose CR cache stays behind never falls back to a restart
+    metrics_mock.reset_mock()
+    core = FakeCore([_pod("api-abc-1", p_req, p_lim)])
+    ra = _resizer(core, [new], cr_get=lambda ns, n: new,
+                  custom_api=_MM(**{"get_namespaced_custom_object.return_value": {"metadata": {"generation": 2}}}))
+    _run_job(ra, old, new)                                    # replica A: current cache, resizes
+    rt_b = _rollout(wl_ann)
+    custom_b = _MM(**{"get_namespaced_custom_object.return_value": {"metadata": {"generation": 3}}})
+    rb = _resizer(core, [new], apps=_apps(wl_ann), rollout=rt_b, cr_get=lambda ns, n: new, custom_api=custom_b)
+    _run_job(rb, old, new, max_ticks=200)                     # replica B: watch stalled at gen 2
+    _check("[stale] two replicas: A resized in place; B (cache stuck behind) gives up WITHOUT a restart",
+           (len(core.patches), sorted(rt_b._pending), rb.stats(),
+            _metric("resource_updater_webhook_inplace_fallback_total", reason="stale_cache")),
+           (1, [], (0, 0), 0))
+    rb.handle_event("MODIFIED", _ro(req={"cpu": "50m", "memory": "443Mi"}, lim=p_lim, gen=3), new)
+    _check("[stale] B's catch-up event reschedules the workload", rb.stats()[0], 1)
+
+    # N3 — malformed scope env disables the resizer instead of stranding workloads
+    env_bad = _main._in_place_resize_env({"WEBHOOK_IN_PLACE_RESIZE_ENABLED": "true",
+                                          "WEBHOOK_IN_PLACE_RESIZE_SCOPE": "{not json"})
+    _safe("[scope] malformed WEBHOOK_IN_PLACE_RESIZE_SCOPE → flagged invalid",
+          lambda: (env_bad.get("scope_invalid"), env_bad.get("scope")), (True, None))
+    _safe("[scope] ...and the resizer is not built, rollout keeps its workloads (no in-place predicate)",
+          lambda: (lambda t: (t.resizer, t.rollout._in_place_enabled))(_wire(env_bad)), (None, None))
+
+    # N4 — a container without status resources does not hold the slot
+    cl = _pod("api-abc-1", {"cpu": "63m", "memory": "443Mi"}, p_lim)
+    cl["status"]["containerStatuses"] = [
+        {"name": "app", "resources": {"requests": {"cpu": "63m", "memory": "443Mi"}, "limits": p_lim}},
+        {"name": "sidecar"}]                                  # crash-looping: no resources reported
+    core = FakeCore([cl])
+    rz = _resizer(core, [new])
+    job4 = R._Job(fire_at=t0, queue=[], walk_markers={}, in_flight={"api-abc-1": (t0 + _dt.timedelta(seconds=120), ())})
+    rz._jobs[("acme", "Deployment", "api")] = job4
+    rz._observe(("acme", "Deployment", "api"), job4, "api-abc-1", t0)
+    _check("[budget] a pod counted for another replica's resize is released once the reported containers "
+           "match, even with a container that reports no resources", job4.in_flight, {})
+
     core = FakeCore([_pod("api-abc-1", p_req, p_lim)])
     rz = _resizer(core, [new])
     rz.seed([old])

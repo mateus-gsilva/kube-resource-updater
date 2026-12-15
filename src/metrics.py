@@ -146,9 +146,9 @@ CATALOG: tuple[Spec, ...] = (
        "Workload resizes that could not be completed in place and fell back to autoRollout (or to a "
        "warning when it is not enabled), by reason.", ("reason",),
        known=tuple((r,) for r in ("infeasible", "rejected", "unsupported_cluster", "qos_change",
-                                  "restart_policy", "request_exceeds_limit", "limit_increase",
+                                  "restart_policy", "request_exceeds_limit", "limit_removal",
                                   "memory_limit_decrease", "unsupported_change", "pod_not_running",
-                                  "api_error", "stale_cache"))),
+                                  "api_error"))),
     _c(PW + "rollout_errors_total",
        "autoRollout failures by reason (restart_failed | status_read_errors).", ("reason",),
        known=(("restart_failed",), ("status_read_errors",))),

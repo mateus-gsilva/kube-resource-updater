@@ -932,6 +932,9 @@ def cmd_webhook(args: argparse.Namespace) -> int:
     return 0
 
 
+_SCOPE_INVALID = object()
+
+
 def _in_place_resize_env(env) -> dict:
     """`webhook.inPlaceResize.*` as the chart passes it (WEBHOOK_IN_PLACE_RESIZE_*).
     Defaults mirror the chart; a malformed number falls back to its default."""
@@ -946,7 +949,7 @@ def _in_place_resize_env(env) -> dict:
 
     def _scope(raw: str | None) -> dict | None:
         # The pod webhook's namespaceSelector + objectSelector as the chart
-        # rendered them. Unparseable = refuse to guess: match nothing.
+        # rendered them. Unparseable → _SCOPE_INVALID.
         if not raw:
             return None
         try:
@@ -954,11 +957,9 @@ def _in_place_resize_env(env) -> dict:
         except ValueError:
             parsed = None
         if not isinstance(parsed, dict):
-            _log.error("[resize] WEBHOOK_IN_PLACE_RESIZE_SCOPE is not a JSON object; "
-                       "no pod is considered in the admission scope")
-            return {"namespaceSelector": {"matchExpressions": [
-                {"key": "kubernetes.io/metadata.name", "operator": "DoesNotExist"}]}}
+            return _SCOPE_INVALID
         return parsed
+    scope = _scope(env.get("WEBHOOK_IN_PLACE_RESIZE_SCOPE"))
     return {
         "enabled": _flag("WEBHOOK_IN_PLACE_RESIZE_ENABLED"),
         "default_enabled": _flag("WEBHOOK_IN_PLACE_RESIZE_DEFAULT_ENABLED"),
@@ -968,7 +969,10 @@ def _in_place_resize_env(env) -> dict:
         "max_concurrent": _int("WEBHOOK_IN_PLACE_RESIZE_MAX_CONCURRENT", 1),
         "pod_interval_seconds": _int("WEBHOOK_IN_PLACE_RESIZE_POD_INTERVAL_SECONDS", 2),
         "observe_timeout_seconds": _int("WEBHOOK_IN_PLACE_RESIZE_OBSERVE_TIMEOUT_SECONDS", 120),
-        "scope": _scope(env.get("WEBHOOK_IN_PLACE_RESIZE_SCOPE")),
+        "scope": None if scope is _SCOPE_INVALID else scope,
+        # A scope the webhook cannot read disables the resizer (see _build_triggers):
+        # guessing it could resize pods admission never patches.
+        "scope_invalid": scope is _SCOPE_INVALID,
     }
 
 
