@@ -3978,6 +3978,13 @@ _SELECTOR_LABEL_KEYS = (
     "app.kubernetes.io/component",
 )
 
+# Labels that change per rollout, per chart version or per Job run: never part of a CR selector.
+_VOLATILE_POD_LABELS = frozenset({
+    "pod-template-hash", "controller-revision-hash", "statefulset.kubernetes.io/pod-name",
+    "controller-uid", "job-name", "batch.kubernetes.io/controller-uid", "batch.kubernetes.io/job-name",
+    "app.kubernetes.io/version", "app.kubernetes.io/managed-by", "helm.sh/chart",
+})
+
 
 def _derive_selector(rec) -> dict[str, str]:
     """Pick the most distinguishing stable subset of labels from the workload's
@@ -3991,21 +3998,32 @@ def _derive_selector(rec) -> dict[str, str]:
     fell back to "last write wins" with a `[mutate] container memcached
     matched by multiple overrides` warning per admission.
 
-    Fallback (workloads with NONE of the recommended labels — raw kustomize,
-    plain manifests): `app.kubernetes.io/name: <workload-name>`. Same as
-    pre-1.4.1 behaviour for that case.
+    Workloads with NONE of the recommended labels on their PodTemplate (raw
+    kustomize, plain manifests, charts using `app:` / `run:`): the workload's
+    own `spec.selector.matchLabels`, which the API server guarantees every pod
+    of the workload carries. Without it (a CronJob, or a caller that did not
+    capture it) the legacy guess `app.kubernetes.io/instance: <release>` or
+    `app.kubernetes.io/name: <workload-name>` is used only when the template
+    actually carries that label; otherwise the template's stable labels. A
+    guessed label the pods do not carry makes a CR that never matches a pod:
+    nothing is applied and nothing is restarted, silently.
     """
-    selector = {}
-    for k in _SELECTOR_LABEL_KEYS:
-        v = rec.pod_template_labels.get(k) if hasattr(rec, "pod_template_labels") else None
-        if v:
-            selector[k] = v
+    template = dict(getattr(rec, "pod_template_labels", None) or {})
+    selector = {k: template[k] for k in _SELECTOR_LABEL_KEYS if template.get(k)}
     if selector:
         return selector
-    # Legacy path: workload has no app.kubernetes.io/* labels we can use.
+    workload_selector = dict(getattr(rec, "selector_match_labels", None) or {})
+    if workload_selector:
+        return workload_selector
+    # Legacy guesses, kept only where the pods really carry the label (or the template is unknown).
     if rec.helm_release:
-        return {"app.kubernetes.io/instance": rec.helm_release}
-    return {"app.kubernetes.io/name": rec.target_name}
+        legacy = {"app.kubernetes.io/instance": rec.helm_release}
+    else:
+        legacy = {"app.kubernetes.io/name": rec.target_name}
+    if not template or all(template.get(k) == v for k, v in legacy.items()):
+        return legacy
+    stable = {k: v for k, v in template.items() if k not in _VOLATILE_POD_LABELS}
+    return stable or legacy
 
 
 def _cr_relpath(e: WebhookEntry, cr_path: str) -> str:

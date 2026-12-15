@@ -57,6 +57,10 @@ class WorkloadRecommendation:
     # labels (not the workload's own metadata.labels) because those are
     # what the pods inherit and what the CR's matchLabels run against.
     pod_template_labels: dict[str, str] = field(default_factory=dict)
+    # The workload's own `spec.selector.matchLabels` (Deployment, StatefulSet, DaemonSet; empty
+    # for a CronJob). The API server guarantees every pod of the workload carries these labels, so
+    # it is the selector of last resort when the template has none of the recommended labels.
+    selector_match_labels: dict[str, str] = field(default_factory=dict)
     # Init container names captured at discovery for log visibility — the
     # actual filter happens implicitly because `containers` only holds the
     # regular spec.containers list (init containers were never written to
@@ -220,6 +224,8 @@ def list_workloads_in_namespace(
                 # at the template level by some Helm charts).
                 tmpl_meta = (tmpl.metadata if tmpl else None)
                 pod_template_labels = (tmpl_meta.labels if tmpl_meta else None) or {}
+                wl_selector = getattr(getattr(item, "spec", None), "selector", None)
+                selector_match_labels = getattr(wl_selector, "match_labels", None) or {}
                 results.append(WorkloadRecommendation(
                     name=item.metadata.name,
                     namespace=namespace,
@@ -229,6 +235,7 @@ def list_workloads_in_namespace(
                     helm_release=release,
                     annotations=dict(annotations),
                     pod_template_labels=dict(pod_template_labels),
+                    selector_match_labels=dict(selector_match_labels),
                     init_container_names=init_names,
                 ))
         except Exception as exc:

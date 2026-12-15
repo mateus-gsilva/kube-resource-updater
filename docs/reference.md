@@ -1101,7 +1101,7 @@ metadata:
   ...
 ```
 
-The selector is derived from the workload's PodTemplate labels in priority order: `app.kubernetes.io/instance` → `app.kubernetes.io/name` → `app.kubernetes.io/component`. Loki specifically motivated using all three: its chart deploys four StatefulSets sharing `instance` and `name`, and only `component` disambiguates them. A workload missing all three falls back to `app.kubernetes.io/name: <target-name>` — in which case the deployment must also carry that label, otherwise the webhook never matches.
+The selector is derived from the workload's PodTemplate labels in priority order: `app.kubernetes.io/instance` → `app.kubernetes.io/name` → `app.kubernetes.io/component`. Loki specifically motivated using all three: its chart deploys four StatefulSets sharing `instance` and `name`, and only `component` disambiguates them. A workload whose PodTemplate carries none of the three (charts using `app:` / `run:`, plain manifests) gets the workload's own `spec.selector.matchLabels`, which every pod of the workload carries by construction. Without one (a CronJob) the stable template labels are used (rollout hashes, Job ids, `version`, `managed-by` and `helm.sh/chart` dropped). The old guess `app.kubernetes.io/instance: <release>` / `app.kubernetes.io/name: <target-name>` is kept only when the pods really carry it: a selector label the pods lack makes a CR that never matches a pod, so nothing is applied and nothing is restarted.
 
 Container resources land **flat** under `spec.containers[i].{requests,limits}` — no `resources:` wrapper (the CRD's OpenAPI v3 schema rejects it).
 
