@@ -18110,6 +18110,141 @@ def section_rollout_marker_union() -> None:
     _mp.stop()
 
 
+def section_held_container_log_wording() -> None:
+    """A held (placeholder) workload is never logged as "[DRY RUN] would apply".
+
+    A workload whose containers were all held back (no committed CR to preserve,
+    so the container is omitted) or that computed nothing is carried forward as a
+    placeholder entry flagged `dry_run` purely so the write-back leaves it alone.
+    That flag used to leak into the log: on a LIVE release a held workload read
+    "[DRY RUN] would apply ResourceOverride ns/name (created)" although nothing is
+    applied for a hold and the run is not a dry run.
+    """
+    _section("held workload — log says held, not dry run")
+
+    import contextlib
+    from types import SimpleNamespace
+    from src.config import CrWritebackConfig as _CRW
+    from src.workload import ContainerRecommendation, WorkloadRecommendation
+    from src.writeback_webhook import (
+        PruneScope, WebhookEntry, _apply_direct, _build_entries, write_back_webhook_all,
+    )
+
+    M = 1024 * 1024
+    cfg = _base_config()
+    cfg.prometheus_url = "http://prom:9090"
+    cfg.resource.health_gate_enabled = True
+    rec = WorkloadRecommendation(
+        name="api", namespace="acme", target_kind="Deployment", target_name="api",
+        containers=[ContainerRecommendation(container_name="app")],
+    )
+    garbage = SimpleNamespace(cpu_request_m=527, memory_request_bytes=691 * M,
+                              cpu_limit_m=2108, memory_limit_bytes=2073 * M)
+
+    def _held_entries(state=None):
+        """The real placeholder: a crash-looping workload, nothing committed to preserve."""
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch("src.health.query_restart_count", return_value=47))
+            stack.enter_context(patch("src.health.query_cpu_sample_count", return_value=4320))
+            stack.enter_context(patch("src.health.query_mem_sample_count", return_value=2304))
+            stack.enter_context(patch("src.writeback_webhook._query_prom_values", return_value=garbage))
+            entries, held = _build_entries([(rec, cfg)], oom_state_lookup=state)
+        return entries, held
+
+    held_entries, held_report = _held_entries()
+    ph = held_entries[0]
+    _check("[held-log] the held workload is a placeholder entry (no containers, carried forward)",
+           (len(held_entries), ph.containers, ph.dry_run), (1, [], True))
+    _check("[held-log] the placeholder says why: held, with the container and the hold reason",
+           (getattr(ph, "carried_reason", "").startswith("held, app: "),
+            held_report[0].reason in getattr(ph, "carried_reason", "")), (True, True))
+
+    applied_entry = WebhookEntry(namespace="acme", cr_name="web", selector_labels={"app": "web"},
+                                 containers=[{"name": "app", "requests": {"cpu": "200m"}}])
+
+    def _direct(entries, dry, state=None):
+        co, core = MagicMock(), MagicMock()
+        co.api_client.call_api.return_value = {"metadata": {}, "spec": {"containers": [
+            {"name": "app", "requests": {"cpu": "200m"}}]}}
+        co.list_cluster_custom_object.return_value = {"items": []}
+        co.list_namespaced_custom_object.return_value = {"items": []}
+        with patch("src.writeback_webhook._log") as log:
+            _apply_direct(entries, state_lookup=state or {}, global_dry_run=dry, custom_objects_api=co,
+                          core_v1_api=core, prune_scope=PruneScope())
+        msgs = [c.args[0] % c.args[1:] for c in log.info.call_args_list]
+        return msgs, co.api_client.call_api.called
+
+    # 1. live + held: said as held, with the reason; nothing applied
+    msgs, applied = _direct([ph], dry=False)
+    mine = [m for m in msgs if "acme/api" in m]
+    _check("[held-log] live+held: exactly one line about the workload", len(mine), 1)
+    _check("[held-log] live+held: it says not applied and carries the hold reason",
+           ("not applied" in mine[0] and held_report[0].reason in mine[0] and "held" in mine[0]), True)
+    _check("[held-log] live+held: never '[DRY RUN]' nor 'would apply'",
+           any("DRY RUN" in m or "would apply" in m for m in msgs), False)
+    _check("[held-log] live+held: nothing applied", applied, False)
+
+    # 1b. the same with a live CR present: it used to read "would apply ... (app: removed)"
+    live = {"containers": {"app": {"requests": {"cpu": "100m"}}}, "annotations": {}, "labels": {},
+            "managed_fields": [], "selector": {"app": "api"}, "uid": "u1", "resource_version": "3"}
+    msgs, applied = _direct([ph], dry=False, state={("acme", "api"): live})
+    _check("[held-log] live+held with a live CR: held line, no dry-run wording, nothing applied",
+           (any("not applied" in m and "acme/api" in m for m in msgs),
+            any("DRY RUN" in m or "would apply" in m for m in msgs), applied), (True, False, False))
+
+    # 2. dry run + held: still no "would apply" (nothing would be applied), marked as a dry run
+    msgs, applied = _direct([ph], dry=True)
+    mine = [m for m in msgs if "acme/api" in m]
+    _check("[held-log] dry-run+held: held wording under the dry-run tag, never 'would apply'",
+           (len(mine), mine[0].startswith("[DRY RUN] ") and "not applied" in mine[0]
+            and held_report[0].reason in mine[0], any("would apply" in m for m in msgs)),
+           (1, True, False))
+    _check("[held-log] dry-run+held: nothing applied", applied, False)
+
+    # 3. live + applied: unchanged wording
+    msgs, applied = _direct([applied_entry], dry=False)
+    _check("[held-log] live+applied: '[direct] applied ResourceOverride acme/web (created)'",
+           "[direct] applied ResourceOverride acme/web (created)" in msgs, True)
+    _check("[held-log] live+applied: no dry-run wording, the apply happened",
+           (any("DRY RUN" in m or "not applied" in m for m in msgs), applied), (False, True))
+
+    # 4. dry run + a real entry: the dry-run wording is kept
+    msgs, applied = _direct([applied_entry], dry=True)
+    _check("[held-log] dry-run+changed: '[DRY RUN] would apply ResourceOverride acme/web (created)'",
+           "[DRY RUN] would apply ResourceOverride acme/web (created)" in msgs, True)
+    # per-workload dryRun on a real entry behaves the same on a live run
+    per_wl = WebhookEntry(namespace="acme", cr_name="web", selector_labels={"app": "web"},
+                          containers=[{"name": "app", "requests": {"cpu": "200m"}}], dry_run=True)
+    msgs, applied = _direct([per_wl], dry=False)
+    _check("[held-log] per-workload dryRun entry on a live run: still '[DRY RUN] would apply'",
+           ("[DRY RUN] would apply ResourceOverride acme/web (created)" in msgs, applied), (True, False))
+
+    # 5. gitops: a held placeholder is not a "[DRY RUN]" entry on a live run
+    def _gitops(entries, dry):
+        with patch("src.writeback_webhook._build_entries", return_value=(entries, [])), \
+             patch("src.writeback_webhook._commit_repo", return_value=[]), \
+             patch("src.writeback_webhook._log") as log:
+            write_back_webhook_all(
+                workloads_with_configs=[(None, None)], cr_writeback=_CRW(repo_url="https://x", path="o"),
+                provider=None, git_author_name="", git_author_email="", dry_run=dry,
+                writeback_mode="gitops")
+        return [c.args[0] % c.args[1:] for c in log.info.call_args_list]
+
+    msgs = _gitops([ph], dry=False)
+    _check("[held-log] gitops live+held: no '[DRY RUN]' line, one held line with the reason",
+           (any("DRY RUN" in m for m in msgs),
+            [m for m in msgs if "acme" in m and "not written" in m and held_report[0].reason in m] != []),
+           (False, True))
+    msgs = _gitops([ph], dry=True)
+    _check("[held-log] gitops dry-run+held: the dry-run lines stay",
+           any(m.startswith("[DRY RUN] webhook mode") for m in msgs), True)
+    msgs = _gitops([per_wl, ph], dry=False)
+    _check("[held-log] gitops live: a real per-workload dry-run entry keeps '[DRY RUN]', the hold does not",
+           (sum(1 for m in msgs if m.startswith("[DRY RUN] webhook mode — 0 entry(ies) direct push, 1")),
+            sum(1 for m in msgs if m.startswith("[DRY RUN] ns=acme  cr=api")),
+            sum(1 for m in msgs if "not written" in m)), (1, 0, 1))
+
+
 def section_pipeline_fuzz() -> None:
     """Bridges tools/qa_fuzz.py: a seeded fuzz of the per-workload pipeline across three syncs
     plus the regressions of the cross-feature review. Its PASS/FAIL lines print inline."""
@@ -22337,6 +22472,7 @@ def main() -> int:
     section_memory_safety_and_throttle()
     section_safety_review_fixes()
     section_container_restart_series()
+    section_held_container_log_wording()
     section_pipeline_fuzz()
     section_overrides_unit_file()
     live_rc = section_live_prometheus()

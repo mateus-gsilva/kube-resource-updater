@@ -17,6 +17,16 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 - The tool's own state annotations (`kube-resource-updater.io/rolled-for` on a rolled-out
   workload) were logged as "unknown annotation ... typo?" on every sync. Keys under
   `kube-resource-updater.io/` are skipped by the configuration-annotation parser.
+- A held workload was logged as `[DRY RUN] would apply ... (created)` on a live release. A workload
+  with nothing to write this sync (every container held by a sample-quality gate with no committed CR
+  to preserve, no recommendation computed, or a build error) is carried forward as a placeholder that
+  is flagged `dryRun` internally only so the write-back leaves it alone, and that flag leaked into the
+  log. Direct mode now logs `[direct] ResourceOverride <ns>/<name> not applied — held, <container>:
+  <hold reason>; the committed CR is left as it is` (prefixed `[DRY RUN]` only when the run is a dry
+  run), and gitops mode logs a `[webhook] ns=... not written — ...` line instead of counting it in the
+  `[DRY RUN] webhook mode` summary. Real dry runs and real applies log exactly as before.
+
+---
 
 ## 0.4.1 — Auto-rollout opt-in visibility (2026-12-10)
 
