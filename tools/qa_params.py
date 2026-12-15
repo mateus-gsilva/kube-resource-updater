@@ -1287,6 +1287,28 @@ def section_auto_rollout() -> None:
     trig.handle_event("MODIFIED", ro, ro)
     _check("[debounce] same resources → no pending entry", len(trig._pending), 0)
 
+    # A selector correction with the same resources restarts: the old selector may have matched
+    # no pod (a guessed label), so the resources were never applied. Seen live on a `run:`-labelled
+    # Deployment whose CR selector was fixed and the workload was never restarted.
+    deploy.spec.template.metadata.labels = {"app.kubernetes.io/instance": "loki", "run": "loki"}
+    ro_bad_sel = ResourceOverride(
+        namespace="loki", name="loki", selector_match_labels={"app.kubernetes.io/name": "loki"},
+        containers=(ContainerOverride(name="loki", requests={"cpu": "100m"}, limits={}),),
+    )
+    ro_fixed_sel = ResourceOverride(
+        namespace="loki", name="loki", selector_match_labels={"run": "loki"},
+        containers=(ContainerOverride(name="loki", requests={"cpu": "100m"}, limits={}),),
+    )
+    trig._pending.clear()
+    trig.handle_event("MODIFIED", ro_fixed_sel, ro_bad_sel)
+    _check("[selector] same resources, corrected selector → the matching workload is scheduled",
+           list(trig._pending), [("loki", "Deployment", "loki")])
+    trig._pending.clear()
+    trig.handle_event("MODIFIED", ro_fixed_sel, ro_fixed_sel)
+    _check("[selector] same resources and same selector → still a no-op", len(trig._pending), 0)
+    deploy.spec.template.metadata.labels = {"app.kubernetes.io/instance": "loki"}
+    trig._pending.clear()
+
     # _fire_due force-flushes regardless of timer. (A changed CR: an ADDED
     # carrying the same resources the trigger last saw is a replay and is
     # suppressed — see section_rollout_replay_and_concurrency.)

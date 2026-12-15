@@ -233,8 +233,9 @@ class RolloutTrigger:
 
         Skips silently when:
           - event isn't ADDED/MODIFIED (DELETED cancels pending entries);
-          - resource values didn't actually change vs the previous
-            cached version (same container set + same requests/limits);
+          - neither the resource values nor the selector changed vs the
+            previous cached version (same container set + same
+            requests/limits + same matchLabels);
           - the namespace is not selected by the namespace policy;
           - selector matches no workload in the namespace;
           - the resolved hierarchy says auto-rollout is off for the
@@ -273,7 +274,7 @@ class RolloutTrigger:
             self._known[key] = signature
         if baseline is not None and baseline == signature:
             _log.debug(
-                "[rollout] %s/%s: resources unchanged vs last-known state, skip",
+                "[rollout] %s/%s: resources and selector unchanged vs last-known state, skip",
                 ro.namespace, ro.name,
             )
             return
@@ -763,11 +764,17 @@ def _merge_marker(existing: dict[str, int], ours: dict[str, int]) -> dict[str, i
 
 
 def _resources_signature(ro: ResourceOverride) -> tuple:
-    """Order-independent, hashable view of a CR's per-container resources."""
-    return tuple(sorted(
-        (c.name, tuple(sorted(c.requests.items())), tuple(sorted(c.limits.items())))
-        for c in ro.containers
-    ))
+    """Order-independent, hashable view of what a CR does to pods: its per-container
+    resources AND its selector. A selector change with the same resources still changes
+    which pods get them (a CR whose selector matched no pod, corrected to the labels the
+    pods carry, has never been applied), so it restarts like a resource change."""
+    return (
+        tuple(sorted(
+            (c.name, tuple(sorted(c.requests.items())), tuple(sorted(c.limits.items())))
+            for c in ro.containers
+        )),
+        tuple(sorted((getattr(ro, "selector_match_labels", None) or {}).items())),
+    )
 
 
 def _resources_changed(old: ResourceOverride, new: ResourceOverride) -> bool:
