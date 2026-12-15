@@ -62,6 +62,12 @@ SKIP_KEY = "skip"
 # not per sync-time Config object.
 AUTO_ROLLOUT_KEY = "autoRollout"
 
+# In-place pod resize opt-in/out — read by `src/webhook_resize.py` after a
+# ResourceOverride changes. Same workload > namespace > helm-default chain as
+# autoRollout; a workload opted in here is resized in place first and only
+# falls back to autoRollout for the pods that cannot be resized in place.
+IN_PLACE_RESIZE_KEY = "inPlaceResize"
+
 # Comma-separated list of container names the sync loop must NOT include
 # in the generated ResourceOverride CR. The webhook never patches a
 # container that isn't named in any CR, so excluding the name at sync
@@ -455,7 +461,7 @@ _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
 # Public set of key names callers can introspect (e.g. for a `--list-keys`
 # CLI subcommand or for documentation generation in the chart README).
 KNOWN_KEYS: frozenset[str] = frozenset(
-    {*_KEY_SPEC.keys(), OPT_IN_KEY, SKIP_KEY, AUTO_ROLLOUT_KEY,
+    {*_KEY_SPEC.keys(), OPT_IN_KEY, SKIP_KEY, AUTO_ROLLOUT_KEY, IN_PLACE_RESIZE_KEY,
      SKIP_CONTAINERS_KEY, OOM_DETECTION_ENABLED_KEY,
      OOM_FLOOR_ENABLED_KEY, OOM_FLOOR_RESET_KEY,
      HEALTH_GATE_ENABLED_KEY},
@@ -558,7 +564,7 @@ def parse_annotations(
                 _log.warning("[overrides] %s: %s=%r — %s; ignored", source, raw_key, raw_val, exc)
             continue
 
-        if key == AUTO_ROLLOUT_KEY:
+        if key in (AUTO_ROLLOUT_KEY, IN_PLACE_RESIZE_KEY):
             # Valid on namespace and workload (hierarchy: workload > ns > helm).
             # Not a Config field — the webhook reads this directly via
             # is_auto_rollout_enabled() at CR-event time.
@@ -652,7 +658,7 @@ def apply(base: Config, overrides: Mapping[str, Any]) -> Config:
     resource_overrides: dict[str, Any] = {}
 
     for key, value in overrides.items():
-        if key in (OPT_IN_KEY, SKIP_KEY, AUTO_ROLLOUT_KEY, SKIP_CONTAINERS_KEY,
+        if key in (OPT_IN_KEY, SKIP_KEY, AUTO_ROLLOUT_KEY, IN_PLACE_RESIZE_KEY, SKIP_CONTAINERS_KEY,
                    OOM_DETECTION_ENABLED_KEY, OOM_FLOOR_ENABLED_KEY,
                    OOM_FLOOR_RESET_KEY, HEALTH_GATE_ENABLED_KEY):
             continue
@@ -739,6 +745,33 @@ def auto_rollout_decision(
     resolved by the same chain, one layer at a time."""
     for layer, anns in (("workload", workload_annotations), ("namespace", namespace_annotations)):
         value = _resolve_bool_chain(AUTO_ROLLOUT_KEY, None, None, anns)  # type: ignore[arg-type]
+        if value is not None:
+            return bool(value), layer
+    return bool(helm_default), "default"
+
+
+def is_in_place_resize_enabled(
+    helm_default: bool,
+    namespace_annotations: Mapping[str, str] | None,
+    workload_annotations: Mapping[str, str] | None,
+) -> bool:
+    """Resolve the in-place resize decision through the workload > namespace > helm
+    chain, exactly like `is_auto_rollout_enabled`."""
+    return _resolve_bool_chain(
+        IN_PLACE_RESIZE_KEY, helm_default,
+        namespace_annotations, workload_annotations,
+    )
+
+
+def in_place_resize_decision(
+    helm_default: bool,
+    namespace_annotations: Mapping[str, str] | None,
+    workload_annotations: Mapping[str, str] | None,
+) -> tuple[bool, str]:
+    """`is_in_place_resize_enabled` plus the deciding layer ("workload",
+    "namespace" or "default"), for `explain`."""
+    for layer, anns in (("workload", workload_annotations), ("namespace", namespace_annotations)):
+        value = _resolve_bool_chain(IN_PLACE_RESIZE_KEY, None, None, anns)  # type: ignore[arg-type]
         if value is not None:
             return bool(value), layer
     return bool(helm_default), "default"

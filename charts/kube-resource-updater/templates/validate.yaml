@@ -43,6 +43,10 @@ machinery; without the machinery it would silently do nothing.
 {{- fail "webhook.autoRollout.defaultEnabled=true needs webhook.enabled=true and webhook.autoRollout.enabled=true: it is the default of the per-workload opt-in of the auto-rollout machinery, which is off, so no workload would be restarted. Enable the machinery or drop defaultEnabled." }}
 {{- end }}
 
+{{- if and .Values.webhook.inPlaceResize.defaultEnabled (not (and .Values.webhook.enabled .Values.webhook.inPlaceResize.enabled)) }}
+{{- fail "webhook.inPlaceResize.defaultEnabled=true needs webhook.enabled=true and webhook.inPlaceResize.enabled=true: it is the default of the per-workload opt-in of the in-place resize machinery, which is off, so no pod would be resized. Enable the machinery or drop defaultEnabled." }}
+{{- end }}
+
 {{- if and .Values.webhook.enabled (not .Values.webhook.autoRollout.enabled) (eq (.Values.webhook.replicaCount | int) 0) }}
 {{- fail "webhook.enabled=true but webhook.replicaCount=0 — admission would never have a backend. Set replicaCount to 1 (single-runner with failurePolicy: Ignore absorbing restart gaps) or 2+ (HA)." }}
 {{- end }}
@@ -299,6 +303,15 @@ must be 1..30 seconds" on apply.
   ResourceOverride change with no coalescing, defeating the feature's
   purpose. Negative or very large values are also operator errors.
   */}}
+  {{- if .Values.webhook.inPlaceResize.enabled }}
+    {{- $d := .Values.webhook.inPlaceResize.debounceSeconds | int }}
+    {{- if lt $d 1 }}
+      {{- fail (printf "webhook.inPlaceResize.debounceSeconds = %d must be >= 1 (default 30)." $d) }}
+    {{- end }}
+    {{- if lt (.Values.webhook.inPlaceResize.maxConcurrent | int) 1 }}
+      {{- fail "webhook.inPlaceResize.maxConcurrent must be >= 1 (pods of one workload resized at once; default 1)." }}
+    {{- end }}
+  {{- end }}
   {{- if .Values.webhook.autoRollout.enabled }}
     {{- $d := .Values.webhook.autoRollout.debounceSeconds | int }}
     {{- if lt $d 1 }}

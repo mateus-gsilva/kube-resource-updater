@@ -29,6 +29,7 @@ VPA's auto-applying recommendations are reviewable only after the fact (pod was 
 | **Validating admission webhook** | Rejects new CRs whose selector overlaps an existing CR + shares a container name (would result in non-deterministic admission patches). |
 | **In-process cert reconciler** | Generates and rotates a self-signed CA + serving cert; patches the `MutatingWebhookConfiguration` / `ValidatingWebhookConfiguration` `caBundle`. No cert-manager dependency. With `webhook.tls.mode: existingSecret` it instead only watches an operator-provided `kubernetes.io/tls` Secret (any issuer or secret-sync tool) and hot-reloads it — no Secret or caBundle writes, no Secret RBAC. |
 | **Auto-rollout watcher** | When a CR's resources change, stamps `kubectl.kubernetes.io/restartedAt` on the workload's PodTemplate, triggering a rolling restart. Two switches: `webhook.autoRollout.enabled` turns on the machinery only; each workload must also be opted in by the `kube-resource-updater.autoRollout: "true"` annotation on it or its Namespace (or release-wide with `webhook.autoRollout.defaultEnabled: true`). A workload not opted in is not restarted, and the webhook logs that once per CR change. See [Auto-rollout](docs/reference.md#step-5--review-merge-admit). |
+| **In-place resize** | When a CR's resources change, resizes the running pods of an opted-in workload through the `pods/resize` subresource (Kubernetes 1.35+ GA) instead of restarting them, so singletons, StatefulSets and JVMs get new requests without a restart. Requests only by default; never changes the QoS class; falls back to the auto-rollout only for a change that cannot be applied in place. Opt-in like auto-rollout: `webhook.inPlaceResize.enabled` + the `kube-resource-updater.inPlaceResize` annotation (or `defaultEnabled`). See [In-place resize](docs/reference.md#in-place-resize). |
 | **`ResourceOverride` CRD** | `kube-resource-updater.io/v1`. Holds `selector.matchLabels` + per-container `requests` / `limits` + audit annotations (`oom-floor.<c>`, `oom-last-event.<c>`, `oom-boost-history.<c>`, `managed-by`). |
 
 ## Write-back modes
@@ -263,6 +264,7 @@ metadata:
     kube-resource-updater.enabled: "true"
     kube-resource-updater.cpuPercentile: "0.95"           # default override
     kube-resource-updater.autoRollout: "true"              # restart on CR change (needs webhook.autoRollout.enabled)
+    kube-resource-updater.inPlaceResize: "true"            # resize running pods in place first (needs webhook.inPlaceResize.enabled)
 
 # Workload
 metadata:

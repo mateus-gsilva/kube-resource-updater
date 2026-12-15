@@ -66,6 +66,9 @@ data:
       */}}
       autoRolloutEnabled: {{ and .Values.webhook.enabled .Values.webhook.autoRollout.enabled | ternary "true" "false" }}
       autoRolloutDefaultEnabled: {{ and .Values.webhook.enabled .Values.webhook.autoRollout.enabled .Values.webhook.autoRollout.defaultEnabled | ternary "true" "false" }}
+      {{- /* In-place resize, same split; reported by `explain`. */}}
+      inPlaceResizeEnabled: {{ and .Values.webhook.enabled .Values.webhook.inPlaceResize.enabled | ternary "true" "false" }}
+      inPlaceResizeDefaultEnabled: {{ and .Values.webhook.enabled .Values.webhook.inPlaceResize.enabled .Values.webhook.inPlaceResize.defaultEnabled | ternary "true" "false" }}
       {{- $gitApiUrl := .Values.git.apiUrl | default "" }}
       {{- if $gitApiUrl }}
       gitApiUrl: {{ $gitApiUrl | quote }}

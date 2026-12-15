@@ -272,6 +272,52 @@ For workloads that are not opted in, the new resources take effect on the next n
 
 `explain` prints the same decision for one workload (`Auto-rollout: ...`, with the layer that decided it).
 
+### In-place resize
+
+With in-place resize the running pods of a workload get the new **requests** without a restart: the webhook patches them through the `pods/resize` subresource (in-place pod vertical scaling, stable since Kubernetes 1.35). Singletons, StatefulSets and JVMs keep their process, cache and connections.
+
+| Switch | What it does | Default |
+|---|---|---|
+| `webhook.inPlaceResize.enabled` (chart) | Turns on the **machinery**: the watcher in the webhook and the RBAC (`get`/`list` on `pods`, `patch` on `pods/resize`, read-only `get`/`list` on the workload kinds). Resizes nothing by itself. | `false` |
+| `kube-resource-updater.inPlaceResize: "true"` on the workload, else on its Namespace | The per-workload **opt-in**, same hierarchy as `autoRollout` (workload > Namespace). | — |
+| `webhook.inPlaceResize.defaultEnabled` (chart) | The opt-in when neither layer sets the annotation. Needs `enabled: true` (the chart fails otherwise). | `false` |
+| `webhook.inPlaceResize.limits` | Also resize cpu/memory **limits** in place. | `false` |
+| `webhook.inPlaceResize.allowRestartContainer` | Resize a container even when its `resizePolicy` for a changed resource is `RestartContainer`. | `false` |
+| `webhook.inPlaceResize.debounceSeconds` / `maxConcurrent` / `podIntervalSeconds` / `observeTimeoutSeconds` | Pacing, per workload: wait this long after the last CR change, then resize at most `maxConcurrent` pods at once, at least `podIntervalSeconds` apart; a pod counts until the kubelet reports the result or `observeTimeoutSeconds` pass. | `30` / `1` / `2` / `120` |
+
+**Precedence over auto-rollout.** A workload with in-place resize enabled is resized in place first and is **not** restarted on a CR change. The restart is only the fallback, and only when `autoRollout` is enabled for that workload too (its own opt-in still applies). Fallback reasons (`resource_updater_webhook_inplace_fallback_total{reason}`):
+
+| Reason | When |
+|---|---|
+| `infeasible` | The kubelet sets `PodResizePending` with reason `Infeasible` (static CPU or memory manager, swap, a request the node can never fit, ...). Logged at WARNING. |
+| `rejected` | The apiserver refuses the resize (`422`): a non-Linux node, node allocatable exceeded, or any other validation. |
+| `qos_change` | The new resources would change the pod's QoS class (Guaranteed / Burstable / BestEffort), which a resize cannot do. With limits off, any request change of a Guaranteed pod lands here. |
+| `restart_policy` | A changed resource has `resizePolicy: RestartContainer` and `allowRestartContainer` is off. |
+| `request_exceeds_limit` | The new request is above the limit that stays (limits off). |
+| `limits_only` | Only the limits differ and `limits` is off: nothing can be applied in place. |
+| `unsupported_change` | A request or limit is removed, or a resource other than cpu/memory changes. |
+
+A `Deferred` resize (the node has no room now) is not a fallback: the kubelet retries it. With `autoRollout` off, or not enabled for the workload, a fallback is a WARNING and the metric only; those pods keep their old values until their next restart. When the fallback restarts the workload, all its pods are replaced, including the ones already resized.
+
+**Safety rules.** The target of each pod is computed by `build_patches`, the very code the admission path uses, from the CRs the cache holds at that moment, so a resized pod gets exactly what a pod admitted now would get. Then, per container:
+
+- only cpu and memory **requests** change by default. JVM, .NET and Node runtimes size heap and thread pools from the **limit** at start and never re-read it, so a new limit would be invisible to them (and a lower memory limit could OOM a heap sized for the old one). A limit change that is not applied in place waits for the next natural restart (INFO log). `webhook.inPlaceResize.limits: true` changes limits too;
+- the QoS class never changes and no request ends up above its limit;
+- a container whose `resizePolicy` would restart it is left alone unless `allowRestartContainer`;
+- init containers, terminating pods, pods not `Running` and pods annotated `kube-resource-updater.skip: "true"` are left alone; pods that already carry the target (admitted after the change) need no patch.
+
+The patch is a strategic-merge `PATCH` on `pods/<name>/resize` carrying only the changed values. Each resize is logged:
+
+```
+[resize] acme/api-7c9f-x2x8 app: cpu 90m->63m, memory 608Mi->443Mi
+```
+
+After the patch the webhook reads the pod's conditions until the result is known: `PodResizeInProgress` is fine, `PodResizePending` with `Infeasible` is a WARNING and a fallback, `Deferred` is left to the kubelet, and the pod counts as `applied` once `status.containerStatuses[].resources` matches the spec. Results are counted in `resource_updater_webhook_inplace_resized_total{result}` (`applied`, `in_progress`, `deferred`, `infeasible`, `deduplicated`, `skipped`, `error`).
+
+**Replicas and seed.** Every webhook replica sees the same CR change. Each resize `PATCH` carries the `resourceVersion` the replica just read, so two replicas racing on one pod produce one resize: the other gets `409 Conflict`, re-reads, finds the pod already at the target and counts `deduplicated`. A replica whose CR cache lags the apiserver could resize pods back to an older value, so before resizing a workload each contributing CR is read from the apiserver and the resize waits while the cache holds an older generation. A `rolled-for`-style marker is not used for pods: `pods/resize` only changes container resources and ignores metadata, and writing an annotation would need `patch` on `pods`, which also allows changing a pod's image. As with auto-rollout, the CR list at webhook start (and after every reconnect) only seeds the last-known state: it never resizes anything.
+
+`explain` prints the in-place decision above the auto-rollout one when the release runs the machinery (`In-place resize: ...`). Kubernetes 1.33+ is required (the `pods/resize` subresource); it is GA from 1.35.
+
 Restarts fire only when a CR's resources differ from the last state the webhook knew — watch replays and webhook reconnects (whose initial list seeds that state) never restart anything by themselves. They are also rate-limited: `webhook.autoRollout.maxConcurrent` (default `1`; `0` = unlimited) bounds workload rollouts in progress at once — a restart counts until its controller reports the rollout complete, `webhook.autoRollout.rolloutTimeoutSeconds` (default `600`) pass, or three status reads in a row fail — and `webhook.autoRollout.minIntervalSeconds` (default `0`) spaces consecutive restarts. Due restarts beyond that queue in order, so a sync that changes 50 CRs rolls the workloads one after another. Debounce (`debounceSeconds`) and cancellation on CR deletion are unchanged.
 
 **One CR change, one rollout, whatever the replica count.** With `webhook.replicaCount: 2+` every replica handles the same CR watch event, so each would restart the workload. They coordinate through the workload itself, with no extra infrastructure: before stamping `restartedAt`, a replica reads the workload and PATCHes the annotation `kube-resource-updater.io/rolled-for: <CR uid>/<CR generation>[,...]` (one entry per CR) together with the restart, guarded by the `resourceVersion` it read (optimistic concurrency). The replica whose PATCH lands restarts the workload; the other gets `409 Conflict`, re-reads, finds the marker already covers every CR change it holds (same uid, generation at least its own) and skips (`resource_updater_webhook_rollout_deduplicated_total`), still counting the rollout against `maxConcurrent` so the limit holds across replicas. The marker sits on the workload's own metadata (not the pod template), so it never rolls pods by itself. The next CR change has a new generation and restarts again, even when the resources flip back to an earlier value. A replica that lags behind never restarts for, or overwrites, an older generation, and a replica that saw only some of the workload's CRs is covered by a marker written for all of them. Residual behaviour: if one replica fires for CR 1 alone before another fires for CRs 1 and 2, the workload restarts once more (the debounce window makes that rare; the cost is an extra rollout, never a missed one). The marker keeps the newest 16 CR entries. A Lease per workload would need more RBAC and more code for the same guarantee, so it was not used. RBAC is unchanged (`get` and `patch` on the workload kinds). If a controller keeps rewriting the workload so the guarded PATCH conflicts five times in a row, the restart is retried with the usual backoff.
@@ -468,7 +514,7 @@ The chart deploys two long-lived workloads inside the cluster, both reading the 
    - `POST /validate-resourceoverride` — rejects new CRs whose selector overlaps an existing CR in the same namespace AND shares a container name (would result in non-deterministic admission patches).
    - `GET /readyz` / `GET /healthz` / `GET /metrics` — for kubelet + Prometheus.
 
-The webhook process also runs three daemon threads: the in-process cert reconciler (generates + rotates a self-signed CA + serving cert, patches the `caBundle` on the MWC/VWC; see [Webhook TLS](#webhook-tls) for the externally managed alternative), the status writer (stamps `lastAppliedAt` on CRs that admit pods), and the auto-rollout watcher (stamps `restartedAt` on workloads whose CR resources changed, when the workload's `autoRollout` resolves true).
+The webhook process also runs three daemon threads: the in-process cert reconciler (generates + rotates a self-signed CA + serving cert, patches the `caBundle` on the MWC/VWC; see [Webhook TLS](#webhook-tls) for the externally managed alternative), the status writer (stamps `lastAppliedAt` on CRs that admit pods), and the auto-rollout watcher (stamps `restartedAt` on workloads whose CR resources changed, when the workload's `autoRollout` resolves true). With `webhook.inPlaceResize.enabled` a fourth one resizes the running pods of opted-in workloads in place (see [In-place resize](#in-place-resize)).
 
 The CRD (`kube-resource-updater.io/v1` `ResourceOverride`) is the single, uniform write target — independent of whether the underlying app ships as Helm, Kustomize, plain manifests, or a private chart. The only external runtime dependency is **Prometheus** (kube-state-metrics + cAdvisor metrics, standard with kube-prometheus-stack).
 
@@ -1205,6 +1251,7 @@ run normally, but no git (or, in direct mode, API) writes are performed. Compute
 | `kube-resource-updater.enabled` | Namespace only | **Required**. `"true"` opts the namespace into discovery; everything in this namespace is then evaluated. |
 | `kube-resource-updater.skip` | Workload only | `"true"` excludes this specific workload from sync + webhook patches. **Important:** if the workload previously had a CR managed by the tool, setting `skip` causes the next sync to REMOVE the CR from the file → ArgoCD prunes the CR → admission webhook stops patching → new pods admit with deployment-spec resources (whatever `resources:` is in the chart/manifest). If you want to keep the existing CR frozen instead, use `growOnly: "true"` + `shrinkOnly: "true"` together (freeze semantics). |
 | `kube-resource-updater.skipContainers` | Namespace OR workload | CSV of container names to leave alone (e.g. `"istio-proxy,linkerd-proxy"`). Init containers are always skipped automatically. An explicit empty string at workload-level clears an inherited namespace list. |
+| `kube-resource-updater.inPlaceResize` | Namespace OR workload | `"true"` makes the webhook resize the workload's running pods in place (`pods/resize`) when its CR changes, before (and instead of) an auto-rollout restart; the restart is only the fallback for a change that cannot be applied in place. Hierarchy: workload > namespace > `webhook.inPlaceResize.defaultEnabled` (default `false`). Only acts when the chart's `webhook.inPlaceResize.enabled` is `true`. See [In-place resize](#in-place-resize). |
 | `kube-resource-updater.autoRollout` | Namespace OR workload | `"true"` makes the webhook stamp `kubectl.kubernetes.io/restartedAt` on the workload's PodTemplate when its CR changes, triggering a rolling restart. Hierarchy: workload > namespace > `webhook.autoRollout.defaultEnabled` (default `false`). Only acts when the chart's `webhook.autoRollout.enabled` is `true`; that toggle alone restarts nothing. |
 | `kube-resource-updater.healthGateEnabled` | Namespace OR workload | Opt-out of the sample-quality gates (default `true` via helm). False = recompute the recommendation from the window even when the source pods were crash-looping or the percentile is backed by almost no samples. See [Sample-quality gates](#sample-quality-gates). |
 | `kube-resource-updater.oomDetectionEnabled` | Namespace OR workload | Opt-out of OOM-aware bumps for a specific workload (default `true` via helm). |
@@ -2137,6 +2184,9 @@ The webhook needs no autoscaler grants: with `webhook.hpa.enabled` the object be
 | `resourceoverrides.kube-resource-updater.io/status` | `patch` | Stamp `lastAppliedAt` |
 | `mutatingwebhookconfigurations`, `validatingwebhookconfigurations` | `get`, `patch` | In-process cert reconciler patches `clientConfig.caBundle` on the chart's own MWC/VWC objects (only with `webhook.tls.mode: self`) |
 | `deployments.apps`, `statefulsets.apps`, `daemonsets.apps` | `get`, `list`, `watch` | Auto-rollout watcher; `get` also reads rollout status for `maxConcurrent` (gated on `webhook.autoRollout.enabled`) |
+| `pods` | `get`, `list` | In-place resize: list the running pods of an opted-in workload and re-read each one before and after its resize (gated on `webhook.inPlaceResize.enabled`) |
+| `pods/resize` | `patch` | In-place resize of container requests (and limits with `webhook.inPlaceResize.limits`). No verb on `pods` itself (gated on `webhook.inPlaceResize.enabled`) |
+| `deployments.apps`, `statefulsets.apps`, `daemonsets.apps` | `get`, `list` | In-place resize: find the workloads a CR selects (granted with `watch` and `patch` instead when `webhook.autoRollout.enabled`) |
 | `deployments.apps`, `statefulsets.apps`, `daemonsets.apps` | `patch` | Stamp `restartedAt` on the workload's PodTemplate, and the `kube-resource-updater.io/rolled-for` marker on its metadata, when its CR changes (gated on `webhook.autoRollout.enabled`) |
 
 Namespaced `Role` in the release namespace (only with `webhook.tls.mode: self`):
@@ -2443,6 +2493,10 @@ your Prometheus selects on (for example `release: <stack>`); `annotations` and
 | `resource_updater_webhook_rollout_skipped_not_opted_in_total` | counter | `kind` | ResourceOverride changes that restarted nothing because the workload is not opted in to autoRollout (annotation / defaultEnabled), once per CR generation, by workload kind. |
 | `resource_updater_webhook_rollout_timeouts_total` | counter | — | autoRollout restarts given up on after rolloutTimeoutSeconds. |
 | `resource_updater_webhook_rollout_errors_total` | counter | `reason` | autoRollout failures by reason (restart_failed \| status_read_errors). |
+| `resource_updater_webhook_inplace_resize_jobs` | gauge | — | Workloads waiting for or in the middle of an in-place resize. |
+| `resource_updater_webhook_inplace_resize_pods_in_flight` | gauge | — | Pods resized in place whose result the kubelet has not reported yet. |
+| `resource_updater_webhook_inplace_resized_total` | counter | `result` | Pods handled by inPlaceResize, by result (applied \| in_progress \| deferred \| infeasible \| deduplicated \| skipped \| error). |
+| `resource_updater_webhook_inplace_fallback_total` | counter | `reason` | Workload resizes that could not be completed in place and fell back to autoRollout (or to a warning when it is not enabled), by reason. |
 
 The original hand-rolled counters
 (`resource_updater_webhook_admissions_total`, `..._admissions_patched_total`,

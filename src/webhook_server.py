@@ -36,6 +36,7 @@ from src.namespaces import NamespacePolicy
 from src.webhook_cache import NamespaceCache, ResourceOverrideCache
 from src.webhook_hpa import build_hpa_patches
 from src.webhook_patch import build_patches, patches_to_jsonpatch, patched_containers_per_cr
+from src.webhook_resize import InPlaceResizer
 from src.webhook_rollout import RolloutTrigger
 from src.webhook_status import StatusUpdater
 from src import webhook_validate
@@ -435,7 +436,25 @@ def _make_validate_handler(cr_cache: ResourceOverrideCache, metrics: _Metrics):
     return validate
 
 
-def _register_metric_callbacks(cr_cache, ns_cache, rollout_trigger, cert_expiry_fn) -> None:
+def _fan_out(first: tuple, second: tuple) -> tuple:
+    """Event and seed callbacks calling `first` then `second` (either may be None).
+    The resizer goes first so the rollout trigger sees the same CR event after it;
+    each consumer keeps its own last-known baseline."""
+    def chain(a, b):
+        if a is None or b is None:
+            return a or b
+
+        def both(*args):
+            try:
+                a(*args)
+            finally:
+                b(*args)
+        return both
+    return chain(first[0], second[0]), chain(first[1], second[1])
+
+
+def _register_metric_callbacks(cr_cache, ns_cache, rollout_trigger, cert_expiry_fn,
+                               resizer=None) -> None:
     """Gauges sampled at scrape time from the live caches, rollout trigger and cert."""
     caches = {"resourceoverrides": cr_cache, "namespaces": ns_cache}
 
@@ -459,6 +478,11 @@ def _register_metric_callbacks(cr_cache, ns_cache, rollout_trigger, cert_expiry_
     _metrics.get().callback_gauge("resource_updater_webhook_cache_age_seconds", _age)
     _metrics.get().callback_gauge("resource_updater_webhook_cache_last_event_age_seconds", _event_age)
     _metrics.get().callback_gauge("resource_updater_webhook_cache_ready", _ready)
+    if resizer is not None:
+        _metrics.get().callback_gauge("resource_updater_webhook_inplace_resize_jobs",
+                                      lambda: [({}, resizer.stats()[0])])
+        _metrics.get().callback_gauge("resource_updater_webhook_inplace_resize_pods_in_flight",
+                                      lambda: [({}, resizer.stats()[1])])
     if rollout_trigger is not None:
         _metrics.get().callback_gauge("resource_updater_webhook_rollout_queue_depth",
                                       lambda: [({}, rollout_trigger.stats()[0])])
@@ -534,6 +558,7 @@ def run(
     auto_rollout_max_concurrent: int = 1,
     auto_rollout_min_interval_seconds: int = 0,
     auto_rollout_timeout_seconds: int = 600,
+    in_place_resize: "dict | None" = None,
     namespace_policy: NamespacePolicy | None = None,
     dry_run: bool = False,
     cert_reloader=None,
@@ -569,6 +594,29 @@ def run(
     rollout_trigger: RolloutTrigger | None = None
     cr_event_callback = None
     cr_seed_callback = None
+    # In-place resize (`webhook.inPlaceResize.enabled`). Built before the
+    # rollout trigger so the trigger can leave opted-in workloads to it; the
+    # CR cache is wired in after the cache exists (lookup by name / labels).
+    resizer: InPlaceResizer | None = None
+    in_place = dict(in_place_resize or {})
+    cr_cache_ref: list = []
+    if in_place.get("enabled"):
+        resizer = InPlaceResizer(
+            core_api=client.CoreV1Api(),
+            apps_api=client.AppsV1Api(),
+            ns_cache=ns_cache,
+            cr_lookup=lambda ns, labels: cr_cache_ref[0].lookup(ns, labels),
+            cr_get=lambda ns, name: cr_cache_ref[0].get(ns, name),
+            custom_api=custom_objects_api,
+            helm_default_enabled=bool(in_place.get("default_enabled", False)),
+            allow_limits=bool(in_place.get("limits", False)),
+            allow_restart_container=bool(in_place.get("allow_restart_container", False)),
+            debounce_seconds=int(in_place.get("debounce_seconds", 30)),
+            max_concurrent=int(in_place.get("max_concurrent", 1)),
+            pod_interval_seconds=int(in_place.get("pod_interval_seconds", 2)),
+            observe_timeout_seconds=int(in_place.get("observe_timeout_seconds", 120)),
+            dry_run=dry_run,
+        )
     if auto_rollout_enabled:
         # `auto_rollout_enabled` turns on the *machinery* (the trigger + the
         # apps/* RBAC). Whether a workload is restarted is opt-in per workload
@@ -586,6 +634,7 @@ def run(
             min_interval_seconds=auto_rollout_min_interval_seconds,
             rollout_timeout_seconds=auto_rollout_timeout_seconds,
             dry_run=dry_run,
+            in_place_enabled=resizer.enabled_for if resizer is not None else None,
         )
         rollout_trigger.start()
         cr_event_callback = rollout_trigger.handle_event
@@ -600,8 +649,27 @@ def run(
     else:
         _log.info("[rollout] auto-rollout disabled (webhook.autoRollout.enabled=false)")
 
+    if resizer is not None:
+        resizer.attach_rollout(rollout_trigger)
+        cr_event_callback, cr_seed_callback = _fan_out(
+            (resizer.handle_event, resizer.seed), (cr_event_callback, cr_seed_callback))
+        resizer.start()
+        _log.info("[resize] in-place resize enabled (debounce %ds, maxConcurrent %d pods, "
+                  "podInterval %ds, limits %s, allowRestartContainer %s); resizes only workloads "
+                  "opted in by the kube-resource-updater.inPlaceResize annotation (workload > "
+                  "namespace), default when unset: %s (webhook.inPlaceResize.defaultEnabled); "
+                  "fallback to restart: %s",
+                  resizer._debounce, resizer._max_concurrent, int(resizer._pod_interval.total_seconds()),
+                  str(resizer._allow_limits).lower(), str(resizer._allow_restart).lower(),
+                  "opted in" if resizer._helm_default else "not opted in",
+                  "autoRollout (per its own opt-in)" if rollout_trigger is not None
+                  else "none (webhook.autoRollout.enabled=false), WARNING only")
+    else:
+        _log.info("[resize] in-place resize disabled (webhook.inPlaceResize.enabled=false)")
+
     cr_cache = ResourceOverrideCache(custom_objects_api, event_callback=cr_event_callback,
                                      seed_callback=cr_seed_callback)
+    cr_cache_ref.append(cr_cache)
     cr_cache.start()
 
     status_updater: StatusUpdater | None = None
@@ -613,7 +681,7 @@ def run(
         _log.info("[status] writer disabled (webhook.status.enabled=false)")
 
     metrics = _Metrics()
-    _register_metric_callbacks(cr_cache, ns_cache, rollout_trigger, cert_expiry_fn)
+    _register_metric_callbacks(cr_cache, ns_cache, rollout_trigger, cert_expiry_fn, resizer)
 
     # Two separate aiohttp apps: HTTPS for admission (mutual contract with kube-apiserver),
     # plain HTTP for /healthz, /readyz, /metrics on a separate port. The metrics endpoint
@@ -704,6 +772,8 @@ def run(
         ns_cache.stop()
         if status_updater is not None:
             status_updater.stop()
+        if resizer is not None:
+            resizer.stop()
         if rollout_trigger is not None:
             rollout_trigger.stop()
         loop.close()

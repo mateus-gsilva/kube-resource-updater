@@ -19,9 +19,9 @@ caBundle comes from chart values — so the Secret Role and the admission-
 configuration rules below are not rendered at all: no Secret verb, no write
 access to any webhook configuration.
 
-We do NOT grant access to pods or any other workload-related resource.
 Admission requests carry the Pod object inline; the webhook does not list
-pods from the API.
+pods for admission. Only `webhook.inPlaceResize.enabled` adds pod access:
+get/list on pods and patch on the pods/resize subresource (never on pods).
 */}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -56,6 +56,27 @@ rules:
   - apiGroups: ["apps"]
     resources: ["deployments", "statefulsets", "daemonsets"]
     verbs: ["get", "list", "watch", "patch"]
+  {{- end }}
+  {{- if .Values.webhook.inPlaceResize.enabled }}
+  # In-place resize (`webhook.inPlaceResize.enabled: true`) reads the running
+  # pods of an opted-in workload (`list` by the workload's selector, `get` to
+  # re-read before each resize and to watch its PodResize* conditions) and
+  # changes their container resources through the `pods/resize` subresource
+  # only. No verb on `pods` itself: the webhook cannot change a pod's image,
+  # labels or annotations. Listing workloads uses the apps rule below.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/resize"]
+    verbs: ["patch"]
+  {{- if not .Values.webhook.autoRollout.enabled }}
+  # Find the workloads a ResourceOverride selects (read-only; autoRollout
+  # grants these plus patch when it is on).
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets"]
+    verbs: ["get", "list"]
+  {{- end }}
   {{- end }}
   {{- if eq (include "kube-resource-updater.webhook.tlsMode" .) "self" }}
   # MWC: list/watch must be cluster-wide (apiserver-side label selectors

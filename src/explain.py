@@ -25,6 +25,7 @@ from src import log as _log_module
 from src.namespaces import NamespacePolicy
 from src.overrides import (
     auto_rollout_decision,
+    in_place_resize_decision,
     is_workload_skipped,
     resolve_for_workload,
     resolve_skip_containers,
@@ -149,6 +150,9 @@ def run_explain(target: str, cfg, *, apps_api, batch_api, core_api, custom_api,
         return 1
 
     rollout = rollout_line(cfg, rec.target_kind, ns_annotations, rec.annotations)
+    in_place = in_place_line(cfg, rec.target_kind, ns_annotations, rec.annotations)
+    if in_place:
+        rollout = f"{in_place[0].upper() + in_place[1:]}\n{rollout[0].upper() + rollout[1:]}"
 
     live_failed: set[str] = set()
     state = fetch_oom_state(custom_api, [namespace], failed_namespaces=live_failed)
@@ -257,6 +261,29 @@ def rollout_line(cfg, kind: str, ns_annotations, workload_annotations) -> str:
     return (f"auto-rollout: not enabled for this workload ({_ROLLOUT_SOURCE[layer]}); pods pick up "
             "new values on next restart (annotate Namespace or workload with "
             "kube-resource-updater.autoRollout: \"true\")")
+
+
+_IN_PLACE_SOURCE = {
+    "workload": "workload annotation kube-resource-updater.inPlaceResize",
+    "namespace": "namespace annotation kube-resource-updater.inPlaceResize",
+    "default": "no annotation; release default webhook.inPlaceResize.defaultEnabled",
+}
+
+
+def in_place_line(cfg, kind: str, ns_annotations, workload_annotations) -> str:
+    """Whether a change of this workload's ResourceOverride resizes its running
+    pods in place (and so takes precedence over auto-rollout). Empty when the
+    release does not run the in-place machinery (the line would only add noise)."""
+    if kind not in _ROLLOUT_KINDS or not getattr(cfg, "in_place_resize_enabled", False):
+        return ""
+    enabled, layer = in_place_resize_decision(getattr(cfg, "in_place_resize_default_enabled", False),
+                                              ns_annotations, workload_annotations)
+    if enabled:
+        return (f"in-place resize: enabled for this workload ({_IN_PLACE_SOURCE[layer]}); the webhook "
+                "resizes its running pods' requests in place when its ResourceOverride changes, and "
+                "restarts it (auto-rollout below) only for a change it cannot apply in place")
+    return (f"in-place resize: not enabled for this workload ({_IN_PLACE_SOURCE[layer]}); "
+            "a change follows auto-rollout below")
 
 
 def _fmt(value: Any, resource: str) -> str:

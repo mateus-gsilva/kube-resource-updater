@@ -1138,6 +1138,48 @@ webhook:
     ## @param webhook.autoRollout.rolloutTimeoutSeconds Seconds a restarted workload counts against maxConcurrent before its slot is released even if the rollout has not finished (a slot is also released after 3 consecutive status read errors)
     rolloutTimeoutSeconds: 600
 
+  ## In-place pod resize — when a ResourceOverride changes, patch the RUNNING
+  ## pods it matches through the `pods/resize` subresource (in-place pod
+  ## vertical scaling, GA in Kubernetes 1.35) instead of restarting them.
+  ## Singletons, StatefulSets and JVMs get the new requests without a restart.
+  ##
+  ## Same two switches as autoRollout: `enabled` is the machinery (and the
+  ## pods get/list + pods/resize patch RBAC); each workload opts in with
+  ##
+  ##     kube-resource-updater.inPlaceResize: "true|false"
+  ##
+  ## on the workload, else its Namespace, else `defaultEnabled`.
+  ##
+  ## Precedence: a workload opted in here is resized in place FIRST and is not
+  ## restarted on a CR change. It falls back to the autoRollout restart (when
+  ## autoRollout is enabled for it) only for a change that cannot be applied in
+  ## place: the kubelet reports the resize Infeasible, the apiserver rejects it,
+  ## or a safety rule skips it (QoS class change, RestartContainer resizePolicy,
+  ## request above the limit, limits-only change, removed or non cpu/memory
+  ## resource). Deferred resizes are left to the kubelet, which retries.
+  ##
+  ## Requests only by default: runtimes such as the JVM, .NET and Node size heap
+  ## and threads from the LIMIT at start and do not re-read it; a limit change
+  ## then applies at the next restart. The values are computed by the same code
+  ## as admission, so a resized pod gets exactly what a new pod would.
+  inPlaceResize:
+    ## @param webhook.inPlaceResize.enabled Turn on the in-place resize machinery (CR watcher + pods get/list + pods/resize patch RBAC). Resizes nothing by itself: each workload must be opted in by the `kube-resource-updater.inPlaceResize` annotation (workload > Namespace) or by `defaultEnabled`. Needs Kubernetes 1.33+ (GA in 1.35).
+    enabled: false
+    ## @param webhook.inPlaceResize.defaultEnabled Release-wide default of the opt-in when neither the workload nor its Namespace sets the `kube-resource-updater.inPlaceResize` annotation. Needs `enabled: true`.
+    defaultEnabled: false
+    ## @param webhook.inPlaceResize.limits Also resize cpu/memory LIMITS in place. Off by default: JVM/.NET/Node runtimes derive heap and threads from the limit at start and will not see the new value.
+    limits: false
+    ## @param webhook.inPlaceResize.allowRestartContainer Resize containers whose `resizePolicy` for a changed resource is `RestartContainer` (the kubelet restarts that container). Off: such containers are skipped and fall back to the rollout.
+    allowRestartContainer: false
+    ## @param webhook.inPlaceResize.debounceSeconds How long to wait after the last CR change before resizing a workload's pods.
+    debounceSeconds: 30
+    ## @param webhook.inPlaceResize.maxConcurrent Pods of one workload being resized at once (a pod counts until the kubelet reports the result or observeTimeoutSeconds pass)
+    maxConcurrent: 1
+    ## @param webhook.inPlaceResize.podIntervalSeconds Minimum seconds between two pod resizes of the same workload
+    podIntervalSeconds: 2
+    ## @param webhook.inPlaceResize.observeTimeoutSeconds Seconds to watch a resized pod's conditions (PodResizePending / PodResizeInProgress) before moving on
+    observeTimeoutSeconds: 120
+
   ## Status writer — populates ResourceOverride.status.appliedToPodCount and
   ## .status.lastAppliedAt so `kubectl get ro -A` becomes a real adoption
   ## diagnostic. Coalesced over `flushIntervalSeconds` to keep apiserver

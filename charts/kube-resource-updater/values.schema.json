@@ -359,6 +359,19 @@
             "rolloutTimeoutSeconds": { "type": ["integer", "string"] }
           }
         },
+        "inPlaceResize": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "defaultEnabled": { "type": "boolean" },
+            "limits": { "type": "boolean" },
+            "allowRestartContainer": { "type": "boolean" },
+            "debounceSeconds": { "type": ["integer", "string"] },
+            "maxConcurrent": { "type": ["integer", "string"] },
+            "podIntervalSeconds": { "type": ["integer", "string"] },
+            "observeTimeoutSeconds": { "type": ["integer", "string"] }
+          }
+        },
         "status": {
           "type": "object",
           "properties": {

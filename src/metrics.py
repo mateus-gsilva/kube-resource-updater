@@ -133,6 +133,20 @@ CATALOG: tuple[Spec, ...] = (
        ("kind",), known=(("Deployment",), ("StatefulSet",), ("DaemonSet",))),
     _c(PW + "rollout_timeouts_total",
        "autoRollout restarts given up on after rolloutTimeoutSeconds.", ()),
+    _g(PW + "inplace_resize_jobs", "Workloads waiting for or in the middle of an in-place resize.",
+       (), "webhook", True),
+    _g(PW + "inplace_resize_pods_in_flight", "Pods resized in place whose result the kubelet has not "
+       "reported yet.", (), "webhook", True),
+    _c(PW + "inplace_resized_total",
+       "Pods handled by inPlaceResize, by result (applied | in_progress | deferred | infeasible | "
+       "deduplicated | skipped | error).", ("result",),
+       known=(("applied",), ("in_progress",), ("deferred",), ("infeasible",), ("deduplicated",),
+              ("skipped",), ("error",))),
+    _c(PW + "inplace_fallback_total",
+       "Workload resizes that could not be completed in place and fell back to autoRollout (or to a "
+       "warning when it is not enabled), by reason.", ("reason",),
+       known=(("infeasible",), ("rejected",), ("qos_change",), ("restart_policy",),
+              ("request_exceeds_limit",), ("limits_only",), ("unsupported_change",))),
     _c(PW + "rollout_errors_total",
        "autoRollout failures by reason (restart_failed | status_read_errors).", ("reason",),
        known=(("restart_failed",), ("status_read_errors",))),

@@ -825,6 +825,10 @@ class Config:
     # (MR footer, `explain`); the webhook itself reads its own env.
     auto_rollout_enabled: bool = False
     auto_rollout_default_enabled: bool = False
+    # In-place resize as the chart configured the webhook (`webhook.inPlaceResize.enabled`
+    # / `.defaultEnabled`). Reported by `explain` only, like auto-rollout.
+    in_place_resize_enabled: bool = False
+    in_place_resize_default_enabled: bool = False
     # HPA-aware: ids of optional scaler adapters (src/hpa_adapters.py) to
     # look for besides plain HPAs. Empty = HPAs only.
     hpa_adapters: list[str] = field(default_factory=list)
@@ -1525,6 +1529,8 @@ class Config:
             hpa_webhook_enabled=_bool(cfg.get("hpaWebhookEnabled", False)),
             auto_rollout_enabled=_bool(cfg.get("autoRolloutEnabled", False)),
             auto_rollout_default_enabled=_bool(cfg.get("autoRolloutDefaultEnabled", False)),
+            in_place_resize_enabled=_bool(cfg.get("inPlaceResizeEnabled", False)),
+            in_place_resize_default_enabled=_bool(cfg.get("inPlaceResizeDefaultEnabled", False)),
             hpa_adapters=[a.lower() for a in _parse_csv(cfg.get("hpaAdapters", ""))],
         )
 
@@ -1609,6 +1615,10 @@ class Config:
             auto_rollout_enabled=os.environ.get("AUTO_ROLLOUT_ENABLED", "false").lower() in ("1", "true", "yes"),
             auto_rollout_default_enabled=(
                 os.environ.get("AUTO_ROLLOUT_DEFAULT_ENABLED", "false").lower() in ("1", "true", "yes")),
+            in_place_resize_enabled=(
+                os.environ.get("IN_PLACE_RESIZE_ENABLED", "false").lower() in ("1", "true", "yes")),
+            in_place_resize_default_enabled=(
+                os.environ.get("IN_PLACE_RESIZE_DEFAULT_ENABLED", "false").lower() in ("1", "true", "yes")),
             hpa_adapters=[a.lower() for a in _parse_csv(os.environ.get("HPA_ADAPTERS", ""))],
         )
 

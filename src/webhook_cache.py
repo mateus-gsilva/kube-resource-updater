@@ -217,6 +217,12 @@ class ResourceOverrideCache:
                 return []
             return [ro for ro in ns_idx.overrides.values() if ro.matches(pod_labels)]
 
+    def get(self, namespace: str, name: str) -> ResourceOverride | None:
+        """The cached CR `namespace/name`, or None when the cache does not hold it."""
+        with self._lock:
+            ns_idx = self._index.get(namespace)
+            return ns_idx.overrides.get(name) if ns_idx is not None else None
+
     def lookup_hpa(self, namespace: str, kind: str, name: str) -> HpaOverride | None:
         """The `spec.hpa` of the CR in `namespace` that refers to the
         autoscaler `kind`/`name`, or None. Matching is by namespace + ref —
