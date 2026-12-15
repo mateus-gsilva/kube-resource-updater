@@ -463,6 +463,10 @@ class ResourceConfig:
     # When the needed target is out of bounds, the scale point may drop only
     # while it stays at least this fraction above observed usage.
     hpa_scale_point_headroom: float = 0.2
+    # The usage that headroom is checked against: the workload's load as the HPA sees it at
+    # minReplicas (the percentile of the summed usage across pods / minReplicas), never less
+    # than the per-pod usage. Off = the per-pod usage alone (the 0.5.0 behaviour).
+    hpa_headroom_load_signal: bool = True
     # A recomputed target within this many points of the one in effect is not
     # written (the scale point is anchored, so skipping never accumulates).
     hpa_target_deadband: int = 2
@@ -586,6 +590,7 @@ class ResourceConfig:
             hpa_target_max=_int_bound(d.get("hpaTargetMax", 90), default=90, field="hpaTargetMax"),
             hpa_skip_scaled_resources=_bool(d.get("hpaSkipScaledResources", False)),
             hpa_scale_point_headroom=float(d.get("hpaScalePointHeadroom", 0.2)),
+            hpa_headroom_load_signal=_bool(d.get("hpaHeadroomLoadSignal", True), default=True),
             hpa_target_deadband=_int_bound(d.get("hpaTargetDeadband", 2), default=2, field="hpaTargetDeadband"),
             hpa_request_deadband_percent=float(d.get("hpaRequestDeadbandPercent", 2.0)),
             hpa_anchor_retention_hours=float(d.get("hpaAnchorRetentionHours", 168)),
@@ -675,6 +680,7 @@ class ResourceConfig:
             hpa_target_max=int(os.environ.get("HPA_TARGET_MAX", "90")),
             hpa_skip_scaled_resources=os.environ.get("HPA_SKIP_SCALED_RESOURCES", "false").lower() in ("1", "true", "yes"),
             hpa_scale_point_headroom=float(os.environ.get("HPA_SCALE_POINT_HEADROOM", "0.2")),
+            hpa_headroom_load_signal=os.environ.get("HPA_HEADROOM_LOAD_SIGNAL", "true").lower() in ("1", "true", "yes"),
             hpa_target_deadband=int(os.environ.get("HPA_TARGET_DEADBAND", "2")),
             hpa_request_deadband_percent=float(os.environ.get("HPA_REQUEST_DEADBAND_PERCENT", "2")),
             hpa_anchor_retention_hours=float(os.environ.get("HPA_ANCHOR_RETENTION_HOURS", "168")),

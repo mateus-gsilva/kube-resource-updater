@@ -905,7 +905,7 @@ def _hpa_settle_container(entry: dict, bounds: ResourceBounds, *, rc, template: 
 
 
 def _hpa_apply_moves(payload: list[dict], moves: dict, settle,
-                     oom_containers=(), bound=None) -> list[dict]:
+                     oom_containers=(), bound=None, headroom_raises=()) -> list[dict]:
     """Apply `{container: {resource: value | None}}` request moves to the
     payload (None drops the request) and re-settle the hard invariants with
     `settle(entry)`. `bound(container, resource, value)` bounds a moved request by
@@ -915,7 +915,21 @@ def _hpa_apply_moves(payload: list[dict], moves: dict, settle,
     OOM safety always wins: for a container with a fresh OOM or a sticky
     floor the memory request is never moved below what the pipeline settled
     on (holds and `hpaSkipScaledResources` included); the limit is not
-    touched by a move, so the OOM-bumped limit stays."""
+    touched by a move, so the OOM-bumped limit stays.
+
+    The exemption covers OOM-driven values only: a headroom raise (`headroom_raises`,
+    `(container, resource)`) of an OOM container's memory is still bounded, floored at
+    the request the pipeline settled on, so it cannot jump past maxChangePercent."""
+    raises = set(headroom_raises or ())
+    settled_req: dict[tuple[str, str], int] = {}   # the pipeline's request, the floor of a bounded raise
+
+    def _bounded(name: str, resource: str, value: int) -> int:
+        if not (resource == "memory" and name in oom_containers):
+            return bound(name, resource, value)
+        if (name, resource) not in raises:
+            return value          # an OOM-driven value: exempt
+        return max(bound(name, resource, value), settled_req.get((name, resource), 0))
+
     new_payload: list[dict] = []
     pre: dict[str, dict] = {}         # the entry with the moved requests, before the hard invariants
     intended: dict[str, dict] = {}    # {container: {resource: request the step wants}}
@@ -924,14 +938,16 @@ def _hpa_apply_moves(payload: list[dict], moves: dict, settle,
         if moved:
             entry = {**entry, "requests": dict(entry.get("requests") or {})}
             for resource, value in moved.items():
+                cur = entry["requests"].get(resource)
+                if cur:
+                    settled_req[(entry["name"], resource)] = (
+                        _parse_cpu_m(cur) if resource == "cpu" else _parse_memory_bytes(cur))
                 if resource == "memory" and entry["name"] in oom_containers:
-                    cur = entry["requests"].get("memory")
                     if cur and (value is None or _parse_memory_bytes(cur) > value):
                         continue
                 planned = value       # the share the plan gives this container, before any bound
-                if value is not None and bound is not None and not (
-                        resource == "memory" and entry["name"] in oom_containers):
-                    value = bound(entry["name"], resource, value)
+                if value is not None and bound is not None:
+                    value = _bounded(entry["name"], resource, value)
                 if value is None:
                     entry["requests"].pop(resource, None)
                 else:
@@ -975,10 +991,11 @@ def _hpa_apply_moves(payload: list[dict], moves: dict, settle,
                 if add <= 0:
                     continue
                 value = intended[name][resource] + add
-                if bound is not None and not (resource == "memory" and name in oom_containers):
-                    # (an OOM container's memory is exempt from the bounds, as in the first pass:
-                    # the bound would cut it back to a fraction of its live / template request)
-                    value = bound(name, resource, value)
+                if bound is not None:
+                    # (an OOM container's OOM-driven memory is exempt from the bounds, as in the
+                    # first pass: the bound would cut it back to a fraction of its live / template
+                    # request; a headroom raise of it is bounded, floored at the settled request)
+                    value = _bounded(name, resource, value)
                 ent = {**pre[name], "requests": dict(pre[name].get("requests") or {})}
                 ent["requests"][resource] = f"{value}m" if resource == "cpu" else _fmt_memory(str(value))
                 pre[name] = ent
@@ -1011,6 +1028,23 @@ def _hpa_query_usage(cfg, rec, container: str, resource: str) -> int | None:
     except Exception:
         return None
     return round(v) if v is not None else None
+
+
+def _hpa_query_load(cfg, rec, container: str, resource: str) -> int | None:
+    """Workload-level load of one container (its usage summed across the workload's pods, at
+    the request percentile / window), for the idle-HPA headroom check. None when it cannot be
+    read; the check then falls back to the per-pod usage."""
+    if not cfg.prometheus_url:
+        return None
+    from src.prometheus import query_workload_load
+    rc = cfg.resource
+    pct, window = ((rc.cpu_percentile, rc.cpu_request_window) if resource == "cpu"
+                   else (rc.mem_percentile, rc.mem_request_window))
+    try:
+        return query_workload_load(cfg.prometheus_url, rec.namespace, container, rec.target_name,
+                                   resource, pct, window, kind=getattr(rec, "target_kind", None))
+    except Exception:
+        return None
 
 
 def _log_hpa_manual_summary(entries: list, direct: bool = False) -> None:
@@ -1159,6 +1193,7 @@ def _apply_hpa(
 
     grow_only, shrink_only = cfg.grow_only, cfg.shrink_only
     cap_pct = rc.max_change_percent
+    bound_hits: dict[tuple[str, str], list[str]] = {}   # what bounded each moved request
 
     def _bound(name: str, resource: str, value: int) -> int:
         """A request the HPA step moved is bounded like any other move: shrinkOnly allows
@@ -1169,12 +1204,20 @@ def _apply_hpa(
         live_v = ((prev_res.get(name) or {}).get("requests") or {}).get(resource)
         live_n = parse(live_v) if live_v else None
         out = value
+        reasons: list[str] = []
+
+        def _note(before, after, why):
+            if before != after and why not in reasons:
+                reasons.append(why)
         if live_n is not None:
             if grow_only and shrink_only:
+                _note(out, live_n, "growOnly / shrinkOnly")
                 out = live_n
             elif shrink_only and out > live_n:
+                _note(out, live_n, "shrinkOnly")
                 out = live_n
             elif grow_only and out < live_n:
+                _note(out, live_n, "growOnly")
                 out = live_n
         base_n = live_n
         if base_n is None and cap_pct > 0:
@@ -1184,6 +1227,7 @@ def _apply_hpa(
         if cap_pct > 0 and base_n:
             hi = int(base_n * (1 + cap_pct / 100.0))
             lo = -(-int(base_n * (100 - cap_pct)) // 100)
+            _note(out, min(max(out, lo), hi), "maxChangePercent")
             out = min(max(out, lo), hi)
         # Damping: the step sizes around the pods' running requests, which follow what it wrote, so
         # without a deadband its own feedback crawls the request a few millicores per sync. A move
@@ -1192,7 +1236,13 @@ def _apply_hpa(
             floor_abs = 5 if resource == "cpu" else 8 * _MIB
             if abs(out - live_n) <= max(live_n * rc.hpa_request_deadband_percent / 100.0, floor_abs) \
                     and rc.hpa_request_deadband_percent > 0:
+                _note(out, live_n, "hpaRequestDeadbandPercent")
                 out = live_n
+        if reasons:
+            bound_hits.setdefault((name, resource), [])
+            for why in reasons:
+                if why not in bound_hits[(name, resource)]:
+                    bound_hits[(name, resource)].append(why)
         if out != value:
             jl.info("  [hpa] %s: the %s request the step wanted (%s) is bounded to %s by growOnly / "
                     "shrinkOnly / maxChangePercent / the request deadband; the target is derived from the kept request",
@@ -1280,11 +1330,22 @@ def _apply_hpa(
         jl.warning("  [hpa] %s: the stored scale-point anchor is unreadable (%s) — re-anchoring on "
                      "the autoscaler's own target", who,
                      "malformed" if not stored else f"{stored['dropped']} malformed entr(ies) dropped")
+    load_fn = None
+    if rc.hpa_mode == _hpa.ADJUST and rc.hpa_headroom_load_signal:
+        skipped_usage = set(usage_skipped or ())
+
+        def load_fn(name: str, resource: str) -> int | None:
+            # A container held this sync (cooldown, health hold) is not queried, like its usage;
+            # the load signal is cpu only (see hpa.plan_autoscaler).
+            if name in skipped_usage or resource != "cpu":
+                return None
+            return _hpa_query_load(cfg, rec, name, resource)
     plan = _hpa.plan_autoscaler(a, states, rc, cr_hpa=live_hpa,
-                                anchors=stored, oom_memory_up=oom_memory_up)
+                                anchors=stored, oom_memory_up=oom_memory_up, load_fn=load_fn)
     jl.autoscaler = f"{a.kind}/{a.name}"
     jl.anchor_in = dict(stored or {})
-    new_payload = payload if derive_only else _hpa_apply_moves(payload, plan.requests, _settle, oom_containers, _bound)
+    new_payload = payload if derive_only else _hpa_apply_moves(
+        payload, plan.requests, _settle, oom_containers, _bound, headroom_raises=plan.headroom_raises)
 
     final = {
         e["name"]: {
@@ -1293,6 +1354,11 @@ def _apply_hpa(
                        if "memory" in (e.get("requests") or {}) else None),
         } for e in new_payload
     }
+    for mp in plan.metrics:
+        hits: list[str] = []
+        for n in mp.scope:
+            hits += [w for w in bound_hits.get((n, mp.resource), []) if w not in hits]
+        mp.bound_reasons = tuple(hits)
     _hpa.finalize_plan(plan, states, final, rc)
 
     for note in plan.notes:

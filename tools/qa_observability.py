@@ -1244,7 +1244,7 @@ def section_decision_record_logging() -> None:
 def _clear_prom_caches() -> None:
     from src import prometheus
     for name in ("_cache", "_mem_cache", "_req_cpu_cache", "_req_mem_cache", "_restart_cache",
-                 "_restart_status", "_sample_count_cache"):
+                 "_restart_status", "_sample_count_cache", "_load_cache"):
         getattr(prometheus, name).clear()
     prometheus.reset_query_errors()
 
