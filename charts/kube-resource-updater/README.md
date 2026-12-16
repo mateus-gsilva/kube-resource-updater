@@ -39,7 +39,7 @@ The chart is published to GHCR as an OCI artifact; the default `image.repository
 
 ```console
 helm install kube-resource-updater \
-  oci://ghcr.io/mateus-gsilva/charts/kube-resource-updater --version 0.5.5 \
+  oci://ghcr.io/mateus-gsilva/charts/kube-resource-updater --version 0.5.6 \
   --namespace kube-resource-updater --create-namespace \
   --values my-values.yaml
 ```
@@ -192,7 +192,7 @@ Opt-in is by Namespace annotation `kube-resource-updater.enabled: "true"`, or by
 | `config.hpaSkipScaledResources` | Never rightsize the resources an autoscaler scales on | `false` |
 | `config.hpaScalePointHeadroom` | Fraction above observed usage the scale point must keep when the needed target is out of bounds | `0.2` |
 | `config.hpaHeadroomLoadSignal` | For cpu, check that headroom against the workload load at minReplicas (usage summed across pods / minReplicas, never less than the per-pod usage); false = the per-pod usage alone | `true` |
-| `config.hpaScaleOutFloorWindow` | Window over which an HPA that scaled out above minReplicas keeps the cpu request at its anchored value, and over which the headroom rule reads the cpu burst peak (a Prometheus duration; "0" or "off" = both off) | `7d` |
+| `config.hpaScaleOutFloorWindow` | Window over which an HPA that scaled out above minReplicas keeps the cpu request at its anchored value (a Prometheus duration; "0" or "off" = off) | `7d` |
 | `config.hpaRequestDeadbandPercent` | A request move the HPA step makes within this percent of the live request (and 5m CPU / 8Mi memory, whichever is larger) is not made, so the request does not crawl every sync (0 = always follow) | `2` |
 | `config.hpaTargetDeadband` | A recomputed target within this many points of the one in effect is not written (0 = always follow) | `2` |
 | `rbac.autoscalerRead` | Grant the sync read access to autoscalers under a global hpaMode ignore (per-workload opt-in by annotation) | `false` |

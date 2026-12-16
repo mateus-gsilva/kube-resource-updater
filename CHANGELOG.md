@@ -4,6 +4,21 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## 0.5.6 — cpu peak check removed (2026-12-16)
+
+### Removed
+
+- The cpu peak check of 0.5.5 in the idle-HPA headroom rule (query kind `cpu_peak`, the `peak` /
+  `peak_request` fields of the decision record's `hpa` stage). Measured on live clusters, the
+  highest 1-minute average across a workload's pods does not predict a scale-out: pods starting
+  up averaged several times the scale point (612m against 90m in one case) with the autoscaler
+  staying at minReplicas every time, because a HorizontalPodAutoscaler leaves a starting pod's cpu
+  out. The check therefore raised requests that had run for days without a scale-out, back toward
+  the manifest's. The headroom rule is the percentile one again, and the scale-out floor
+  (`hpaScaleOutFloorWindow`), which reacts to a scale-out that really happened, is unchanged.
+
+---
+
 ## 0.5.5 — scale point kept above the cpu peak (2026-12-16)
 
 ### Fixed
