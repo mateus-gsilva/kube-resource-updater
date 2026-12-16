@@ -922,6 +922,41 @@ def _run_sample_count_query(
 # and a failure is "no signal" (None / status), never an exception: a safety
 # floor that cannot be computed must not fail the sync.
 
+_scale_out_cache: dict[tuple, int | None] = {}
+
+
+def autoscaler_max_replicas_query(namespace: str, hpa_name: str, window: str) -> str:
+    """PromQL of the most replicas an HPA ran over the window (kube-state-metrics'
+    `kube_horizontalpodautoscaler_status_current_replicas`). The outer `max` folds the
+    duplicate series that several kube-state-metrics replicas or scrape jobs export."""
+    sel = (f'namespace="{_escape_label_value(namespace)}",'
+           f'horizontalpodautoscaler="{_escape_label_value(hpa_name)}"')
+    return f"max(max_over_time(kube_horizontalpodautoscaler_status_current_replicas{{{sel}}}[{window}]))"
+
+
+def query_autoscaler_max_replicas(prometheus_url: str, namespace: str, hpa_name: str,
+                                  window: str = "7d") -> int | None:
+    """The most replicas the HorizontalPodAutoscaler `hpa_name` ran over `window` (see
+    `autoscaler_max_replicas_query`). None when it cannot be read: a failed query, or no
+    series (kube-state-metrics not scraped, or the HPA too new to have one)."""
+    if not prometheus_url or not hpa_name or not window:
+        return None
+    key = (prometheus_url, namespace, hpa_name, window)
+    if key in _scale_out_cache:
+        return _scale_out_cache[key]
+    query = autoscaler_max_replicas_query(namespace, hpa_name, window)
+    try:
+        results = _instant_query(prometheus_url, query, "hpa_max_replicas", namespace, hpa_name)
+        out = round(max(float(r["value"][1]) for r in results)) if results else None
+    except Exception as exc:
+        _log.warning("Prometheus autoscaler replica query failed (%s/%s): %s",
+                     namespace, hpa_name, _safe_exc(exc))
+        _record_query_error(namespace)
+        out = None
+    _scale_out_cache[key] = out
+    return out
+
+
 _UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400, "y": 365 * 86400}
 
 

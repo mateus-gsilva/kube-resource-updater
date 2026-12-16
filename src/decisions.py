@@ -280,6 +280,10 @@ class ContainerDecision:
                             "anchor_in": (((getattr(journal, "anchor_in", None) or {}).get("m") or {})
                                           .get(metric_key(mp.resource, mp.container)) or {}).get("sp"),
                             "anchor_out": mp.anchor_sp or None})
+            if getattr(mp, "scale_out_window", ""):
+                # The scale-out floor ran for this metric (cpu, adjust): what it read and kept.
+                metrics[-1].update({"scale_out_max": mp.scale_out_max,
+                                    "scale_out_floor": mp.scale_out_floor or None})
         detail = {"action": outcome, "reason": getattr(journal, "reason", "") or None,
                   "autoscaler": getattr(journal, "autoscaler", "") or None, "metrics": metrics or None}
         after = None

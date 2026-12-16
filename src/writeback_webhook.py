@@ -1047,6 +1047,19 @@ def _hpa_query_load(cfg, rec, container: str, resource: str) -> int | None:
         return None
 
 
+def _hpa_query_scale_out(cfg, autoscaler, window: str) -> int | None:
+    """The most replicas the autoscaler ran over `window`, for the scale-out floor. None when
+    it cannot be read; the floor then holds the cpu request at its current value."""
+    if not cfg.prometheus_url:
+        return None
+    from src.prometheus import query_autoscaler_max_replicas
+    try:
+        return query_autoscaler_max_replicas(cfg.prometheus_url, autoscaler.namespace,
+                                             autoscaler.name, window)
+    except Exception:
+        return None
+
+
 def _log_hpa_manual_summary(entries: list, direct: bool = False) -> None:
     """ONE warning per run listing the autoscaler targets that must change but
     that the webhook does not apply (`webhook.hpa.enabled` off). In gitops
@@ -1078,14 +1091,16 @@ def _hpa_workload_outcome(plan_metrics) -> str:
     for mp in plan_metrics:
         if mp.request_action == "raised-for-headroom":
             seen.add("raised_for_headroom")
+        elif mp.request_action in _hpa.SCALE_OUT_ACTIONS:
+            seen.add("scale_out_floor")
         elif mp.request_action == "clamped":
             seen.add("clamped")
         elif mp.request_action == "held":
             seen.add("held_unknown")
         branch = (mp.branch or "").replace("-", "_")
         seen.add(branch if branch in _hpa.HPA_OUTCOMES else "skipped")
-    for name in ("held_unknown", "raised_for_headroom", "clamped", "bounded", "saturated_increase",
-                 "adjusted", "unusable", "skipped", "unchanged"):
+    for name in ("held_unknown", "scale_out_floor", "raised_for_headroom", "clamped", "bounded",
+                 "saturated_increase", "adjusted", "unusable", "skipped", "unchanged"):
         if name in seen:
             return name
     return "none"
@@ -1340,8 +1355,22 @@ def _apply_hpa(
             if name in skipped_usage or resource != "cpu":
                 return None
             return _hpa_query_load(cfg, rec, name, resource)
+    scale_out_fn = None
+    if rc.hpa_mode == _hpa.ADJUST and rc.hpa_scale_out_floor_window:
+        scale_out_memo: dict = {}
+
+        def scale_out_fn(autoscaler) -> int | None:
+            # Read once per autoscaler per sync (the Prometheus helper caches too); only an
+            # autoscaling/v2 HPA has the kube-state-metrics series (see hpa.plan_autoscaler).
+            if autoscaler.kind != _hpa.HPA_KIND:
+                return None
+            k = (autoscaler.namespace, autoscaler.name)
+            if k not in scale_out_memo:
+                scale_out_memo[k] = _hpa_query_scale_out(cfg, autoscaler, rc.hpa_scale_out_floor_window)
+            return scale_out_memo[k]
     plan = _hpa.plan_autoscaler(a, states, rc, cr_hpa=live_hpa,
-                                anchors=stored, oom_memory_up=oom_memory_up, load_fn=load_fn)
+                                anchors=stored, oom_memory_up=oom_memory_up, load_fn=load_fn,
+                                scale_out_fn=scale_out_fn)
     jl.autoscaler = f"{a.kind}/{a.name}"
     jl.anchor_in = dict(stored or {})
     new_payload = payload if derive_only else _hpa_apply_moves(

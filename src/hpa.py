@@ -113,8 +113,14 @@ def config_errors(rc, adapter_ids=()) -> list[str]:
 # metric label value and a decision-record field, so nothing outside this tuple is
 # ever emitted (`other` takes anything unexpected).
 HPA_OUTCOMES = ("none", "ignore", "unchanged", "adjusted", "bounded", "clamped",
-                "raised_for_headroom", "saturated_increase", "skipped", "unusable",
-                "held_unknown", "other")
+                "raised_for_headroom", "scale_out_floor", "saturated_increase", "skipped",
+                "unusable", "held_unknown", "other")
+
+# The request actions of the scale-out floor (see `plan_autoscaler`).
+SCALE_OUT_RAISED = "raised-for-scale-out"
+SCALE_OUT_HELD = "held-for-scale-out"
+SCALE_OUT_UNKNOWN = "held-scale-out-unknown"
+SCALE_OUT_ACTIONS = (SCALE_OUT_RAISED, SCALE_OUT_HELD, SCALE_OUT_UNKNOWN)
 
 HPA_KIND = "HorizontalPodAutoscaler"
 HPA_API_VERSION = "autoscaling/v2"
@@ -447,7 +453,9 @@ class MetricPlan:
     old_request: int           # pod-level (or container-level) sum, canonical units
     new_request: int
     branch: str                # unchanged | adjusted | bounded | saturated-increase | skipped | unusable
-    request_action: str = ""   # "" | clamped | raised-for-headroom | held
+    # "" | clamped | raised-for-headroom | held | held-usage-unknown | moved-by-bounds |
+    # raised-for-scale-out | held-for-scale-out | held-scale-out-unknown
+    request_action: str = ""
     detail: str = ""
     emit: bool = True          # carried onto the CR's spec.hpa
     # internals kept for `finalize_plan`
@@ -463,6 +471,12 @@ class MetricPlan:
     # What bounded the raised request after the plan (set by the caller): "growOnly",
     # "shrinkOnly", "maxChangePercent", "hpaRequestDeadbandPercent".
     bound_reasons: tuple = ()
+    # Scale-out floor (cpu, adjust): the most replicas the autoscaler ran in the window (None =
+    # not read), its minReplicas, the window, and the request it kept the cpu at (0 = none).
+    scale_out_max: int | None = None
+    scale_out_min: int = 0
+    scale_out_window: str = ""
+    scale_out_floor: int = 0
     saturated: bool = False
     from_cr: bool = False
     # The anchor: scale point as `request x percent` (so `/100` = base units)
@@ -746,6 +760,7 @@ def plan_autoscaler(
     anchors: dict | None = None,
     oom_memory_up: bool = False,
     load_fn=None,
+    scale_out_fn=None,
 ) -> HpaPlan:
     """Decide the new targets (and, in the `preserve` modes, clamped requests).
 
@@ -761,6 +776,15 @@ def plan_autoscaler(
     known yet; with `hpa_headroom_load_signal` the headroom is checked against that
     load spread over minReplicas (never less than the per-pod usage), falling back to
     the per-pod usage when it cannot be read.
+
+    `scale_out_fn(autoscaler)` returns the most replicas the autoscaler ran over
+    `hpa_scale_out_floor_window` (None when it cannot be read); passed only in `adjust` with
+    the window on. For a HorizontalPodAutoscaler's cpu metric, when that maximum exceeds
+    minReplicas the pod's cpu request is never planned below the request the scale point was
+    anchored on (`ceil(anchor sp / source target)`): the HPA reacts to bursts a percentile
+    of the usage does not show, and every extra pod idles at its own baseline, so a lower
+    request feeds the scale-out. The floor never raises past that anchored request. When
+    the maximum cannot be read the request is not lowered below the current one this sync.
 
     Targets are derived from an **anchor** per metric (`anchors`, parsed from
     the CR's annotation): the scale point `request x source target` taken the
@@ -952,6 +976,39 @@ def plan_autoscaler(
             p1 = fixed + sum(cur[c][r] for c in managed)
         elif new_p1 != p1:
             action = ""  # nothing could be moved (no managed container)
+        so_max, so_floor = None, 0
+        so_on = (r == "cpu" and rc.hpa_mode == ADJUST and scale_out_fn is not None
+                 and a.kind == HPA_KIND)
+        if so_on and managed:
+            # Scale-out floor: an HPA that scaled out above minReplicas reacts to load the
+            # usage percentile does not show, so the request it was anchored on stays.
+            anchored = -(-sp // src)
+            by_scope = {c.name: c for c in containers}
+            held_c = any(by_scope[n].usage_skipped for n in scope)
+            if p1 < anchored and not held_c:
+                so_max = scale_out_fn(a)
+                min_r = a.min_replicas if a.min_replicas and a.min_replicas >= 1 else 1
+                want = None
+                if so_max is None:
+                    if p1 < p0:
+                        want, so_action = p0, SCALE_OUT_UNKNOWN
+                        plan.notes.append(
+                            f"{r}: the autoscaler's replica history over the last "
+                            f"{rc.hpa_scale_out_floor_window} could not be read (kube-state-metrics' "
+                            f"kube_horizontalpodautoscaler_status_current_replicas), so the scale-out "
+                            f"floor cannot be checked — the request is not lowered below the current "
+                            f"{_fmt_qty(r, p0)} this sync")
+                elif so_max > min_r:
+                    want = anchored
+                    so_action = SCALE_OUT_RAISED if anchored > p0 else SCALE_OUT_HELD
+                if want is not None and want != p1 and _spread(cur, managed, r, fixed, want):
+                    for c in managed:
+                        plan.requests.setdefault(c, {})[r] = cur[c][r]
+                        if want > p0:
+                            plan.headroom_raises.add((c, r))
+                    p1 = fixed + sum(cur[c][r] for c in managed)
+                    action = so_action
+                    so_floor = want
         target, branch = target_for(
             sp, t0, p0, p1, mode=rc.hpa_mode, tmin=rc.hpa_target_min, tmax=rc.hpa_target_max,
             saturated=a.saturated, deadband=rc.hpa_target_deadband)
@@ -960,7 +1017,10 @@ def plan_autoscaler(
             scope=scope, usage=hr_usage, saturated=a.saturated, from_cr=key in cr_targets,
             anchor_sp=sp, src=src, reanchored=reanchored, usage_signal=signal,
             load_replicas=replicas, planned_request=planned, headroom_need=need,
-            headroom_target=hr_target))
+            headroom_target=hr_target, scale_out_max=so_max,
+            scale_out_min=(a.min_replicas or 1) if so_on else 0,
+            scale_out_window=rc.hpa_scale_out_floor_window if so_on else "",
+            scale_out_floor=so_floor))
         plan.anchors[mkey] = {"sp": sp, "src": src, "set": target, "names": list(scope),
                               "fixed": unsized}
         _describe(plan.metrics[-1], rc)
@@ -985,8 +1045,10 @@ def finalize_plan(plan: HpaPlan, containers: list[ContainerState], final: dict, 
             total += v if v is not None else by_name[name].baseline.get(mp.resource, 0)
         if total <= 0:
             continue
-        if total != mp.new_request and mp.request_action != "raised-for-headroom":
-            # (a headroom raise that a bound cut short keeps its action: its text says so)
+        if total != mp.new_request and mp.request_action not in ("raised-for-headroom",
+                                                                   *SCALE_OUT_ACTIONS):
+            # (a headroom or scale-out raise that a bound cut short keeps its action: its
+            # text says so)
             mp.request_action = "moved-by-bounds"
         mp.new_request = total
         mp.new_target, mp.branch = target_for(
@@ -1044,6 +1106,8 @@ def _describe(mp: MetricPlan, rc) -> None:
         why += "; request clamped to keep the scale point in bounds (preserve)"
     elif mp.request_action == "raised-for-headroom":
         why += _headroom_text(mp, rc)
+    elif mp.request_action in SCALE_OUT_ACTIONS:
+        why += _scale_out_text(mp)
     mp.detail = f"{base}; {why}"
 
 
@@ -1087,3 +1151,26 @@ def _headroom_text(mp: MetricPlan, rc) -> str:
                   "request would only lower the target")
     return (f"; request {moved}, short of the {q(need)} that keeps the scale point {pct}% above "
             f"usage {usage} ({reason})")
+
+
+def _scale_out_text(mp: MetricPlan) -> str:
+    """What the scale-out floor did, with the real before -> after and what bounded it."""
+    q = lambda v: _fmt_qty(mp.resource, v)  # noqa: E731
+    final, planned, floor = mp.new_request, mp.planned_request or mp.new_request, mp.scale_out_floor
+    if mp.request_action == SCALE_OUT_UNKNOWN:
+        return (f"; the autoscaler's replica history over the last {mp.scale_out_window} could not "
+                f"be read, so the scale-out floor cannot be checked — the request is held at "
+                f"{q(final)} instead of {q(planned)}")
+    head = (f"; the autoscaler ran up to {mp.scale_out_max} replicas (minReplicas "
+            f"{mp.scale_out_min}) in the last {mp.scale_out_window} — ")
+    if final >= floor:
+        return head + f"the request is kept at the anchored {q(floor)} instead of {q(planned)}"
+    reasons = list(mp.bound_reasons)
+    if reasons == ["hpaRequestDeadbandPercent"]:
+        reason = "kept by hpaRequestDeadbandPercent: the move is within the request deadband"
+    elif reasons:
+        reason = "capped by " + " / ".join(reasons)
+    else:
+        reason = "capped by a request ceiling or limit"
+    moved = f"held at {q(final)}" if final == mp.old_request else f"raised {q(planned)} -> {q(final)}"
+    return head + f"request {moved}, short of the anchored {q(floor)} ({reason})"

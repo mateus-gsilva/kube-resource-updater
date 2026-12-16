@@ -1094,7 +1094,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Workloads whose HPA-aware step ran, by outcome (adjusted, bounded, clamped, raised_for_headroom, saturated_increase, unchanged, skipped, unusable, held_unknown). Workloads without an autoscaler are not counted. Fed by the sync's end-of-run push; gauges describe the LAST run.",
+      "description": "Workloads whose HPA-aware step ran, by outcome (adjusted, bounded, clamped, raised_for_headroom, scale_out_floor, saturated_increase, unchanged, skipped, unusable, held_unknown). Workloads without an autoscaler are not counted. Fed by the sync's end-of-run push; gauges describe the LAST run.",
       "targets": [
         {
           "refId": "A",
