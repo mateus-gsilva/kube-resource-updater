@@ -4,7 +4,7 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
-## Unreleased
+## 0.5.2 — HPA scale-out floor (2026-12-16)
 
 ### Fixed
 
