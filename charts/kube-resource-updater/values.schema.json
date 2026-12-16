@@ -347,7 +347,8 @@
         "hpa": {
           "type": "object",
           "properties": {
-            "enabled": { "type": "boolean" }
+            "enabled": { "type": "boolean" },
+            "readmitOnChange": { "type": "boolean" }
           }
         },
         "autoRollout": {

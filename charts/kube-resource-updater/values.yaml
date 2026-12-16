@@ -1087,12 +1087,26 @@ webhook:
   ## matching ResourceOverride's `spec.hpa`. A separate webhook entry with
   ## `failurePolicy: Ignore` (always — an outage must never block autoscaler
   ## changes), matched by namespace + ref. The new target reaches an
-  ## autoscaler the next time it is created or updated; GitOps engines see the
+  ## autoscaler when it is created or updated (and, with `readmitOnChange`,
+  ## as soon as the ResourceOverride changes); GitOps engines see the
   ## difference in `spec.metrics` as drift (see docs/reference.md for the
   ## Argo CD / Flux / kubectl handling).
+  ##
+  ## `readmitOnChange` (default true, only with `enabled`): when a
+  ## ResourceOverride's `spec.hpa` changes, and once for every CR at webhook
+  ## startup, the webhook reads the autoscaler the CR names and, when its
+  ## targets differ, touches it (a PATCH of the annotation
+  ## `kube-resource-updater.io/hpa-readmitted-for`, never of `spec`) so the
+  ## apiserver re-admits it and the new targets apply right away. Needs
+  ## get + patch on HorizontalPodAutoscalers (and on the resources of the
+  ## adapters in `config.hpaAdapters`), rendered only with this flag. With it
+  ## off the webhook holds no autoscaler grant and a changed target waits for
+  ## the autoscaler's next create or update.
   hpa:
     ## @param webhook.hpa.enabled Mutate autoscaler targets at admission from ResourceOverride spec.hpa
     enabled: false
+    ## @param webhook.hpa.readmitOnChange Touch the autoscaler when its ResourceOverride's spec.hpa changes so the new targets apply without waiting for its next update (adds get + patch on autoscalers)
+    readmitOnChange: true
 
   validating:
     ## @param webhook.validating.enabled Reject CR creates/updates whose selector + container set overlaps an existing CR in the same namespace.

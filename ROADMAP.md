@@ -50,7 +50,6 @@ None open.
 
 | | Item |
 |---|---|
-| 🟡 | **Re-admit an autoscaler when its CR changes** — the webhook applies `spec.hpa` when the HPA is created or updated, so a CR change alone does not reach it until the next write (a GitOps sync, `kubectl apply`, or a manual `annotate`). A touch from the webhook on CR change would close the gap, mirroring `autoRollout` for pods. |
 | 🟡 | **More scaler adapters** — the adapter interface (`src/hpa_adapters.py`) is in place with one implementation; others that generate an HPA from their own object can be added the same way. |
 | 🟡 | **Apply a target only after the rollout of the new requests completes** — between an autoscaler change and the pod restart the scale point is off by the old/new request ratio; documented, not closed. |
 

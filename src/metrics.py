@@ -156,6 +156,20 @@ CATALOG: tuple[Spec, ...] = (
     _c(PW + "rollout_errors_total",
        "autoRollout failures by reason (restart_failed | status_read_errors).", ("reason",),
        known=(("restart_failed",), ("status_read_errors",))),
+    _g(PW + "hpa_readmit_queue_depth",
+       "ResourceOverrides whose autoscaler waits to be checked for re-admission.",
+       (), "webhook", True),
+    _c(PW + "hpa_readmitted_total",
+       "Autoscalers touched after a ResourceOverride change and found carrying the CR's targets "
+       "afterwards, by autoscaler kind.", ("kind",), known=(("HorizontalPodAutoscaler",),)),
+    _c(PW + "hpa_readmit_still_differs_total",
+       "Autoscalers touched after a ResourceOverride change whose targets still differed from the "
+       "CR afterwards (admission did not apply them), once per CR generation, by autoscaler kind.",
+       ("kind",), known=(("HorizontalPodAutoscaler",),)),
+    _c(PW + "hpa_readmit_errors_total",
+       "Autoscaler re-admissions that failed, by reason (not_found | forbidden | conflict | "
+       "api_error).", ("reason",),
+       known=(("not_found",), ("forbidden",), ("conflict",), ("api_error",))),
 
     # ── sync: run ────────────────────────────────────────────────────────────
     _g(PS + "run_success", "1 when the last sync run succeeded, 0 when it failed."),

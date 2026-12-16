@@ -905,6 +905,9 @@ def cmd_webhook(args: argparse.Namespace) -> int:
     except ValueError:
         auto_rollout_timeout = 600
     hpa_enabled = os.environ.get("WEBHOOK_HPA_ENABLED", "false").lower() in ("1", "true", "yes")
+    # Off unless the chart says so: it renders the get/patch RBAC with the same flag.
+    hpa_readmit_enabled = os.environ.get(
+        "WEBHOOK_HPA_READMIT_ENABLED", "false").lower() in ("1", "true", "yes")
     in_place_resize = _in_place_resize_env(os.environ)
     run_webhook(
         port=args.port,
@@ -930,6 +933,8 @@ def cmd_webhook(args: argparse.Namespace) -> int:
         cert_reloader=reconciler if tls_mode == "existingSecret" else None,
         cert_expiry_fn=reconciler.expiry_seconds,
         hpa_enabled=hpa_enabled,
+        hpa_readmit_enabled=hpa_readmit_enabled,
+        hpa_adapters=cfg.hpa_adapters,
     )
     _telemetry.shutdown()
     return 0

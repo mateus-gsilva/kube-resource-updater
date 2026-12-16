@@ -165,6 +165,12 @@ spec:
             # and the chart does not register it with the apiserver.
             - name: WEBHOOK_HPA_ENABLED
               value: {{ .Values.webhook.hpa.enabled | quote }}
+            # Re-admit an autoscaler when its ResourceOverride changes
+            # (webhook.hpa.readmitOnChange, only with webhook.hpa.enabled).
+            # Paired with the autoscaler get/patch rule in
+            # templates/webhook/rbac.yaml.
+            - name: WEBHOOK_HPA_READMIT_ENABLED
+              value: {{ and .Values.webhook.hpa.enabled .Values.webhook.hpa.readmitOnChange | quote }}
             - name: WEBHOOK_AUTO_ROLLOUT_ENABLED
               value: {{ .Values.webhook.autoRollout.enabled | quote }}
             {{- if .Values.webhook.autoRollout.enabled }}

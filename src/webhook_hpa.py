@@ -21,6 +21,7 @@ import json
 
 from src.hpa import HPA_SOURCE_ANNOTATION, metric_key, parse_source_targets
 from src.hpa_adapters import adapter_for_kind
+from src.overrides import is_workload_skipped
 from src.webhook_cache import HpaMetricOverride, HpaOverride
 from src.webhook_patch import PatchOp, _rfc6901_escape
 
@@ -62,6 +63,35 @@ def _hpa_ops(obj: dict, override: HpaOverride) -> list[tuple]:
     return ops
 
 
+def _raw_ops(obj: dict, override: HpaOverride) -> list[tuple]:
+    """`(op, path, value, metric_key, current_percent)` per target of `obj` that
+    differs from the CR; empty when the object is not of the kind the CR names."""
+    kind = obj.get("kind")
+    if kind != override.kind:
+        return []
+    if kind == _HPA_KIND:
+        return _hpa_ops(obj, override)
+    adapter = adapter_for_kind(kind)
+    return adapter.patch_ops(obj, override) if adapter is not None else []
+
+
+def admits_patch(obj: dict) -> bool:
+    """False for an autoscaler the admission handler never patches: one carrying
+    `kube-resource-updater.skip: "true"`, or one a scaler generated (it has an
+    owner, which is what the CR names via its adapter and would undo a patch)."""
+    meta = obj.get("metadata") or {}
+    return not is_workload_skipped(meta.get("annotations") or {}) and not meta.get("ownerReferences")
+
+
+def target_changes(obj: dict, override: HpaOverride) -> list[tuple[str, object, object]]:
+    """`(metric_key, live value, value the CR wants)` for every target admission
+    would rewrite on `obj`. Non-empty exactly when the admission handler would
+    answer with a patch: same object checks, same comparison (`_raw_ops`)."""
+    if not admits_patch(obj):
+        return []
+    return [(o[3], o[4], o[2]) for o in _raw_ops(obj, override)]
+
+
 def build_hpa_patches(obj: dict, override: HpaOverride, source_cr: str) -> list[PatchOp]:
     """JSONPatch operations bringing an HPA (or adapter object) in line with the CR.
 
@@ -77,16 +107,7 @@ def build_hpa_patches(obj: dict, override: HpaOverride, source_cr: str) -> list[
     what was written last time is the webhook's own patch (a re-admission) and
     keeps the recorded source.
     """
-    kind = obj.get("kind")
-    if kind != override.kind:
-        return []
-    if kind == _HPA_KIND:
-        raw = _hpa_ops(obj, override)
-    else:
-        adapter = adapter_for_kind(kind)
-        if adapter is None:
-            return []
-        raw = adapter.patch_ops(obj, override)
+    raw = _raw_ops(obj, override)
     if not raw:
         return []
     ops = [PatchOp(op=o[0], path=o[1], value=o[2]) for o in raw]
