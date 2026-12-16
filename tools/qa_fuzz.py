@@ -214,6 +214,7 @@ def run_sync(cfg, conts, prom, state, events, autoscalers, pod_requests, now, fa
          patch("src.writeback_webhook._query_prom_values", side_effect=_prom), \
          patch("src.writeback_webhook._hpa_query_usage", return_value=None), \
          patch("src.writeback_webhook._hpa_query_load", return_value=None), \
+         patch("src.writeback_webhook._hpa_query_peak", return_value=None), \
          patch("src.writeback_webhook._utcnow", return_value=now), \
          p_peak, p_near, p_thr, \
          _decisions.capture() as sink:

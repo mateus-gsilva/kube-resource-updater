@@ -13496,6 +13496,12 @@ def section_apply_threshold_oom_and_policies() -> None:
         out = _build(_cfg(cooldown_hours=24), big, two_live, anns=recent)
         _check("[cooldown] in cooldown a large wanted move is not written",
                (out["app"]["requests"]["cpu"], out["side"]["requests"]["cpu"]), ("100m", "100m"))
+        from src import decisions as _decisions
+        with _decisions.capture() as cd_sink:
+            _build(_cfg(cooldown_hours=24), big, two_live, anns=recent)
+        cd_rec = [r for r in cd_sink if r["resource"] == "cpu"][0]
+        _check("[cooldown] ...and the hold is explained by the cooldown, not by a small change",
+               (cd_rec["outcome"], next(st for st in cd_rec["stages"] if st["stage"] == "apply_threshold")["detail"]["reason"]), ("held", "in cooldown: the current values are kept"))
         out = _build(_cfg(cooldown_hours=24), big, two_live, anns=recent, events={"app": ev})
         _check("[cooldown] a fresh OOM in cooldown is still written",
                out["app"]["limits"]["memory"], "3Gi")
@@ -16802,6 +16808,8 @@ def section_integration_hpa_pipeline() -> None:
     _check("[thr+hpa] the deadband sees the request AFTER the HPA step (80m vs a live 100m = 20m < 25m): held",
            (entries[0].containers[0]["requests"]["cpu"], cpu_rec["outcome"], cpu_rec["reason"]),
            ("100m", "held", "apply_threshold"))
+    _check("[thr+hpa] ...and the hold names the autoscaler step, not a small recommendation",
+           "autoscaler step" in next(st for st in cpu_rec["stages"] if st["stage"] == "apply_threshold")["detail"]["reason"], True)
     with _decisions.capture() as sink:
         entries, *_ = _hpa_entries(containers=[app()], prom_by_container={"app": _hpa_prom(69, 60, cpu_lim=140)},
                                    hpa_lookup=idle90(), state=live100, cfg_fn=thr)
@@ -16829,6 +16837,8 @@ def section_integration_hpa_pipeline() -> None:
            H.parse_anchor(e2.hpa_annotations).get("m"), H.parse_anchor(e1.hpa_annotations).get("m"))
     _check("[thr+hpa] ...recorded as held / apply_threshold",
            (rec2["outcome"], rec2["reason"]), ("held", "apply_threshold"))
+    _check("[thr+hpa] ...with the plain deadband text (the autoscaler step moved nothing)",
+           next(st for st in rec2["stages"] if st["stage"] == "apply_threshold")["detail"]["reason"], "no change reaches the apply thresholds")
 
     # (b) the per-workload isolation covers the HPA step ------------------------
     _wb.reset_workload_build_errors()
@@ -18990,7 +19000,7 @@ def _hc(name, base=None, new=None, usage=None):
 
 def _hpa_plan(mode="adjust", containers=None, metrics=None, saturated=False, rc=None,
               cr_hpa=None, oom_memory_up=False, anchors=None, source_targets=None, load_fn=None,
-              **cfg):
+              peak_fn=None, **cfg):
     from src import hpa as H
     metrics = metrics if metrics is not None else [H.HpaMetric("cpu", "Utilization", 70)]
     a = H.Autoscaler(kind="HorizontalPodAutoscaler", name="web", namespace="acme",
@@ -18999,7 +19009,7 @@ def _hpa_plan(mode="adjust", containers=None, metrics=None, saturated=False, rc=
                      source_targets=source_targets or {})
     rc = rc or _hpa_cfg(mode=mode, **cfg)
     return H.plan_autoscaler(a, containers, rc, cr_hpa=cr_hpa, anchors=anchors,
-                             oom_memory_up=oom_memory_up, load_fn=load_fn), rc
+                             oom_memory_up=oom_memory_up, load_fn=load_fn, peak_fn=peak_fn), rc
 
 
 def section_hpa_planning() -> None:
@@ -19323,9 +19333,10 @@ def section_hpa_planning() -> None:
 def _hpa_entries(*, containers, prom_by_container, hpa_lookup, state=None, mode="adjust",
                  failed=(), annotations=None, webhook=False, cfg_fn=None, name="web",
                  target_kind="Deployment", skip_containers=(), pod_requests=None, usage_fn=None,
-                 unreadable=(), load_fn=None, scale_out_fn=None):
+                 unreadable=(), load_fn=None, scale_out_fn=None, peak_fn=None):
     """Run `_build_entries` for one workload with Prometheus mocked per container. The
-    autoscaler's replica history (scale-out floor) defaults to "never above minReplicas"."""
+    autoscaler's replica history (scale-out floor) defaults to "never above minReplicas", the
+    cpu peak of the pods to 0 (no burst above the usage percentile)."""
     from types import SimpleNamespace
     from src.workload import WorkloadRecommendation as _WRec
     from src.writeback_webhook import _build_entries
@@ -19346,9 +19357,11 @@ def _hpa_entries(*, containers, prom_by_container, hpa_lookup, state=None, mode=
     usage = usage_fn if usage_fn is not None else (lambda *_a: None)
     load = load_fn if load_fn is not None else (lambda *_a: None)
     scale_out = scale_out_fn if scale_out_fn is not None else (lambda _cfg, a, _w: a.min_replicas)
+    peak = peak_fn if peak_fn is not None else (lambda *_a: 0)
     with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", side_effect=_prom), \
             patch("src.writeback_webhook._hpa_query_usage", side_effect=usage), \
             patch("src.writeback_webhook._hpa_query_load", side_effect=load), \
+            patch("src.writeback_webhook._hpa_query_peak", side_effect=peak), \
             patch("src.writeback_webhook._hpa_query_scale_out", side_effect=scale_out):
         entries, held = _build_entries(
             [(rec, cfg)],
@@ -19976,6 +19989,328 @@ def section_hpa_scale_out_floor() -> None:
         got = _hpa_query_scale_out(SimpleNamespace(prometheus_url="http://prom:9090"), a, "3d")
     _check("[wiring] the sync reads the history by the HPA's own namespace, name and window",
            (got, q.call_args.args), (4, ("http://prom:9090", "acme", "web", "3d")))
+
+
+def section_hpa_burst_peak() -> None:
+    """The burst peak in the idle-HPA headroom rule (cpu): the scale point is not lowered below
+    the highest average the workload's pods had over the scale-out floor window, the ceiling
+    still caps the raise, an unreadable peak leaves the percentile headroom alone with an INFO
+    note, when the peak is (not) read, the PromQL, the wiring and the log text."""
+    _section("HPA-aware — burst peak (scale point not below the pods' peak average)")
+
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from src import hpa as H
+    from src import prometheus as _prom
+    from src import decisions as _decisions
+    from src.workload import ContainerRecommendation as _CRec
+
+    M = 1024 * 1024
+
+    def _cs(base, new, usage, name="app", resource="cpu", held=False):
+        return H.ContainerState(name, baseline={resource: base}, new={resource: new},
+                                usage={resource: usage} if usage is not None else {},
+                                usage_skipped=held)
+
+    def run(peak=410, new=300, usage=200, containers=None, metrics=None, peaks=None, load=None, **kw):
+        """1000m at a 90% target (scale point 900m), the pipeline wants `new`; the workload
+        load is twice the usage (`load` per container when given), so at minReplicas 2 the
+        headroom usage is `usage`."""
+        calls: list = []
+
+        def peak_fn(name, resource):
+            calls.append((name, resource))
+            return (peaks or {}).get(name, peak)
+        plan, _ = _hpa_plan(
+            containers=containers or [_cs(1000, new, usage)],
+            metrics=metrics or [H.HpaMetric("cpu", "Utilization", 90)],
+            load_fn=lambda *_a: load if load is not None else (None if usage is None else usage * 2),
+            peak_fn=peak_fn, **kw)
+        return plan, calls
+
+    def base(new=300, usage=200, **kw):
+        """The same plan without the peak check: what the percentile headroom alone decides."""
+        plan, _ = _hpa_plan(containers=[_cs(1000, new, usage)],
+                            metrics=[H.HpaMetric("cpu", "Utilization", 90)],
+                            load_fn=lambda *_a: None if usage is None else usage * 2, **kw)
+        return plan
+
+    # ── the math ────────────────────────────────────────────────────────
+    _check("[math] peak_request: ceil(410 x 100 / 90) = 456, exact division stays (450 -> 500)",
+           (H.peak_request(410, 90), H.peak_request(450, 90)), (456, 500))
+
+    # ── the peak sets the request ───────────────────────────────────────
+    # Usage 200m x 1.2 / 90% = 267m, so the percentile headroom lets the request drop to 300m
+    # (scale point 270m). The pods averaged 410m at their peak: 300m would scale out on it.
+    b = base().metrics[0]
+    _check("[baseline] the percentile headroom alone lets the request drop to 300m",
+           (b.new_request, b.request_action, b.new_target), (300, "", 90))
+    plan, calls = run()
+    m = plan.metrics[0]
+    _check("[peak] a peak above the percentile headroom raises the request to ceil(410 x 100 / 90) = 456m",
+           (m.new_request, m.request_action, m.new_target), (456, "raised-for-headroom", 90))
+    _check("[peak] the scale point ends at or above the peak (410.4m >= 410m)",
+           m.new_scale_point >= 410, True)
+    _check("[peak] the plan writes the raised request and marks it as a headroom raise",
+           (plan.requests, plan.headroom_raises), ({"app": {"cpu": 456}}, {("app", "cpu")}))
+    _check("[peak] the plan records the peak, its window, the request it needs and that it was binding",
+           (m.peak, m.peak_window, m.peak_need, m.peak_binding, m.headroom_need),
+           (410, "7d", 456, True, 456))
+    _check("[peak] read once, for the cpu of the container in scope", calls, [("app", "cpu")])
+    _check("[text] the decision names the peak, the window and the real move",
+           "the workload's pods averaged up to 410m in the last 7d, more than the 20% headroom above "
+           "usage 200m (workload load over minReplicas 2) covers — request raised 300m -> 456m so "
+           "the scale point is not below that peak" in m.detail, True)
+    _check("[text] ...and does not claim the percentile headroom set it",
+           "so the scale point stays 20% above usage" in m.detail, False)
+    _check("[notes] a readable peak adds no note", [n for n in plan.notes if "peak" in n], [])
+
+    # ── the peak changes nothing ────────────────────────────────────────
+    plan, calls = run(peak=250)
+    m = plan.metrics[0]
+    _check("[below] a peak the planned scale point already covers (250m <= 270m) changes nothing",
+           (m.new_request, m.request_action, m.new_target, plan.requests),
+           (b.new_request, b.request_action, b.new_target, base().requests))
+    _check("[below] ...but the decision says it was checked",
+           ("20% headroom and the 7d peak 250m checked" in m.detail, m.peak, m.peak_binding),
+           (True, 250, False))
+    plan, _ = run(peak=0)
+    _check("[below] a zero peak: nothing raised, no note",
+           (plan.metrics[0].new_request, [n for n in plan.notes if "peak" in n]), (300, []))
+    # The percentile headroom needs more than the peak: 200m x 1.2 / 90% = 267m > ceil(230 / 90%) = 256m.
+    plan, _ = run(peak=230, new=250)
+    m = plan.metrics[0]
+    _check("[below] the percentile headroom is the larger need: its request (267m) and its text stay",
+           (m.new_request, m.peak_binding, m.headroom_need,
+            "request raised 250m -> 267m so the scale point stays 20% above usage" in m.detail,
+            "averaged up to" in m.detail),
+           (267, False, 267, True, False))
+    _check("[below] ...the same as without the peak check", m.new_request, base(new=250).metrics[0].new_request)
+
+    # ── the ceiling ─────────────────────────────────────────────────────
+    # Anchored at 400 x 90% (scale point 360m); the pods run 315m. A 900m peak would need
+    # 1000m, but past 400m the target leaves the bound and the scale point stays 360m.
+    anchors = {"ref": "HorizontalPodAutoscaler/web",
+               "m": {"cpu": {"sp": 400 * 90, "src": 90, "set": 90}}}
+    plan, _ = run(peak=900, containers=[_cs(315, 280, 100)], anchors=anchors)
+    m = plan.metrics[0]
+    _check("[ceiling] the raise stops at the request that restores the anchored scale point (400m)",
+           (m.new_request, m.new_target, m.request_action, m.peak_need), (400, 90, "raised-for-headroom", 1000))
+    _check("[ceiling] ...and the text says what it fell short of, and why",
+           ("request raised 280m -> 400m, short of the 1000m that keeps the scale point at or above "
+            "that peak" in m.detail, "restores the anchored scale point" in m.detail,
+            "averaged up to 900m in the last 7d" in m.detail), (True, True, True))
+
+    # ── the peak cannot be read ─────────────────────────────────────────
+    plan, calls = run(peak=None)
+    m = plan.metrics[0]
+    _check("[unknown] an unreadable peak keeps what the percentile headroom decides (300m)",
+           (m.new_request, m.request_action, m.new_target, m.peak, m.peak_binding),
+           (b.new_request, b.request_action, b.new_target, None, False))
+    _check("[unknown] ...with one INFO note naming the window",
+           [n for n in plan.notes if "peak" in n],
+           ["INFO cpu: the peak of the workload's pods over the last 7d could not be read — only "
+            "the percentile headroom was checked"])
+    _check("[unknown] ...and the peak was asked for", calls, [("app", "cpu")])
+    _check("[unknown] without the peak check there is no such note",
+           [n for n in base().notes if "peak" in n], [])
+    plan, _ = run(peak=None, new=250)
+    _check("[unknown] a percentile raise is still made (250m -> 267m), with its own text",
+           (plan.metrics[0].new_request, "stays 20% above usage" in plan.metrics[0].detail), (267, True))
+
+    # ── when the peak is not read ───────────────────────────────────────
+    plan, calls = run(metrics=[H.HpaMetric("cpu", "Utilization", 70)], new=900)
+    _check("[skip] the needed target is in bounds (78%): the headroom rule does not apply, no read",
+           (calls, plan.metrics[0].new_request, plan.metrics[0].branch, plan.metrics[0].peak_window),
+           ([], 900, "adjusted", ""))
+    plan, calls = run(containers=[_cs(1000, 300, 200, held=True)])
+    _check("[skip] a container of the scope is held this sync: no read, no note, nothing raised",
+           (calls, [n for n in plan.notes if "peak" in n], plan.metrics[0].new_request), ([], [], 300))
+    plan, calls = run(usage=None)
+    _check("[skip] unknown usage: the request is held as before and the peak is not read",
+           (calls, plan.metrics[0].request_action), ([], "held-usage-unknown"))
+    plan, calls = run(containers=[_cs(1000 * M, 300 * M, 200 * M, resource="memory")],
+                      metrics=[H.HpaMetric("memory", "Utilization", 90)])
+    _check("[skip] memory: never read, the request drops as the headroom allows",
+           (calls, plan.metrics[0].new_request, plan.metrics[0].peak), ([], 300 * M, None))
+    plan, calls = run(mode="preserve")
+    _check("[skip] preserve mode: no headroom rule, no read", calls, [])
+    plan, _ = _hpa_plan(containers=[_cs(1000, 300, 200)], metrics=[H.HpaMetric("cpu", "Utilization", 90)],
+                        load_fn=lambda *_a: 400)
+    _check("[skip] no peak_fn: nothing recorded, the request drops to 300m",
+           (plan.metrics[0].new_request, plan.metrics[0].peak, plan.metrics[0].peak_window), (300, None, ""))
+
+    # ── scope: several containers, other autoscaler kinds ───────────────
+    # Usage 120m + 80m = 200m per pod, the load 200m per container (400m / minReplicas 2 = 200m).
+    two = lambda: [_cs(600, 200, 120, name="app"), _cs(400, 100, 80, name="side")]  # noqa: E731
+    plan, calls = run(containers=two(), peaks={"app": 300, "side": 110}, load=200)
+    m = plan.metrics[0]
+    _check("[scope] 2 containers: the peaks are summed (300m + 110m = 410m -> 456m at the pod level)",
+           (m.peak, m.new_request, sorted(calls)), (410, 456, [("app", "cpu"), ("side", "cpu")]))
+    _check("[scope] ...and the raise is spread over both containers",
+           (sum(v["cpu"] for v in plan.requests.values()), sorted(plan.requests)), (456, ["app", "side"]))
+    plan, _ = run(containers=two(), peaks={"app": 300, "side": None}, load=200)
+    _check("[scope] one container's peak unknown: the whole peak is unknown (300m kept, INFO note)",
+           (plan.metrics[0].new_request, plan.metrics[0].peak, len([n for n in plan.notes if "peak" in n])),
+           (300, None, 1))
+    plan, calls = run(containers=two(), peaks={"app": 300, "side": 110}, load=200,
+                      metrics=[H.HpaMetric("cpu", "Utilization", 90, container="app")])
+    _check("[scope] a ContainerResource metric reads its own container only (300m -> ceil(300 / 90%) = 334m)",
+           (calls, plan.metrics[0].peak, plan.metrics[0].new_request), ([("app", "cpu")], 300, 334))
+    seen: list = []
+    so = _autoscaler([H.HpaMetric("cpu", "Utilization", 90)], kind="ScaledObject")
+    plan = H.plan_autoscaler(so, [_cs(1000, 300, 200)], _hpa_cfg(mode="adjust"),
+                             load_fn=lambda *_a: 400,
+                             peak_fn=lambda n, r: seen.append((n, r)) or 410)
+    _check("[kind] an adapter's autoscaler gets the same check (456m)",
+           (plan.metrics[0].new_request, plan.metrics[0].request_action, seen),
+           (456, "raised-for-headroom", [("app", "cpu")]))
+
+    # ── the PromQL ─────────────────────────────────────────────────────
+    _check("[promql] the peak over the window of the per-step AVERAGE across the workload's pods",
+           _prom.workload_peak_query("acme", "app", "web", "7d", "Deployment"),
+           'max_over_time(avg by(namespace)(max by(namespace, pod, container)('
+           'rate(container_cpu_usage_seconds_total{namespace="acme",container="app",'
+           'pod=~"web-[a-z0-9]+-[a-z0-9]{5}"}[1m])))[7d:1m])')
+    _check("[promql] an unknown kind matches any pod suffix; no workload name, no pod matcher",
+           ('pod=~"web-.*"' in _prom.workload_peak_query("acme", "app", "web", "3d"),
+            "pod=~" in _prom.workload_peak_query("acme", "app", None, "3d")), (True, False))
+    _check("[promql] the same selector as the load query",
+           _prom.workload_peak_query("acme", "app", "web", "3d", "StatefulSet").split("{")[1].split("}")[0],
+           _prom.workload_load_query("acme", "app", "web", "cpu", 0.9, "3d", "StatefulSet")
+           .split("{")[1].split("}")[0])
+    captured: list = []
+    series = [{"metric": {}, "value": [0, "0.41"]}]
+
+    def _get(url, params=None, **kw):
+        captured.append((params or {}).get("query", ""))
+        resp = MagicMock()
+        resp.raise_for_status = MagicMock()
+        resp.json.return_value = {"data": {"result": series}}
+        return resp
+    _prom._peak_cache.clear()
+    with patch.object(_prom.requests, "get", side_effect=_get):
+        v1 = _prom.query_workload_peak("http://prom:9090", "acme", "app", "web", "7d", "Deployment")
+        v2 = _prom.query_workload_peak("http://prom:9090", "acme", "app", "web", "7d", "Deployment")
+    _check("[promql] the result in millicores (0.41 cores -> 410m), cached per run (one request)",
+           (v1, v2, captured), (410, 410, [_prom.workload_peak_query("acme", "app", "web", "7d", "Deployment")]))
+    _prom._peak_cache.clear()
+    series = []
+    with patch.object(_prom.requests, "get", side_effect=_get):
+        _check("[promql] no series: None", _prom.query_workload_peak("http://prom:9090", "acme", "app", "web"), None)
+    _check("[promql] no Prometheus URL or no window: None without a request",
+           (_prom.query_workload_peak("", "acme", "app", "web"),
+            _prom.query_workload_peak("http://prom:9090", "acme", "app", "web", "")), (None, None))
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("connection refused")
+    _prom._peak_cache.clear()
+    _prom.reset_query_errors()
+    with patch.object(_prom.requests, "get", side_effect=_boom), _LogCapture("src.prometheus") as cap:
+        v = _prom.query_workload_peak("http://prom:9090", "acme", "app", "web", "7d")
+    _check("[promql] a failing query returns None and logs a warning",
+           (v, "workload peak query failed" in cap.text), (None, True))
+    _check("[promql] ...and marks the namespace as having had a query error",
+           "acme" in _prom.query_error_namespaces(), True)
+    _prom._peak_cache.clear()
+    _prom.reset_query_errors()
+
+    from src.writeback_webhook import _hpa_query_peak
+    rec = SimpleNamespace(namespace="acme", target_name="web", target_kind="StatefulSet")
+    with patch("src.prometheus.query_workload_peak", return_value=410) as q:
+        got = _hpa_query_peak(SimpleNamespace(prometheus_url="http://prom:9090"), rec, "app", "3d")
+    _check("[wiring] the sync helper passes the workload, the container, the window and the kind",
+           (got, q.call_args.args, q.call_args.kwargs),
+           (410, ("http://prom:9090", "acme", "app", "web", "3d"), {"kind": "StatefulSet"}))
+    with patch("src.prometheus.query_workload_peak", side_effect=RuntimeError("boom")) as q:
+        _check("[wiring] an error in the helper is unknown, not a crash",
+               _hpa_query_peak(SimpleNamespace(prometheus_url="http://prom:9090"), rec, "app", "3d"), None)
+        _check("[wiring] no Prometheus URL: unknown without a query",
+               (_hpa_query_peak(SimpleNamespace(prometheus_url=""), rec, "app", "3d"), q.call_count), (None, 1))
+
+    # ── in the sync ─────────────────────────────────────────────────────
+    def _tmpl():
+        return {"requests": {"cpu": "1", "memory": "256Mi"}, "limits": {"cpu": "2", "memory": "512Mi"}}
+
+    def sync(peak=410, extra=None, cap=0.0):
+        seen: list = []
+
+        def fake(_cfg, _rec, name, window):
+            seen.append((name, window))
+            return peak
+
+        def fn(cfg):
+            cfg.resource.max_change_percent = cap
+            if extra:
+                extra(cfg.resource)
+        with _decisions.capture() as sink:
+            entries, *_ = _hpa_entries(
+                containers=[_CRec(container_name="app", template_resources=_tmpl())],
+                prom_by_container={"app": _hpa_prom(300, 200, cpu_lim=2000)},
+                hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90)])),
+                cfg_fn=fn, load_fn=lambda *_a: 400, peak_fn=fake)
+        st = next((s for r in sink if r.get("resource") == "cpu" for s in r["stages"] if s["stage"] == "hpa"), {})
+        return entries[0], seen, ((st.get("detail") or {}).get("metrics") or [{}])[0]
+
+    e, seen, met = sync()
+    mp = e.hpa_report[0]
+    _check("[sync] the peak raise reaches the CR (300m -> 456m)",
+           (e.containers[0]["requests"]["cpu"], mp.request_action, mp.peak_binding),
+           ("456m", "raised-for-headroom", True))
+    _check("[sync] the peak is read once per container per sync, over hpaScaleOutFloorWindow",
+           seen, [("app", "7d")])
+    _check("[record] the hpa stage carries the peak and the request it needs",
+           (met.get("peak"), met.get("peak_request")), (410, 456))
+    e, seen, _ = sync(extra=lambda rc: setattr(rc, "hpa_scale_out_floor_window", "3d"))
+    _check("[sync] a 3d window is the one passed to the query", seen, [("app", "3d")])
+    e, seen, met = sync(extra=lambda rc: setattr(rc, "hpa_scale_out_floor_window", ""))
+    _check("[sync] window off: the peak is never read and the request drops to 300m",
+           (seen, e.containers[0]["requests"]["cpu"], "peak" in met), ([], "300m", False))
+    e, seen, _ = sync(extra=lambda rc: setattr(rc, "hpa_headroom_load_signal", False))
+    _check("[sync] hpaHeadroomLoadSignal off: the peak is never read (300m)",
+           (seen, e.containers[0]["requests"]["cpu"]), ([], "300m"))
+    e, seen, _ = sync(extra=lambda rc: setattr(rc, "hpa_mode", "preserve"))
+    _check("[sync] preserve mode: the peak is never read", seen, [])
+    e, seen, _ = sync(peak=None)
+    _check("[sync] an unreadable peak: asked once, the percentile headroom decides (300m)",
+           (seen, e.containers[0]["requests"]["cpu"], e.hpa_report[0].peak), ([("app", "7d")], "300m", None))
+    e, seen, _ = sync(peak=250)
+    _check("[sync] a peak the scale point covers: 300m as before",
+           e.containers[0]["requests"]["cpu"], "300m")
+    e, _, _ = sync(cap=50)
+    mp = e.hpa_report[0]
+    _check("[sync] maxChangePercent 50 allows 500m, so the cut from 1000m stops there (above the 456m)",
+           e.containers[0]["requests"]["cpu"], "500m")
+    live = {"containers": {"app": {"requests": {"cpu": "300m", "memory": "256Mi"},
+                                   "limits": {"cpu": "2", "memory": "512Mi"}}},
+            "annotations": {H.HPA_ANCHOR_ANNOTATION: __import__("json").dumps(
+                {"ref": "HorizontalPodAutoscaler/web", "m": {"cpu": {"sp": 1000 * 90, "src": 90, "set": 90}}})}}
+
+    def fn10(cfg):
+        cfg.resource.max_change_percent = 10.0
+    entries, *_ = _hpa_entries(
+        containers=[_CRec(container_name="app", template_resources={
+            "requests": {"cpu": "300m", "memory": "256Mi"}, "limits": {"cpu": "2", "memory": "512Mi"}})],
+        prom_by_container={"app": _hpa_prom(300, 200, cpu_lim=2000)},
+        hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90)])),
+        state=live, cfg_fn=fn10, load_fn=lambda *_a: 400, peak_fn=lambda *_a: 410)
+    mp = entries[0].hpa_report[0]
+    _check("[sync] a peak raise above the live request is capped by maxChangePercent (300m -> 330m)",
+           (entries[0].containers[0]["requests"]["cpu"], mp.request_action), ("330m", "raised-for-headroom"))
+    _check("[sync] ...and the text names the peak, the shortfall and the cap",
+           ("averaged up to 410m in the last 7d" in mp.detail,
+            "short of the 456m that keeps the scale point at or above that peak" in mp.detail,
+            "capped by maxChangePercent" in mp.detail), (True, True, True))
+
+    # ── the docs and the chart name the check ───────────────────────────
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+    with open(os.path.join(here, "docs", "reference.md")) as f:
+        ref = f.read()
+    _check("[docs] the reference shows the PromQL shape and lists the query kind",
+           ("max_over_time(\n  avg by(namespace)(" in ref, "`cpu_peak`" in ref, "#### Burst peak" in ref),
+           (True, True, True))
+    with open(os.path.join(here, "charts", "kube-resource-updater", "values.yaml")) as f:
+        _check("[values] the hpaScaleOutFloorWindow comment names the burst peak", "burst peak" in f.read(), True)
 
 
 def section_hpa_writeback() -> None:
@@ -24953,6 +25288,7 @@ def main() -> int:
     section_hpa_planning()
     section_hpa_load_signal()
     section_hpa_scale_out_floor()
+    section_hpa_burst_peak()
     section_hpa_writeback()
     section_hpa_unknown_state()
     section_hpa_running_pods()

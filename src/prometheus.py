@@ -738,6 +738,58 @@ def query_workload_load(
     return out
 
 
+_peak_cache: dict[tuple, int | None] = {}
+
+
+def workload_peak_query(namespace: str, container: str, target_name: str | None, window: str,
+                        kind: str | None = None) -> str:
+    """PromQL of the cpu peak of one container as an HPA sees it: the maximum over the window
+    of the per-step AVERAGE across the pods the workload had at that step.
+
+    Same selector and per-pod dedup as `workload_load_query` (`max by(namespace, pod,
+    container)` keeps one value per pod while cAdvisor exports the old and the new container
+    of a restarted pod side by side); the outer `avg by(namespace)` then averages the pods, so
+    the result is one series per workload whatever other labels exist."""
+    sel = (f'namespace="{_escape_label_value(namespace)}",container="{_escape_label_value(container)}"'
+           + (f',pod=~"{_escape_label_value(workload_pod_regex(target_name, kind))}"' if target_name else ""))
+    inner = f"rate(container_cpu_usage_seconds_total{{{sel}}}[1m])"
+    return (f"max_over_time("
+            f"avg by(namespace)(max by(namespace, pod, container)({inner}))"
+            f"[{window}:1m])")
+
+
+def query_workload_peak(
+    prometheus_url: str,
+    namespace: str,
+    container: str,
+    target_name: str | None,
+    window: str = "7d",
+    kind: str | None = None,
+) -> int | None:
+    """Cpu peak of one container in millicores: the highest average across the workload's
+    pods over the window (see `workload_peak_query`), the value an HPA compares with its
+    scale point. None when it cannot be read: a failed query, or no series."""
+    if not prometheus_url or not window:
+        return None
+    key = (prometheus_url, namespace, container, target_name, window, kind)
+    if key in _peak_cache:
+        return _peak_cache[key]
+    query = workload_peak_query(namespace, container, target_name, window, kind)
+    try:
+        results = _instant_query(prometheus_url, query, "cpu_peak", namespace, container)
+        if not results:
+            _peak_cache[key] = None
+            return None
+        out = round(max(float(r["value"][1]) for r in results) * 1000)
+    except Exception as exc:
+        _log.warning("Prometheus workload peak query failed (%s/%s): %s",
+                     namespace, container, _safe_exc(exc))
+        _record_query_error(namespace)
+        out = None
+    _peak_cache[key] = out
+    return out
+
+
 def query_restart_count(
     prometheus_url: str,
     namespace: str,

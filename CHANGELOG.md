@@ -4,6 +4,38 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- The first cut of a cpu request under an HPA could itself cause a scale-out. In `hpaMode: adjust`
+  the idle-HPA headroom rule lets the scale point drop while `bound% x request` stays
+  `hpaScalePointHeadroom` above the usage, and that usage is a percentile (p90 by default), which
+  hides short bursts: the new scale point could sit below a burst the workload had in the last
+  days, the HPA scaled out on the next one, and only the following sync's scale-out floor pinned
+  the request back. The rule now also reads the peak of the HPA's own signal, the highest average
+  cpu across the workload's pods over `hpaScaleOutFloorWindow`
+  (`max_over_time(avg by(namespace)(max by(namespace, pod, container)(rate(container_cpu_usage_seconds_total{...}[1m])))[<window>:1m])`,
+  query kind `cpu_peak`), and keeps the request at the larger of the percentile headroom's and
+  `ceil(peak x 100 / bound)`. No margin is added to the peak (the HPA's tolerance is the margin);
+  the ceiling (the request that restores the anchored scale point) and the bounds on a headroom
+  raise (`maxChangePercent`, `shrinkOnly`, the request deadband) are unchanged. Cpu only,
+  HorizontalPodAutoscalers and adapter-generated autoscalers alike; read only when the headroom
+  rule applies, the usage is known and no container of the scope is held this sync. When the peak
+  cannot be read the sync logs it at INFO and checks the percentile alone. The `[hpa]` line names
+  the peak when it set the request, and the decision record's `hpa` stage carries `peak` and
+  `peak_request`. No new setting: `hpaScaleOutFloorWindow` now governs this check too (`"0"` /
+  `"off"` turns both off), and `hpaHeadroomLoadSignal: "false"` turns it off as well.
+
+- A hold recorded at the apply-threshold step always said "no container change reaches the apply
+  thresholds", also when an earlier step had already put the wanted values back at the live ones.
+  The `[apply-threshold]` line and the stage's `detail.reason` now name what left nothing to
+  write: `in cooldown: the current values are kept`, `the autoscaler step moved the request back
+  to within the apply thresholds of the current one`, or the plain deadband text. The outcome
+  stays `held` / `apply_threshold`.
+
+---
+
 ## 0.5.4 — autoscaler re-admitted when its CR changes (2026-12-16)
 
 ### Fixed
