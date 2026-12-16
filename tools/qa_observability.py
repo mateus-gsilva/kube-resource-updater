@@ -2841,6 +2841,10 @@ def section_integration_hpa_observability() -> None:
     T = {"requests": {"cpu": "1000m", "memory": "256Mi"}, "limits": {"cpu": "2", "memory": "512Mi"}}
     M = 1024 * 1024
 
+    def _no_scale_out(_cfg, a, _window):
+        # The autoscaler's replica history (scale-out floor): never above minReplicas.
+        return a.min_replicas
+
     def entries_for(pairs, lookup, failed=(), live=None, hpa_mode="adjust"):
         cfgs = []
         for rec, cfg in pairs:
@@ -2849,7 +2853,8 @@ def section_integration_hpa_observability() -> None:
         with decisions.capture() as sink, \
              patch("src.writeback_webhook._query_prom_values",
                    return_value=_prom(cpu_req=800, cpu_lim=1600, mem_req=256 * M, mem_lim=512 * M)), \
-             patch("src.writeback_webhook.assess_container", return_value=NOT_HELD):
+             patch("src.writeback_webhook.assess_container", return_value=NOT_HELD), \
+             patch("src.writeback_webhook._hpa_query_scale_out", side_effect=_no_scale_out):
             ents, _held = _build_entries(cfgs, oom_state_lookup=live, hpa_lookup=lookup,
                                          hpa_failed_namespaces=set(failed))
         return ents, list(sink)
@@ -2898,7 +2903,8 @@ def section_integration_hpa_observability() -> None:
         with _log_module.phase_ctx("recommend"):
             with patch("src.writeback_webhook._query_prom_values",
                        return_value=_prom(cpu_req=800, cpu_lim=1600, mem_req=256 * M, mem_lim=512 * M)), \
-                 patch("src.writeback_webhook.assess_container", return_value=NOT_HELD):
+                 patch("src.writeback_webhook.assess_container", return_value=NOT_HELD), \
+             patch("src.writeback_webhook._hpa_query_scale_out", side_effect=_no_scale_out):
                 _build_entries(pairs, hpa_lookup={(r.namespace, "Deployment", r.target_name): v
                                                   for (r, _c) in pairs for v in [lookup.get(
                                                       (r.namespace, "Deployment", r.target_name))] if v})
@@ -2966,7 +2972,8 @@ def section_integration_hpa_observability() -> None:
                return_value={("acme", "Deployment", "api"): [_hpa_autoscaler(70)]}), \
          patch("src.writeback_webhook._query_prom_values",
                return_value=_prom(cpu_req=800, cpu_lim=1600, mem_req=256 * M, mem_lim=512 * M)), \
-         patch("src.writeback_webhook.assess_container", return_value=NOT_HELD):
+         patch("src.writeback_webhook.assess_container", return_value=NOT_HELD), \
+             patch("src.writeback_webhook._hpa_query_scale_out", side_effect=_no_scale_out):
         rc = explain.run_explain("acme/api", ecfg, apps_api=MagicMock(), batch_api=MagicMock(), core_api=core,
                                  custom_api=MagicMock(), as_json=False, out=out, err=err)
     text = out.getvalue()

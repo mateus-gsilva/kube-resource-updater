@@ -19321,8 +19321,9 @@ def section_hpa_planning() -> None:
 def _hpa_entries(*, containers, prom_by_container, hpa_lookup, state=None, mode="adjust",
                  failed=(), annotations=None, webhook=False, cfg_fn=None, name="web",
                  target_kind="Deployment", skip_containers=(), pod_requests=None, usage_fn=None,
-                 unreadable=(), load_fn=None):
-    """Run `_build_entries` for one workload with Prometheus mocked per container."""
+                 unreadable=(), load_fn=None, scale_out_fn=None):
+    """Run `_build_entries` for one workload with Prometheus mocked per container. The
+    autoscaler's replica history (scale-out floor) defaults to "never above minReplicas"."""
     from types import SimpleNamespace
     from src.workload import WorkloadRecommendation as _WRec
     from src.writeback_webhook import _build_entries
@@ -19342,9 +19343,11 @@ def _hpa_entries(*, containers, prom_by_container, hpa_lookup, state=None, mode=
 
     usage = usage_fn if usage_fn is not None else (lambda *_a: None)
     load = load_fn if load_fn is not None else (lambda *_a: None)
+    scale_out = scale_out_fn if scale_out_fn is not None else (lambda _cfg, a, _w: a.min_replicas)
     with _no_health_gate(), patch("src.writeback_webhook._query_prom_values", side_effect=_prom), \
             patch("src.writeback_webhook._hpa_query_usage", side_effect=usage), \
-            patch("src.writeback_webhook._hpa_query_load", side_effect=load):
+            patch("src.writeback_webhook._hpa_query_load", side_effect=load), \
+            patch("src.writeback_webhook._hpa_query_scale_out", side_effect=scale_out):
         entries, held = _build_entries(
             [(rec, cfg)],
             oom_state_lookup={("acme", name): state} if state else None,
@@ -19648,6 +19651,329 @@ def section_hpa_load_signal() -> None:
                            lambda _n, _r, v: 250 * M, headroom_raises={("app", "memory")})
     _check("[oom] ...and a bounded raise never drops below the request the OOM handling settled on",
            out[0]["requests"]["memory"], "300Mi")
+
+
+def section_hpa_scale_out_floor() -> None:
+    """The scale-out floor: in adjust mode, an HPA that ran above minReplicas in the window keeps
+    the cpu request at the anchored one (raise or hold), maxChangePercent caps the raise, an
+    unreadable history holds at the current request, memory / other kinds / window off are
+    untouched, and the setting, the PromQL and the log text."""
+    _section("HPA-aware — scale-out floor (cpu kept at the anchored request)")
+
+    import json as _json_mod
+    import tempfile
+    from unittest.mock import MagicMock
+    from src import hpa as H
+    from src import prometheus as _prom
+    from src import decisions as _decisions
+    from src.overrides import KNOWN_KEYS, parse_annotations
+    from src.workload import ContainerRecommendation as _CRec
+
+    M = 1024 * 1024
+    P = "kube-resource-updater."
+
+    # ── the setting ─────────────────────────────────────────────────────
+    _check("[config] hpaScaleOutFloorWindow defaults to 7d",
+           (ResourceConfig().hpa_scale_out_floor_window,
+            ResourceConfig.from_dict({}).hpa_scale_out_floor_window), ("7d", "7d"))
+    for raw, want in (("14d", "14d"), ("off", ""), ("OFF", ""), ("0", ""), (0, ""), ("", ""),
+                      (False, ""), ("0d", ""), (" 3d ", "3d")):
+        _check(f"[config] hpaScaleOutFloorWindow {raw!r} from the ConfigMap -> {want!r}",
+               ResourceConfig.from_dict({"hpaScaleOutFloorWindow": raw}).hpa_scale_out_floor_window, want)
+    with patch.dict(os.environ, {"HPA_SCALE_OUT_FLOOR_WINDOW": "off"}):
+        _check("[env] HPA_SCALE_OUT_FLOOR_WINDOW=off", ResourceConfig.from_env().hpa_scale_out_floor_window, "")
+    with patch.dict(os.environ, {"HPA_SCALE_OUT_FLOOR_WINDOW": "3d"}):
+        _check("[env] HPA_SCALE_OUT_FLOOR_WINDOW=3d", ResourceConfig.from_env().hpa_scale_out_floor_window, "3d")
+    env = {k: v for k, v in os.environ.items() if k != "HPA_SCALE_OUT_FLOOR_WINDOW"}
+    with patch.dict(os.environ, env, clear=True):
+        _check("[env] unset: 7d", ResourceConfig.from_env().hpa_scale_out_floor_window, "7d")
+
+    def _rejected(window) -> bool:
+        cfg = _base_config()
+        cfg.prometheus_url = "http://prom:9090"
+        cfg.create_mr = False
+        cfg.resource.hpa_scale_out_floor_window = window
+        try:
+            with _LogCapture("src.config"):
+                cfg.validate()
+            return False
+        except SystemExit:
+            return True
+    _check("[validate] 7d / 1h30m / off pass, 7x and 'week' are rejected at startup",
+           [_rejected(w) for w in ("7d", "1h30m", "", "7x", "week")], [False, False, False, True, True])
+
+    _check("[annotation] hpaScaleOutFloorWindow is a known key", "hpaScaleOutFloorWindow" in KNOWN_KEYS, True)
+    _check("[annotation] values parse: 3d, off, 0",
+           [parse_annotations({P + "hpaScaleOutFloorWindow": v}, scope="workload")
+            for v in ("3d", "off", "0")],
+           [{"hpaScaleOutFloorWindow": "3d"}, {"hpaScaleOutFloorWindow": ""},
+            {"hpaScaleOutFloorWindow": ""}])
+    with _LogCapture("src.overrides") as cap:
+        got = parse_annotations({P + "hpaScaleOutFloorWindow": "soon"}, scope="workload", source="acme/web")
+    _check("[annotation] a malformed window is dropped with a warning naming the key",
+           (got, "hpaScaleOutFloorWindow" in cap.text), ({}, True))
+    eff = resolve_for_workload(_base_config(), {P + "hpaScaleOutFloorWindow": "3d"},
+                               {P + "hpaScaleOutFloorWindow": "off"})
+    _check("[annotation] a workload annotation turns it off over the namespace's",
+           eff.resource.hpa_scale_out_floor_window, "")
+    eff = resolve_for_workload(_base_config(), {P + "hpaScaleOutFloorWindow": "3d"}, {})
+    _check("[annotation] the namespace layer applies when the workload is silent",
+           eff.resource.hpa_scale_out_floor_window, "3d")
+    import yaml as _yaml
+    chart = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "charts", "kube-resource-updater")
+    with open(os.path.join(chart, "values.yaml")) as f:
+        _check("[values] the chart default is 7d",
+               _yaml.safe_load(f)["config"].get("hpaScaleOutFloorWindow"), "7d")
+    with open(os.path.join(chart, "values.schema.json")) as f:
+        _check("[schema] the values schema knows the key",
+               "hpaScaleOutFloorWindow" in _json_mod.load(f)["properties"]["config"]["properties"], True)
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        f.write("config:\n  hpaScaleOutFloorWindow: off\n  prometheusUrl: http://p\n")
+    _check("[config] a bare YAML `off` (read as false) turns it off",
+           Config.from_file(f.name).resource.hpa_scale_out_floor_window, "")
+    os.unlink(f.name)
+
+    # ── planning ────────────────────────────────────────────────────────
+    # Anchored at 100m x 90% (scale point 90m). The pipeline wants 50m: the per-pod usage is low,
+    # so the headroom rule lets the scale point drop. The HPA ran up to 6 replicas (min 2).
+    anchors = {"ref": "HorizontalPodAutoscaler/web",
+               "m": {"cpu": {"sp": 100 * 90, "src": 90, "set": 90}}}
+
+    def _cs(base, new, usage, resource="cpu", name="app", held=False):
+        c = H.ContainerState(name, baseline={resource: base}, new={resource: new},
+                             usage={resource: usage})
+        c.usage_skipped = held
+        return c
+
+    def run(base=100, new=50, usage=20, replicas=6, anchors=anchors, metrics=None, containers=None,
+            kind="HorizontalPodAutoscaler", min_r=2, fn=True, **cfg):
+        calls = []
+
+        def scale_out(a):
+            calls.append((a.kind, a.name))
+            return replicas
+        a = H.Autoscaler(kind=kind, name="web", namespace="acme", target_kind="Deployment",
+                         target_name="web",
+                         metrics=metrics or [H.HpaMetric("cpu", "Utilization", 90)],
+                         min_replicas=min_r, max_replicas=10, current_replicas=min_r)
+        rc = _hpa_cfg(mode=cfg.pop("mode", "adjust"), **cfg)
+        plan = H.plan_autoscaler(a, containers or [_cs(base, new, usage)], rc, anchors=anchors,
+                                 scale_out_fn=scale_out if fn else None)
+        return plan, calls
+
+    plan, calls = run()
+    m = plan.metrics[0]
+    _check("[observed] scaled out to 6 (min 2): the cpu request is held at the anchored 100m, not 50m",
+           (m.new_request, m.request_action, plan.requests), (100, "held-for-scale-out", {"app": {"cpu": 100}}))
+    _check("[observed] ...the target stays at 90% (the anchored scale point is kept)",
+           (m.new_target, round(m.new_scale_point, 1)), (90, 90.0))
+    _check("[observed] the replica history is read once, for the autoscaler",
+           calls, [("HorizontalPodAutoscaler", "web")])
+    _check("[observed] the plan records what it read and kept",
+           (m.scale_out_max, m.scale_out_min, m.scale_out_window, m.scale_out_floor), (6, 2, "7d", 100))
+    _check("[log] the line says how far it scaled and what the request is kept at",
+           "the autoscaler ran up to 6 replicas (minReplicas 2) in the last 7d — the request is kept "
+           "at the anchored 100m instead of 50m" in m.detail, True)
+
+    plan, _ = run(base=62)
+    m = plan.metrics[0]
+    _check("[raise] pods already at 62m: raised back to the anchored 100m (marked as a raise)",
+           (m.new_request, m.request_action, plan.headroom_raises), (100, "raised-for-scale-out", {("app", "cpu")}))
+
+    plan, calls = run(replicas=2)
+    m = plan.metrics[0]
+    _check("[no-scale-out] max == minReplicas: lowered to 50m as before",
+           (m.new_request, m.request_action, m.scale_out_floor, calls),
+           (50, "", 0, [("HorizontalPodAutoscaler", "web")]))
+    _check("[no-scale-out] ...and the log line does not mention the floor", "replicas" in m.detail, False)
+    plan, _ = run(replicas=3, min_r=3)
+    _check("[no-scale-out] max == a minReplicas of 3: lowered", plan.metrics[0].new_request, 50)
+
+    plan, calls = run(fn=False)
+    _check("[off] no scale_out_fn (window off): lowered to 50m, nothing recorded",
+           (plan.metrics[0].new_request, plan.metrics[0].scale_out_window, calls), (50, "", []))
+
+    plan, _ = run(replicas=None)
+    m = plan.metrics[0]
+    _check("[unknown] history unreadable: held at the current 100m (not lowered)",
+           (m.new_request, m.request_action), (100, "held-scale-out-unknown"))
+    _check("[unknown] ...with a warning note and the reason in the log line",
+           (any("could not be read" in n and not n.startswith("INFO") for n in plan.notes),
+            "could not be read" in m.detail, "held at 100m instead of 50m" in m.detail), (True, True, True))
+    plan, _ = run(base=62, replicas=None)
+    _check("[unknown] ...a current request below the anchored one is held, not raised (62m)",
+           (plan.metrics[0].new_request, plan.headroom_raises), (62, set()))
+    plan, calls = run(base=60, new=70, replicas=None)
+    _check("[unknown] a request already growing (60m -> 70m) is not held back",
+           (plan.metrics[0].new_request, plan.metrics[0].request_action), (70, ""))
+
+    # The floor is the anchored request and never more.
+    plan, _ = run(base=200, anchors={"ref": "HorizontalPodAutoscaler/web",
+                                     "m": {"cpu": {"sp": 100 * 90, "src": 90, "set": 45}}})
+    m = plan.metrics[0]
+    _check("[ceiling] pods at 200m, anchored at 100m: kept at the anchored 100m, never above it",
+           (m.new_request, m.request_action), (100, "held-for-scale-out"))
+    plan, calls = run(new=120)
+    _check("[ceiling] a request at or above the anchored one is not touched and not even queried",
+           (plan.metrics[0].new_request, plan.metrics[0].request_action, calls), (120, "", []))
+    plan, _ = run(anchors=None)
+    _check("[fresh] a fresh anchor: the floor is the current request (100m)",
+           (plan.metrics[0].new_request, plan.metrics[0].request_action), (100, "held-for-scale-out"))
+
+    # Ordinary lowering (the needed target in bounds, no headroom rule) is floored too.
+    plan, _ = run(base=100, new=80, usage=10, mode="adjust",
+                  anchors={"ref": "HorizontalPodAutoscaler/web", "m": {"cpu": {"sp": 100 * 70, "src": 70, "set": 70}}},
+                  metrics=[H.HpaMetric("cpu", "Utilization", 70)])
+    _check("[ordinary] an in-bounds lowering (100m -> 80m at 70%) is floored at 100m when scaled out",
+           (plan.metrics[0].new_request, plan.metrics[0].new_target), (100, 70))
+
+    # Memory is untouched, and the history is not read for it.
+    mem_anchor = {"ref": "HorizontalPodAutoscaler/web",
+                  "m": {"memory": {"sp": 400 * M * 90, "src": 90, "set": 90}}}
+    plan, calls = run(anchors=mem_anchor, metrics=[H.HpaMetric("memory", "Utilization", 90)],
+                      containers=[_cs(400 * M, 300 * M, 100 * M, resource="memory")])
+    _check("[memory] a memory metric is not floored and the history is not read",
+           (plan.metrics[0].new_request // M, plan.metrics[0].request_action, calls), (300, "", []))
+
+    plan, calls = run(kind="ScaledObject")
+    _check("[kind] an adapter object (ScaledObject) is skipped: lowered, history not read",
+           (plan.metrics[0].new_request, calls), (50, []))
+    plan, calls = run(mode="preserve", target_max=100)
+    _check("[mode] preserve: the floor does not run", calls, [])
+
+    plan, calls = run(containers=[_cs(100, 50, 20, held=True)])
+    _check("[held] a container held this sync: the history is not read", calls, [])
+
+    # Multi-container: the floor is spread proportionally over the managed containers.
+    two = [_cs(60, 30, 10, name="app"), _cs(40, 20, 5, name="side")]
+    plan, _ = run(containers=two)
+    _check("[spread] 2 containers: the pod-level 100m is spread back 60m / 40m",
+           (plan.requests, plan.metrics[0].new_request), ({"app": {"cpu": 60}, "side": {"cpu": 40}}, 100))
+
+    # ── in the sync: maxChangePercent caps the raise, outcome, record ────
+    def _tmpl(cpu):
+        return {"requests": {"cpu": cpu, "memory": "256Mi"}, "limits": {"cpu": "2", "memory": "512Mi"}}
+    anchor = _json_mod.dumps(anchors)
+
+    def sync(live="62m", cap=30.0, replicas=6, window="7d"):
+        seen = []
+
+        def fake(_cfg, a, w):
+            seen.append((a.name, w))
+            return replicas
+
+        def fn(cfg):
+            cfg.resource.max_change_percent = cap
+            cfg.resource.hpa_scale_out_floor_window = window
+        st = {"containers": {"app": {"requests": {"cpu": live, "memory": "256Mi"},
+                                     "limits": {"cpu": "2", "memory": "512Mi"}}},
+              "annotations": {H.HPA_ANCHOR_ANNOTATION: anchor}}
+        with _decisions.capture() as sink:
+            entries, *_ = _hpa_entries(
+                containers=[_CRec(container_name="app", template_resources=_tmpl(live))],
+                prom_by_container={"app": _hpa_prom(50, 20, cpu_lim=2000)},
+                hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90)])),
+                state=st, cfg_fn=fn, scale_out_fn=fake)
+        return entries[0], seen, list(sink)
+
+    e, seen, recs = sync()
+    mp = e.hpa_report[0]
+    _check("[sync] maxChangePercent 30 caps the raise from 62m at 80m",
+           (e.containers[0]["requests"]["cpu"], mp.request_action), ("80m", "raised-for-scale-out"))
+    _check("[sync] ...and the log says it was capped, short of the anchored request",
+           ("request raised 50m -> 80m, short of the anchored 100m (capped by maxChangePercent)" in mp.detail),
+           True)
+    _check("[sync] the history is read once per sync, with the configured window", seen, [("web", "7d")])
+    st_rec = next((s for r in recs if r.get("resource") == "cpu" for s in r["stages"] if s["stage"] == "hpa"), {})
+    met = ((st_rec.get("detail") or {}).get("metrics") or [{}])[0]
+    _check("[record] the hpa stage's outcome and the floor fields",
+           ((st_rec.get("detail") or {}).get("action"), met.get("action"), met.get("scale_out_max"),
+            met.get("scale_out_floor")), ("scale_out_floor", "raised-for-scale-out", 6, 100))
+    e, _, _ = sync(live="100m")
+    _check("[sync] live 100m, the pipeline wants 50m: held at 100m",
+           (e.containers[0]["requests"]["cpu"], e.hpa_report[0].request_action), ("100m", "held-for-scale-out"))
+    e, seen, recs = sync(live="100m", window="")
+    _check("[sync] window off: lowered within maxChangePercent (70m) and the history never read",
+           (e.containers[0]["requests"]["cpu"], seen), ("70m", []))
+    st_rec = next((s for r in recs if r.get("resource") == "cpu" for s in r["stages"] if s["stage"] == "hpa"), {})
+    _check("[record] window off: no floor fields in the record",
+           "scale_out_max" in ((st_rec.get("detail") or {}).get("metrics") or [{}])[0], False)
+    e, _, _ = sync(live="100m", replicas=2)
+    _check("[sync] no scale-out: lowered as before (70m)", e.containers[0]["requests"]["cpu"], "70m")
+    e, _, _ = sync(live="100m", replicas=None)
+    _check("[sync] history unreadable: held at the live 100m",
+           (e.containers[0]["requests"]["cpu"], e.hpa_report[0].request_action), ("100m", "held-scale-out-unknown"))
+
+    # Two container-scoped cpu metrics on one HPA: the history is read once.
+    seen2 = []
+
+    def fake2(_cfg, a, w):
+        seen2.append(a.name)
+        return 6
+    live2 = {n: {"requests": {"cpu": "100m", "memory": "256Mi"}, "limits": {"cpu": "2", "memory": "512Mi"}}
+             for n in ("app", "side")}
+    entries, *_ = _hpa_entries(
+        containers=[_CRec(container_name=n, template_resources=_tmpl("100m")) for n in ("app", "side")],
+        prom_by_container={n: _hpa_prom(50, 20, cpu_lim=2000) for n in ("app", "side")},
+        hpa_lookup=_hpa_lookup(_autoscaler([H.HpaMetric("cpu", "Utilization", 90, "app"),
+                                            H.HpaMetric("cpu", "Utilization", 90, "side")])),
+        state={"containers": live2, "annotations": {}}, scale_out_fn=fake2)
+    _check("[sync] two cpu metrics of one HPA: both floored, the history read once",
+           ([c["requests"]["cpu"] for c in entries[0].containers], seen2), (["100m", "100m"], ["web"]))
+
+    # ── the PromQL ─────────────────────────────────────────────────────
+    _check("[promql] the max over the window of the HPA's current replicas",
+           _prom.autoscaler_max_replicas_query("acme", "web", "7d"),
+           'max(max_over_time(kube_horizontalpodautoscaler_status_current_replicas'
+           '{namespace="acme",horizontalpodautoscaler="web"}[7d]))')
+    _check("[promql] label values are escaped",
+           'horizontalpodautoscaler="we\\"b"' in _prom.autoscaler_max_replicas_query("acme", 'we"b', "7d"), True)
+    captured: list = []
+
+    def _get(url, params=None, **kw):
+        captured.append((params or {}).get("query", ""))
+        resp = MagicMock()
+        resp.raise_for_status = MagicMock()
+        resp.json.return_value = {"data": {"result": [{"metric": {}, "value": [0, "6"]}]}}
+        return resp
+    _prom._scale_out_cache.clear()
+    with patch.object(_prom.requests, "get", side_effect=_get):
+        v1 = _prom.query_autoscaler_max_replicas("http://prom:9090", "acme", "web", "7d")
+        v2 = _prom.query_autoscaler_max_replicas("http://prom:9090", "acme", "web", "7d")
+    _check("[promql] an int, read once per autoscaler and window (cached)", (v1, v2, len(captured)), (6, 6, 1))
+
+    def _empty(url, params=None, **kw):
+        resp = MagicMock()
+        resp.raise_for_status = MagicMock()
+        resp.json.return_value = {"data": {"result": []}}
+        return resp
+    _prom._scale_out_cache.clear()
+    with patch.object(_prom.requests, "get", side_effect=_empty):
+        _check("[promql] no series (kube-state-metrics absent): None",
+               _prom.query_autoscaler_max_replicas("http://prom:9090", "acme", "web", "7d"), None)
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("connection refused")
+    _prom._scale_out_cache.clear()
+    _prom.reset_query_errors()
+    with patch.object(_prom.requests, "get", side_effect=_boom), _LogCapture("src.prometheus") as cap:
+        v = _prom.query_autoscaler_max_replicas("http://prom:9090", "acme", "web", "7d")
+    _check("[promql] a failing query returns None, logs a warning and flags the namespace",
+           (v, "autoscaler replica query failed" in cap.text, "acme" in _prom.query_error_namespaces()),
+           (None, True, True))
+    _prom._scale_out_cache.clear()
+    _prom.reset_query_errors()
+    _check("[promql] no Prometheus URL: None without a query",
+           _prom.query_autoscaler_max_replicas("", "acme", "web", "7d"), None)
+
+    from src.writeback_webhook import _hpa_query_scale_out
+    from types import SimpleNamespace
+    a = H.Autoscaler(kind="HorizontalPodAutoscaler", name="web", namespace="acme",
+                     target_kind="Deployment", target_name="web")
+    with patch("src.prometheus.query_autoscaler_max_replicas", return_value=4) as q:
+        got = _hpa_query_scale_out(SimpleNamespace(prometheus_url="http://prom:9090"), a, "3d")
+    _check("[wiring] the sync reads the history by the HPA's own namespace, name and window",
+           (got, q.call_args.args), (4, ("http://prom:9090", "acme", "web", "3d")))
 
 
 def section_hpa_writeback() -> None:
@@ -20001,6 +20327,7 @@ def section_hpa_writeback() -> None:
     with _no_health_gate(), patch("src.writeback_webhook._query_prom_values",
                                   return_value=__import__("types").SimpleNamespace(
                                       **_hpa_prom(800, 500, 1600))), \
+            patch("src.writeback_webhook._hpa_query_scale_out", side_effect=lambda _c, a, _w: a.min_replicas), \
             _LogCapture("src.writeback_webhook") as cap:
         write_back_webhook_all([(rec2, cfg2)], cfg2.cr_writeback, None, "n", "e@x", dry_run=True,
                                hpa_lookup=_hpa_lookup(_autoscaler()), hpa_failed_namespaces=set())
@@ -23779,6 +24106,7 @@ def main() -> int:
     section_hpa_discovery()
     section_hpa_planning()
     section_hpa_load_signal()
+    section_hpa_scale_out_floor()
     section_hpa_writeback()
     section_hpa_unknown_state()
     section_hpa_running_pods()

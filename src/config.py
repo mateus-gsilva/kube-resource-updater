@@ -69,6 +69,21 @@ def _hpa_mode(val) -> str:
     return normalize_mode(str(val if val is not None else "ignore")) or str(val)
 
 
+# Spellings of "off" for `hpaScaleOutFloorWindow` (YAML 1.1 reads a bare `off` as false).
+_WINDOW_OFF = ("", "0", "off", "false", "none", "no")
+
+
+def _scale_out_window(val, default: str = "7d") -> str:
+    """`hpaScaleOutFloorWindow`: a Prometheus duration, or "" when turned off ("0", "off",
+    "", false). Anything else is kept as given so `Config.validate()` rejects it."""
+    if val is None:
+        return default
+    v = str(val).strip()
+    if v.lower() in _WINDOW_OFF or re.fullmatch(r"(0+(s|m|h|d|w|y))+", v):
+        return ""
+    return v
+
+
 def _int_bound(val, default: int = 0, *, field: str = "") -> int:
     """Convert a ConfigMap value to an int, guarding against YAML bool coercion.
 
@@ -467,6 +482,10 @@ class ResourceConfig:
     # minReplicas (the percentile of the summed usage across pods / minReplicas), never less
     # than the per-pod usage. Off = the per-pod usage alone (the 0.5.0 behaviour).
     hpa_headroom_load_signal: bool = True
+    # Scale-out floor (cpu, adjust mode): when the autoscaler ran more replicas than its
+    # minReplicas inside this window, the cpu request is not lowered below the request its
+    # scale point was anchored on. A Prometheus duration; "" = off.
+    hpa_scale_out_floor_window: str = "7d"
     # A recomputed target within this many points of the one in effect is not
     # written (the scale point is anchored, so skipping never accumulates).
     hpa_target_deadband: int = 2
@@ -591,6 +610,7 @@ class ResourceConfig:
             hpa_skip_scaled_resources=_bool(d.get("hpaSkipScaledResources", False)),
             hpa_scale_point_headroom=float(d.get("hpaScalePointHeadroom", 0.2)),
             hpa_headroom_load_signal=_bool(d.get("hpaHeadroomLoadSignal", True), default=True),
+            hpa_scale_out_floor_window=_scale_out_window(d.get("hpaScaleOutFloorWindow", "7d")),
             hpa_target_deadband=_int_bound(d.get("hpaTargetDeadband", 2), default=2, field="hpaTargetDeadband"),
             hpa_request_deadband_percent=float(d.get("hpaRequestDeadbandPercent", 2.0)),
             hpa_anchor_retention_hours=float(d.get("hpaAnchorRetentionHours", 168)),
@@ -681,6 +701,7 @@ class ResourceConfig:
             hpa_skip_scaled_resources=os.environ.get("HPA_SKIP_SCALED_RESOURCES", "false").lower() in ("1", "true", "yes"),
             hpa_scale_point_headroom=float(os.environ.get("HPA_SCALE_POINT_HEADROOM", "0.2")),
             hpa_headroom_load_signal=os.environ.get("HPA_HEADROOM_LOAD_SIGNAL", "true").lower() in ("1", "true", "yes"),
+            hpa_scale_out_floor_window=_scale_out_window(os.environ.get("HPA_SCALE_OUT_FLOOR_WINDOW", "7d")),
             hpa_target_deadband=int(os.environ.get("HPA_TARGET_DEADBAND", "2")),
             hpa_request_deadband_percent=float(os.environ.get("HPA_REQUEST_DEADBAND_PERCENT", "2")),
             hpa_anchor_retention_hours=float(os.environ.get("HPA_ANCHOR_RETENTION_HOURS", "168")),
@@ -1226,6 +1247,7 @@ class Config:
             ("cpu_limit_window",   "config.cpuLimitWindow"),
             ("mem_limit_window",   "config.memLimitWindow"),
             ("mem_peak_window",    "config.memPeakWindow"),
+            ("hpa_scale_out_floor_window", "config.hpaScaleOutFloorWindow"),
         ]:
             val = getattr(rc, attr)
             if val and not prom_duration_re.match(val):

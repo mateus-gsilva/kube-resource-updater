@@ -212,6 +212,16 @@ def _parse_peak_window(s: str) -> str:
     return v
 
 
+def _parse_scale_out_window(s: str) -> str:
+    """`hpaScaleOutFloorWindow`: a non-zero Prometheus duration (e.g. 7d), or "" for "" /
+    "0" / "off" (turns the scale-out floor off)."""
+    from src.config import _scale_out_window
+    v = _scale_out_window(s if s is not None else "")
+    if v and not (re.fullmatch(r"(\d+(s|m|h|d|w|y))+", v) and re.search(r"[1-9]", v)):
+        raise ValueError(f"expected a Prometheus duration such as 7d (or \"0\" / \"off\" to turn it off), got {s!r}")
+    return v
+
+
 def _parse_goal(s: str) -> str:
     """A goal name, or "" for "" / "none" (clears an inherited goal)."""
     v = (s or "").strip().lower()
@@ -454,6 +464,7 @@ _KEY_SPEC: dict[str, tuple[str, str, Any]] = {
     "hpaSkipScaledResources": ("resource", "hpa_skip_scaled_resources", _parse_bool),
     "hpaScalePointHeadroom": ("resource", "hpa_scale_point_headroom", _parse_hpa_headroom),
     "hpaHeadroomLoadSignal": ("resource", "hpa_headroom_load_signal", _parse_bool),
+    "hpaScaleOutFloorWindow": ("resource", "hpa_scale_out_floor_window", _parse_scale_out_window),
     "hpaTargetDeadband":     ("resource", "hpa_target_deadband",     _parse_hpa_deadband),
     "hpaAnchorRetentionHours": ("resource", "hpa_anchor_retention_hours", _parse_hpa_headroom),
     "hpaRequestDeadbandPercent": ("resource", "hpa_request_deadband_percent", _parse_hpa_percent),

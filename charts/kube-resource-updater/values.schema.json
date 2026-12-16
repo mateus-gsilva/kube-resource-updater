@@ -119,6 +119,7 @@
         "hpaSkipScaledResources": { "type": ["boolean", "string"] },
         "hpaScalePointHeadroom": { "type": ["string", "number"] },
         "hpaHeadroomLoadSignal": { "type": ["boolean", "string"] },
+        "hpaScaleOutFloorWindow": { "type": ["string", "number", "boolean"], "pattern": "^$|^0$|^[oO][fF][fF]$|^([0-9]+[smhdwy])+$" },
         "hpaTargetDeadband": { "type": ["string", "number"] },
         "hpaRequestDeadbandPercent": { "type": ["string", "number"] },
         "hpaAnchorRetentionHours": { "type": ["string", "number"] },

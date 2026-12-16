@@ -172,7 +172,7 @@ CATALOG: tuple[Spec, ...] = (
        ("namespace", "stage")),
     _g(PS + "hpa_workloads",
        "Workloads whose HPA-aware step ran, by outcome (unchanged | adjusted | bounded | clamped | "
-       "raised_for_headroom | saturated_increase | skipped | unusable | held_unknown | other) in the "
+       "raised_for_headroom | scale_out_floor | saturated_increase | skipped | unusable | held_unknown | other) in the "
        "last run. Workloads without an autoscaler in play are not counted.",
        ("namespace", "outcome")),
     _g(PS + "safety_signals",

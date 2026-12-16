@@ -338,7 +338,7 @@ config:
   ## sync logs and the MR description show the target to set by hand.
   ## Per-workload / per-namespace overrides: `kube-resource-updater.hpaMode`,
   ## `hpaTargetMin`, `hpaTargetMax`, `hpaSkipScaledResources`,
-  ## `hpaScalePointHeadroom`, `hpaHeadroomLoadSignal`.
+  ## `hpaScalePointHeadroom`, `hpaHeadroomLoadSignal`, `hpaScaleOutFloorWindow`.
   ## @param config.hpaMode How to treat an autoscaler on a Utilization target: adjust, preserve, preserveUnlessUnderProvisioned or ignore
   hpaMode: ignore
   ## @param config.hpaTargetMin Lowest target (percent) the tool will write to an autoscaler
@@ -351,6 +351,13 @@ config:
   hpaScalePointHeadroom: "0.2"
   ## @param config.hpaHeadroomLoadSignal For cpu, check that headroom against the workload load at minReplicas (usage summed across pods / minReplicas, never less than the per-pod usage); false = the per-pod usage alone
   hpaHeadroomLoadSignal: true
+  ## Scale-out floor (adjust mode, cpu, autoscaling/v2 HPAs): when the HPA ran
+  ## more replicas than its minReplicas inside this window (kube-state-metrics'
+  ## kube_horizontalpodautoscaler_status_current_replicas), the cpu request is
+  ## not lowered below the request its scale point was anchored on. When that
+  ## history cannot be read the cpu request is not lowered that sync.
+  ## @param config.hpaScaleOutFloorWindow Window over which an HPA that scaled out above minReplicas keeps the cpu request at its anchored value (a Prometheus duration; "0" or "off" = off)
+  hpaScaleOutFloorWindow: "7d"
   ## @param config.hpaTargetDeadband A recomputed target within this many points of the one in effect is not written (0 = always follow)
   hpaTargetDeadband: "2"
   ## @param config.hpaRequestDeadbandPercent A request move the HPA step makes within this percent of the live request (and 5m CPU / 8Mi memory) is not made, so the request does not crawl every sync (0 = always follow). Enable the apply thresholds (config.minCpuChangeM ...) alongside hpaMode

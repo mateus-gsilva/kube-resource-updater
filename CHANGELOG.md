@@ -4,6 +4,28 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- `hpaMode: adjust` could lower a cpu request until the HPA scaled out, then raise it back, in a
+  loop. The headroom check reads a percentile of the usage, but the HPA reacts to bursts that
+  percentile does not show; with the request cut (say 100m to 50m at a 90% target) those bursts
+  scaled the HPA from 2 to 4-8 replicas, each extra pod idling at its own baseline kept the
+  average up, and once the replicas returned to minReplicas the request was lowered again. New
+  scale-out floor: for the cpu metric of an autoscaling/v2 HPA, when the HPA ran more replicas
+  than `minReplicas` in the last `hpaScaleOutFloorWindow` (kube-state-metrics'
+  `kube_horizontalpodautoscaler_status_current_replicas`), the cpu request is not lowered below
+  the request the scale point was anchored on, and is raised back toward it within
+  `maxChangePercent`. It never goes above that anchored request. When the replica history cannot
+  be read the cpu request is not lowered that sync. Memory is not floored; a scale-out driven by
+  memory also floors cpu. New setting `hpaScaleOutFloorWindow` (default `7d`, `"0"` / `"off"`
+  turns it off; config, `HPA_SCALE_OUT_FLOOR_WINDOW`, namespace / workload annotation), new request
+  actions `raised-for-scale-out` / `held-for-scale-out` / `held-scale-out-unknown`, and a new HPA
+  outcome `scale_out_floor`.
+
+---
+
 ## 0.5.1 — HPA headroom from workload load (2026-12-15)
 
 ### Fixed
