@@ -4,7 +4,7 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
-## Unreleased
+## 0.5.3 — autoRollout skips restarts already in effect (2026-12-16)
 
 ### Fixed
 
