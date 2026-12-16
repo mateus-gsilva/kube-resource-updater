@@ -2046,7 +2046,28 @@ The section is carried forward unchanged when the autoscalers cannot be known (d
 
 With it on, the webhook gets a second webhook entry (`autoscalers.kube-resource-updater.io`, CREATE / UPDATE of `autoscaling/v2` HPAs plus the resources of the enabled adapters, `failurePolicy: Ignore` always) and rewrites, at admission, just the matching `Utilization` targets from the CR whose `spec.hpa.ref` names the object (matched by namespace + kind + name; the namespace must have opted in; `kube-resource-updater.skip: "true"` on the object bypasses it). The patch is minimal and idempotent: an object already at the target gets no patch and no annotation; otherwise `kube-resource-updater.applied-from` records the CR.
 
-**When the target reaches the autoscaler.** At admission: the next time the object is created or updated (a GitOps sync, `kubectl apply`, a Helm upgrade). Nothing re-admits it when only the CR changed; to apply right away, update the object:
+**When the target reaches the autoscaler.** At admission: whenever the object is created or updated (a GitOps sync, `kubectl apply`, a Helm upgrade), and, with `webhook.hpa.readmitOnChange` (default `true`), as soon as the CR's `spec.hpa` changes.
+
+**Re-admission on a CR change (`webhook.hpa.readmitOnChange`).** A CR change does not, by itself, make the apiserver admit the autoscaler again. So when a ResourceOverride with `spec.hpa` is added or modified, the webhook reads the autoscaler the CR names and asks the admission code whether it would rewrite a target on it. If it would, the webhook *touches* the autoscaler: a PATCH of one annotation,
+
+```yaml
+metadata:
+  annotations:
+    kube-resource-updater.io/hpa-readmitted-for: "<CR uid>/<CR generation>"
+```
+
+The apiserver admits that update through the `autoscalers.kube-resource-updater.io` entry and the admission handler writes the targets. The touch never writes `spec`: admission stays the only writer of targets. Details:
+
+- **Only when needed.** "Needed" is the admission handler's own answer, so nothing is touched when every target already equals the CR's, when the autoscaler carries `kube-resource-updater.skip: "true"`, when it is an HPA a scaler generated (it has an owner), or when the CR's entries match none of its `Utilization` metrics. That case is a DEBUG line.
+- **At startup too.** After each list of the CRs (the first one is at webhook startup) every CR with `spec.hpa` that the process has not handled yet is checked the same way, so drift that predates the upgrade is repaired without waiting for a CR change.
+- **Paced.** Autoscalers are handled on their own thread, one at a time, 0.2s apart, and a CR event waits 2s before it is processed. A cluster with several hundred CRs is swept in a few minutes without a burst on the apiserver.
+- **Several webhook replicas.** Each replica sees the same CR event. The first touch makes the targets equal, so the others read an autoscaler that needs nothing and skip. Two touches sent at the same moment are separated by the `resourceVersion` each carries: the second gets 409, re-reads once and finds the work done. One process touches an autoscaler at most once per CR generation.
+- **Result.** After the touch the autoscaler is read once more. Applied: `[hpa-readmit] re-admitted HorizontalPodAutoscaler <ns>/<name> for ResourceOverride <cr>: memory 90→58` at INFO and `resource_updater_webhook_hpa_readmitted_total{kind}`. Still different: one WARNING for that CR generation and `resource_updater_webhook_hpa_readmit_still_differs_total{kind}`, and no retry until the CR changes again or the webhook restarts. The usual causes are the `failurePolicy: Ignore` of the autoscaler entry hiding a webhook error or timeout, and a MutatingWebhookConfiguration `namespaceSelector` that does not select the namespace.
+- **Errors.** An autoscaler that does not exist, a 403, a second 409 in a row, or a transport error is a WARNING and `resource_updater_webhook_hpa_readmit_errors_total{reason}` (`not_found`, `forbidden`, `conflict`, `api_error`); the webhook keeps running. A missing autoscaler is not retried (its creation is admitted with the CR's targets); the others are retried on a CR event at least 5 minutes later.
+- **Gates.** `webhook.hpa.enabled` and `webhook.hpa.readmitOnChange` must both be on; the CR's namespace must be selected by the namespace policy; an adapter's object is handled only when its adapter is in `config.hpaAdapters`. With `config.dryRun` nothing is patched and the line reads `[hpa-readmit] DRY RUN: would re-admit ...`.
+- **GitOps.** The annotation is on the live object only, like `kube-resource-updater.applied-from`; the drift handling below is unchanged.
+
+With `webhook.hpa.readmitOnChange: false` the webhook holds no autoscaler grant and a changed target waits for the autoscaler's next create or update. To apply it right away by hand, update the object:
 
 ```bash
 kubectl -n <ns> annotate hpa <name> kube-resource-updater.io/touched="$(date +%s)" --overwrite
@@ -2103,6 +2124,7 @@ Without the webhook, set the target shown in the MR / log by hand (or in git); t
 | `hpaAnchorRetentionHours` | `HPA_ANCHOR_RETENTION_HOURS` | `168` | How long the anchor outlives its autoscaler (absent, no cpu/memory metric, `hpaMode: ignore`); the same autoscaler returning inside the window reuses it. `0` = no grace. Per-workload override. |
 | `hpaAdapters` | `HPA_ADAPTERS` | `[]` | Scaler adapter ids to look for besides plain HPAs (cluster-wide; also grants RBAC and webhook rules). |
 | `webhook.hpa.enabled` (chart) | `WEBHOOK_HPA_ENABLED` | `false` | Mutate autoscaler targets at admission. The chart also tells the sync (`hpaWebhookEnabled`) so logs / MR wording match. |
+| `webhook.hpa.readmitOnChange` (chart) | `WEBHOOK_HPA_READMIT_ENABLED` | `true` | With `webhook.hpa.enabled`: touch the autoscaler when its CR's `spec.hpa` changes (and once per CR at startup) so the targets apply right away. Adds `get` + `patch` on autoscalers to the webhook ClusterRole. The env var is `true` only when both chart values are. |
 
 Annotations: `kube-resource-updater.hpaMode`, `hpaTargetMin`, `hpaTargetMax`, `hpaSkipScaledResources`, `hpaScalePointHeadroom`, `hpaHeadroomLoadSignal`, `hpaScaleOutFloorWindow` (namespace or workload). A malformed value is dropped with a warning and falls through to the next layer; a workload whose merged bounds contradict each other (`hpaTargetMin > hpaTargetMax`) is skipped for HPA handling with a warning.
 
@@ -2247,7 +2269,7 @@ it's empty.
 
 ### Webhook ClusterRole (`kube-resource-updater-webhook`)
 
-The webhook needs no autoscaler grants: with `webhook.hpa.enabled` the object being admitted arrives in the request, and the CR is read from the same informer as for pods.
+Autoscalers are not listed or watched: with `webhook.hpa.enabled` the object being admitted arrives in the request, and the CR is read from the same informer as for pods. The only autoscaler grant is the `get` + `patch` of `webhook.hpa.readmitOnChange` below.
 
 | Resource | Verbs | Reason |
 |---|---|---|
@@ -2260,6 +2282,7 @@ The webhook needs no autoscaler grants: with `webhook.hpa.enabled` the object be
 | `pods/resize` | `patch` | In-place resize of container requests (and limits with `webhook.inPlaceResize.limits`). No verb on `pods` itself (gated on `webhook.inPlaceResize.enabled`) |
 | `deployments.apps`, `statefulsets.apps`, `daemonsets.apps` | `get`, `list` | In-place resize: find the workloads a CR selects (granted with `watch` and `patch` instead when `webhook.autoRollout.enabled`) |
 | `deployments.apps`, `statefulsets.apps`, `daemonsets.apps` | `patch` | Stamp `restartedAt` on the workload's PodTemplate, and the `kube-resource-updater.io/rolled-for` marker on its metadata, when its CR changes (gated on `webhook.autoRollout.enabled`) |
+| `horizontalpodautoscalers.autoscaling` (plus the resource of each adapter in `config.hpaAdapters`) | `get`, `patch` | Re-admit on CR change: read the autoscaler a changed ResourceOverride names, and stamp the `kube-resource-updater.io/hpa-readmitted-for` annotation on it so the apiserver re-admits it. The webhook never patches its `spec`. No `list` / `watch` (gated on `webhook.hpa.enabled` and `webhook.hpa.readmitOnChange`) |
 
 Namespaced `Role` in the release namespace (only with `webhook.tls.mode: self`):
 
@@ -2570,6 +2593,10 @@ your Prometheus selects on (for example `release: <stack>`); `annotations` and
 | `resource_updater_webhook_inplace_resize_pods_in_flight` | gauge | — | Pods resized in place whose result the kubelet has not reported yet. |
 | `resource_updater_webhook_inplace_resized_total` | counter | `result` | Pods handled by inPlaceResize, by result (applied \| in_progress \| deferred \| infeasible \| deduplicated \| skipped \| error). |
 | `resource_updater_webhook_inplace_fallback_total` | counter | `reason` | Workload resizes that could not be completed in place and fell back to autoRollout (or to a warning when it is not enabled), by reason. |
+| `resource_updater_webhook_hpa_readmit_queue_depth` | gauge | — | ResourceOverrides whose autoscaler waits to be checked for re-admission. |
+| `resource_updater_webhook_hpa_readmitted_total` | counter | `kind` | Autoscalers touched after a ResourceOverride change and found carrying the CR's targets afterwards, by autoscaler kind. |
+| `resource_updater_webhook_hpa_readmit_still_differs_total` | counter | `kind` | Autoscalers touched after a ResourceOverride change whose targets still differed from the CR afterwards (admission did not apply them), once per CR generation, by autoscaler kind. |
+| `resource_updater_webhook_hpa_readmit_errors_total` | counter | `reason` | Autoscaler re-admissions that failed, by reason (not_found \| forbidden \| conflict \| api_error). |
 
 The original hand-rolled counters
 (`resource_updater_webhook_admissions_total`, `..._admissions_patched_total`,

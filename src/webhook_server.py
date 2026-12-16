@@ -36,7 +36,8 @@ from src import telemetry as _telemetry
 from src.overrides import is_workload_skipped
 from src.namespaces import NamespacePolicy
 from src.webhook_cache import NamespaceCache, ResourceOverrideCache
-from src.webhook_hpa import build_hpa_patches
+from src.webhook_hpa import admits_patch, build_hpa_patches
+from src.webhook_hpa_readmit import HpaReadmitter
 from src.webhook_patch import build_patches, patches_to_jsonpatch, patched_containers_per_cr
 from src.webhook_resize import InPlaceResizer
 from src.webhook_rollout import RolloutTrigger
@@ -381,11 +382,10 @@ def _make_mutate_hpa_handler(
             return web.json_response(_allow_response(uid))
         if not ns_cache.is_enabled(namespace):
             return web.json_response(_allow_response(uid))
-        if is_workload_skipped(meta.get("annotations") or {}):
-            return web.json_response(_allow_response(uid))
-        # An HPA a scaler generated is owned by that scaler's object, which is
-        # what the CR names (via its adapter); the owner would undo a patch.
-        if meta.get("ownerReferences"):
+        # The skip annotation, and an HPA a scaler generated (owned by that
+        # scaler's object, which is what the CR names via its adapter; the owner
+        # would undo a patch). Shared with the re-admit trigger.
+        if not admits_patch(obj):
             return web.json_response(_allow_response(uid))
         try:
             override = cr_cache.lookup_hpa(namespace, obj.get("kind", ""), meta.get("name", ""))
@@ -446,6 +446,7 @@ class _Triggers:
     seed_callback: object
     # Filled with the CR cache once it exists (the resizer looks CRs up in it).
     cr_cache_ref: list = field(default_factory=list)
+    hpa_readmitter: "HpaReadmitter | None" = None
 
 
 def _resize_supported(core_api) -> bool:
@@ -469,9 +470,13 @@ def _server_minor(version_api) -> int | None:
 
 
 def _build_triggers(ns_cache, custom_objects_api, *, auto_rollout: dict,
-                    in_place_resize: "dict | None", dry_run: bool) -> _Triggers:
-    """Build the auto-rollout trigger and the in-place resizer and the CR cache
-    callbacks that feed them.
+                    in_place_resize: "dict | None", dry_run: bool,
+                    hpa_readmit: "dict | None" = None) -> _Triggers:
+    """Build the auto-rollout trigger, the in-place resizer and the autoscaler
+    re-admit trigger, and the CR cache callbacks that feed them.
+
+    `hpa_readmit` (`{"enabled": bool, "adapters": [ids]}`) is independent of the
+    other two: it touches autoscalers, never workloads or pods.
 
     With in-place resize off (or not served by the cluster) the result is the
     rollout trigger alone, exactly as before the resizer existed. With it on,
@@ -566,7 +571,19 @@ def _build_triggers(ns_cache, custom_objects_api, *, auto_rollout: dict,
                   else "none (webhook.autoRollout.enabled=false), WARNING only")
     elif not in_place.get("enabled"):
         _log.info("[resize] in-place resize disabled (webhook.inPlaceResize.enabled=false)")
-    return _Triggers(rollout, resizer, event_cb, seed_cb, cr_cache_ref)
+    readmitter: HpaReadmitter | None = None
+    readmit = dict(hpa_readmit or {})
+    if readmit.get("enabled"):
+        readmitter = HpaReadmitter(custom_objects_api, ns_cache,
+                                   adapter_ids=readmit.get("adapters") or (), dry_run=dry_run)
+        event_cb, seed_cb = _fan_out((event_cb, seed_cb), (readmitter.handle_event, readmitter.seed))
+        readmitter.start()
+        _log.info("[hpa-readmit] autoscalers are re-admitted when their ResourceOverride's spec.hpa "
+                  "changes, and checked once at startup (webhook.hpa.readmitOnChange=true)")
+    else:
+        _log.info("[hpa-readmit] disabled (webhook.hpa.enabled and webhook.hpa.readmitOnChange "
+                  "must both be true)")
+    return _Triggers(rollout, resizer, event_cb, seed_cb, cr_cache_ref, readmitter)
 
 
 def _fan_out(first: tuple, second: tuple) -> tuple:
@@ -587,7 +604,7 @@ def _fan_out(first: tuple, second: tuple) -> tuple:
 
 
 def _register_metric_callbacks(cr_cache, ns_cache, rollout_trigger, cert_expiry_fn,
-                               resizer=None) -> None:
+                               resizer=None, hpa_readmitter=None) -> None:
     """Gauges sampled at scrape time from the live caches, rollout trigger and cert."""
     caches = {"resourceoverrides": cr_cache, "namespaces": ns_cache}
 
@@ -621,6 +638,9 @@ def _register_metric_callbacks(cr_cache, ns_cache, rollout_trigger, cert_expiry_
                                       lambda: [({}, rollout_trigger.stats()[0])])
         _metrics.get().callback_gauge("resource_updater_webhook_rollout_in_flight",
                                       lambda: [({}, rollout_trigger.stats()[1])])
+    if hpa_readmitter is not None:
+        _metrics.get().callback_gauge("resource_updater_webhook_hpa_readmit_queue_depth",
+                                      lambda: [({}, hpa_readmitter.stats())])
     if cert_expiry_fn is not None:
         _metrics.get().callback_gauge(
             "resource_updater_webhook_cert_expiry_seconds",
@@ -697,6 +717,8 @@ def run(
     cert_reloader=None,
     cert_expiry_fn=None,
     hpa_enabled: bool = False,
+    hpa_readmit_enabled: bool = False,
+    hpa_adapters: "list[str] | tuple[str, ...]" = (),
 ) -> None:
     """Start the webhook server. Blocks until SIGTERM/SIGINT.
 
@@ -731,6 +753,9 @@ def run(
             "timeout_seconds": auto_rollout_timeout_seconds,
         },
         in_place_resize=in_place_resize, dry_run=dry_run,
+        # Re-admission goes through /mutate-hpa: pointless (and without RBAC)
+        # unless autoscaler mutation itself is on.
+        hpa_readmit={"enabled": hpa_enabled and hpa_readmit_enabled, "adapters": list(hpa_adapters)},
     )
     rollout_trigger, resizer = triggers.rollout, triggers.resizer
     cr_event_callback, cr_seed_callback = triggers.event_callback, triggers.seed_callback
@@ -749,7 +774,8 @@ def run(
         _log.info("[status] writer disabled (webhook.status.enabled=false)")
 
     metrics = _Metrics()
-    _register_metric_callbacks(cr_cache, ns_cache, rollout_trigger, cert_expiry_fn, resizer)
+    _register_metric_callbacks(cr_cache, ns_cache, rollout_trigger, cert_expiry_fn, resizer,
+                               triggers.hpa_readmitter)
 
     # Two separate aiohttp apps: HTTPS for admission (mutual contract with kube-apiserver),
     # plain HTTP for /healthz, /readyz, /metrics on a separate port. The metrics endpoint
@@ -844,4 +870,6 @@ def run(
             resizer.stop()
         if rollout_trigger is not None:
             rollout_trigger.stop()
+        if triggers.hpa_readmitter is not None:
+            triggers.hpa_readmitter.stop()
         loop.close()

@@ -24,6 +24,12 @@ pods for admission. `webhook.autoRollout.enabled` adds get/list on pods (to
 skip a restart whose CR values the pods already run);
 `webhook.inPlaceResize.enabled` adds the same plus patch on the pods/resize
 subresource. Never a write verb on pods itself.
+
+Autoscalers arrive inline in the admission request too. `webhook.hpa.enabled`
+with `webhook.hpa.readmitOnChange` adds get + patch on HorizontalPodAutoscalers
+(and on the resources of the adapters in `config.hpaAdapters`): the webhook
+touches an annotation on the autoscaler a changed ResourceOverride names, so the
+apiserver re-admits it.
 */}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -84,6 +90,23 @@ rules:
   - apiGroups: ["apps"]
     resources: ["deployments", "statefulsets", "daemonsets"]
     verbs: ["get", "list"]
+  {{- end }}
+  {{- end }}
+  {{- if and .Values.webhook.hpa.enabled .Values.webhook.hpa.readmitOnChange }}
+  # Re-admit on CR change (`webhook.hpa.enabled` + `webhook.hpa.readmitOnChange`):
+  # `get` reads the autoscaler a changed ResourceOverride names to see whether
+  # its targets differ; `patch` stamps the
+  # `kube-resource-updater.io/hpa-readmitted-for` annotation on it so the
+  # apiserver re-admits it through this webhook, which applies the targets.
+  # The webhook never patches `spec` with this verb. No list / watch: the
+  # object is addressed by the name in the CR. Dropped when either flag is off.
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "patch"]
+  {{- range (include "kube-resource-updater.hpa.enabledAdapters" . | fromYamlArray) }}
+  - apiGroups: [{{ .group | quote }}]
+    resources: [{{ .resource | quote }}]
+    verbs: ["get", "patch"]
   {{- end }}
   {{- end }}
   {{- if eq (include "kube-resource-updater.webhook.tlsMode" .) "self" }}

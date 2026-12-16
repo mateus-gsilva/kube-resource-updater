@@ -4,6 +4,39 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- A changed `spec.hpa` did not reach the live autoscaler. The webhook applies the CR's targets
+  only while the apiserver admits the autoscaler (its create or update), so a CR change alone left
+  the old target in force until something else wrote the object: a CR carrying a memory target of
+  58 sat next to an HPA still at 90, and the scale point the sync anchored was not the one in
+  effect. With `webhook.hpa.enabled` the webhook now re-admits the autoscaler itself. When a
+  ResourceOverride with `spec.hpa` is added or modified, and once for every CR at webhook startup
+  (so existing drift is repaired by the upgrade), it reads the autoscaler the CR names and, when
+  admission would rewrite a target on it, PATCHes the annotation
+  `kube-resource-updater.io/hpa-readmitted-for: <CR uid>/<generation>` on it. The apiserver
+  re-admits the object through the `autoscalers.kube-resource-updater.io` webhook entry, which
+  writes the targets; the touch itself never writes `spec`. An autoscaler already at the CR's
+  targets, one with `kube-resource-updater.skip: "true"`, and an HPA a scaler generated are not
+  touched. Autoscalers are handled one at a time, 0.2s apart, 2s after the CR event. With several
+  webhook replicas the first touch makes the targets equal and the others skip; two touches sent
+  at once are separated by `resourceVersion` (409, one re-read). After the touch the autoscaler is
+  read again: INFO with old → new, or one WARNING per CR generation when the targets still differ
+  (the autoscaler entry has `failurePolicy: Ignore`), with no retry until the CR changes. A missing
+  autoscaler, 403, a second 409 or a transport error is a WARNING. `config.dryRun` logs
+  `DRY RUN: would re-admit ...`; a namespace the namespace policy does not select is skipped.
+  New value `webhook.hpa.readmitOnChange` (default `true`, only with `webhook.hpa.enabled`); the
+  webhook ClusterRole gains `get` + `patch` on `horizontalpodautoscalers.autoscaling` and on the
+  resources of the adapters in `config.hpaAdapters`, rendered only when both are on. New metrics
+  `resource_updater_webhook_hpa_readmitted_total{kind}`,
+  `resource_updater_webhook_hpa_readmit_still_differs_total{kind}`,
+  `resource_updater_webhook_hpa_readmit_errors_total{reason}` and
+  `resource_updater_webhook_hpa_readmit_queue_depth`.
+
+---
+
 ## 0.5.3 — autoRollout skips restarts already in effect (2026-12-16)
 
 ### Fixed

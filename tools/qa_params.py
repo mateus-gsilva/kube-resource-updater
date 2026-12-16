@@ -159,6 +159,7 @@ Run:
 #   section_rollout_marker_union                   autoRollout — marker is a per-CR generation map
 #   section_autorollout_opt_in_visibility          autoRollout — defaultEnabled, not-opted-in log once per generation + metric
 #   section_rollout_skip_when_in_effect            autoRollout — no restart when the CR is already in effect on the running pods
+#   section_hpa_readmit_on_cr_change               HPA-aware — the autoscaler is re-admitted when its ResourceOverride changes
 #   section_memory_safety_and_throttle             0.4.0 memory safety (peak window, near-miss, floor decay) + throttle-aware CPU
 #   section_safety_review_fixes                    0.4.0 review fixes: keys, throttle cap, near-miss, decay, reset, cost
 #   section_log_noise_and_oom_from                 Held-usage log level + OOM bump 'from' is the running limit
@@ -23185,6 +23186,546 @@ def section_rollout_skip_when_in_effect() -> None:
            (1, True))
 
 
+def section_hpa_readmit_on_cr_change() -> None:
+    """A ResourceOverride whose `spec.hpa` changed reached the live autoscaler
+    only when something else wrote that autoscaler: admission is the only place
+    the targets are applied. Seen live: a CR carried memory 58 while the HPA,
+    last written months earlier, stayed at 90. The webhook now touches the
+    autoscaler (annotation only) so the apiserver re-admits it."""
+    _section("HPA-aware — re-admit the autoscaler when its ResourceOverride changes")
+
+    import asyncio
+    import copy
+    import json as _json
+    import shutil
+    import subprocess
+    from unittest.mock import AsyncMock
+    from kubernetes.client.rest import ApiException
+    from src import metrics as _metrics_mod
+    import src.webhook_hpa_readmit as _rm
+    import src.webhook_server as _ws
+    from src.webhook_cache import ResourceOverrideCache, _parse
+    from src.webhook_hpa import target_changes
+    from src.webhook_hpa_readmit import READMITTED_FOR_ANNOTATION, HpaReadmitter
+
+    OK_METRIC = "resource_updater_webhook_hpa_readmitted_total"
+    DIFF_METRIC = "resource_updater_webhook_hpa_readmit_still_differs_total"
+    ERR_METRIC = "resource_updater_webhook_hpa_readmit_errors_total"
+    HPA_KIND = "HorizontalPodAutoscaler"
+
+    def _cr(target=88, *, gen=3, name="web", ns="acme", uid=None, kind=HPA_KIND, hpa=True, resource="cpu"):
+        doc = _cr_doc_with_hpa(name=name, ns=ns, kind=kind,
+                               metrics=[{"resource": resource, "averageUtilization": target}])
+        doc["metadata"].update({"uid": uid or f"uid-{ns}-{name}", "generation": gen})
+        if not hpa:
+            del doc["spec"]["hpa"]
+        return doc
+
+    def _nsc(enabled=True):
+        n = MagicMock()
+        n.ready.return_value = True
+        n.is_enabled.return_value = enabled
+        return n
+
+    def _admission(*cr_docs):
+        """The real `/mutate-hpa` handler over a real CR cache holding `cr_docs`:
+        what the apiserver calls when the autoscaler is updated."""
+        cache = ResourceOverrideCache(MagicMock())
+        for d in cr_docs:
+            cache._apply_event({"type": "ADDED", "object": d})
+        cache._ready.set()
+        return _ws._make_mutate_hpa_handler(cache, _nsc(), _ws._Metrics(), True)
+
+    class _Api:
+        """CustomObjectsApi stand-in holding one autoscaler. A PATCH merges the
+        annotations and then runs `admit` (the admission handler) on the result,
+        as the apiserver does for an UPDATE; None = the webhook did not answer
+        (failurePolicy Ignore)."""
+
+        def __init__(self, obj, admit=None, *, get_error=None, patch_errors=(), on_conflict=None):
+            self.obj, self.admit = obj, admit
+            self.get_error, self.patch_errors = get_error, list(patch_errors)
+            self.on_conflict = on_conflict
+            self.gets, self.patches = [], []
+            if obj is not None:
+                obj["metadata"].setdefault("resourceVersion", "10")
+
+        def get_namespaced_custom_object(self, group, version, namespace, plural, name):
+            self.gets.append((group, version, namespace, plural, name))
+            if self.get_error is not None:
+                raise self.get_error
+            if self.obj is None:
+                raise ApiException(status=404, reason="Not Found")
+            return copy.deepcopy(self.obj)
+
+        def patch_namespaced_custom_object(self, group, version, namespace, plural, name, body):
+            self.patches.append(copy.deepcopy(body))
+            if self.patch_errors:
+                exc = self.patch_errors.pop(0)
+                if getattr(exc, "status", None) == 409 and self.on_conflict is not None:
+                    self.on_conflict(self)
+                raise exc
+            if body["metadata"].get("resourceVersion") not in (None, self.obj["metadata"]["resourceVersion"]):
+                raise ApiException(status=409, reason="Conflict")
+            new = copy.deepcopy(self.obj)
+            new["metadata"].setdefault("annotations", {}).update(body["metadata"].get("annotations") or {})
+            if self.admit is not None:
+                req = MagicMock()
+                req.json = AsyncMock(return_value={"request": {
+                    "uid": "u", "operation": "UPDATE", "namespace": namespace, "object": new}})
+                resp = _json.loads(asyncio.run(self.admit(req)).text)["response"]
+                if "patch" in resp:
+                    new = _apply_jsonpatch(new, _json.loads(base64.b64decode(resp["patch"])))
+            new["metadata"]["resourceVersion"] = str(int(self.obj["metadata"]["resourceVersion"]) + 1)
+            self.obj = new
+            return copy.deepcopy(new)
+
+    def _target(api, idx=0):
+        return api.obj["spec"]["metrics"][idx]["resource"]["target"]["averageUtilization"]
+
+    def _rm_new(api, **kw):
+        kw.setdefault("settle_seconds", 0)
+        kw.setdefault("interval_seconds", 0)
+        return HpaReadmitter(api, kw.pop("ns_cache", None) or _nsc(), **kw)
+
+    def _lines(lg, level, needle=""):
+        return [(c.args[0] % c.args[1:]) for c in getattr(lg, level).call_args_list
+                if c.args and needle in (c.args[0] % c.args[1:])]
+
+    saved = _metrics_mod._instance, _metrics_mod._component
+    m = _metrics_mod.configure("webhook", strict=True)
+    try:
+        def _n(metric, **labels):
+            return m.registry.get_sample_value(metric, labels) or 0.0
+
+        _check("[metric] the three counters are exported at 0 before any event",
+               (m.registry.get_sample_value(OK_METRIC, {"kind": HPA_KIND}),
+                m.registry.get_sample_value(DIFF_METRIC, {"kind": HPA_KIND}),
+                [m.registry.get_sample_value(ERR_METRIC, {"reason": r})
+                 for r in ("not_found", "forbidden", "conflict", "api_error")]),
+               (0.0, 0.0, [0.0, 0.0, 0.0, 0.0]))
+
+        # ── the reported bug: the CR changed, the autoscaler was not written ──
+        cr = _parse(_cr(88))
+        api = _Api(_hpa_v2(annotations={"team": "x"}), _admission(_cr(88)))
+        t = _rm_new(api)
+        with patch("src.webhook_hpa_readmit._log") as lg:
+            t.handle_event("MODIFIED", cr, _parse(_cr(70, gen=2)))
+            _check("[event] handling the event calls no API (the watch thread is never blocked)",
+                   (api.gets, api.patches, t.stats()), ([], [], 1))
+            t.run_pending(force=True)
+            info = _lines(lg, "info")
+        _check("[touch] CR target 88, live 70 -> exactly one PATCH", len(api.patches), 1)
+        _check("[touch] the PATCH is the marker annotation + the resourceVersion read, nothing else (no spec)",
+               api.patches[0],
+               {"metadata": {"annotations": {READMITTED_FOR_ANNOTATION: "uid-acme-web/3"},
+                             "resourceVersion": "10"}})
+        _check("[touch] the annotation key", READMITTED_FOR_ANNOTATION,
+               "kube-resource-updater.io/hpa-readmitted-for")
+        _check("[touch] admission (the real handler) applied the CR's target on the re-admission",
+               (_target(api), api.obj["metadata"]["annotations"]["kube-resource-updater.applied-from"],
+                api.obj["metadata"]["annotations"]["team"]), (88, "acme/web", "x"))
+        _check("[touch] read, touch, read again: two GETs on autoscaling/v2 by the name in the CR",
+               api.gets, [("autoscaling", "v2", "acme", "horizontalpodautoscalers", "web")] * 2)
+        _check("[touch] one INFO line with old -> new", info,
+               ["[hpa-readmit] re-admitted HorizontalPodAutoscaler acme/web for ResourceOverride web: cpu 70→88"])
+        _check("[touch] counted", (_n(OK_METRIC, kind=HPA_KIND), _n(DIFF_METRIC, kind=HPA_KIND)), (1.0, 0.0))
+
+        # replays of the same revision (every status write is a MODIFIED event)
+        t.handle_event("MODIFIED", cr, cr)
+        t.seed([cr])
+        t.run_pending(force=True)
+        _check("[replay] same CR revision again (event, then a re-list): nothing queued, no API call",
+               (len(api.gets), len(api.patches)), (2, 1))
+
+        # ── equal targets ────────────────────────────────────────────────
+        api = _Api(_hpa_v2(metrics=[{"type": "Resource", "resource": {"name": "cpu", "target": {
+            "type": "Utilization", "averageUtilization": 88}}}]), _admission(_cr(88)))
+        t = _rm_new(api)
+        with patch("src.webhook_hpa_readmit._log") as lg:
+            t.handle_event("ADDED", cr, None)
+            t.run_pending(force=True)
+            dbg = _lines(lg, "debug", "already carries")
+            quiet = (lg.info.call_count, lg.warning.call_count)
+        _check("[equal] live already at the CR's target -> one GET, no PATCH", (len(api.gets), api.patches), (1, []))
+        _check("[equal] DEBUG only", (len(dbg), quiet), (1, (0, 0)))
+
+        api = _Api(_hpa_v2(metrics=[{"type": "Resource", "resource": {"name": "cpu", "target": {
+            "type": "Utilization", "averageUtilization": 88}}}],
+            annotations={READMITTED_FOR_ANNOTATION: "uid-acme-web/3"}), _admission(_cr(88)))
+        t = _rm_new(api)
+        t.handle_event("MODIFIED", cr, None)
+        t.run_pending(force=True)
+        _check("[marker] marker already names this CR generation and targets equal -> no PATCH", api.patches, [])
+
+        # ── two replicas, same CR event ──────────────────────────────────
+        api = _Api(_hpa_v2(), _admission(_cr(88)))
+        a, b = _rm_new(api), _rm_new(api)
+        a.handle_event("MODIFIED", cr, None)
+        b.handle_event("MODIFIED", cr, None)
+        a.run_pending(force=True)
+        with patch("src.webhook_hpa_readmit._log") as lg:
+            b.run_pending(force=True)
+            b_noise = (lg.info.call_count, lg.warning.call_count)
+        _check("[replicas] the second replica finds marker + targets applied -> no second PATCH, silent",
+               (len(api.patches), b_noise, _n(OK_METRIC, kind=HPA_KIND)), (1, (0, 0), 2.0))
+
+        # both read before either wrote: the loser's PATCH carries a stale resourceVersion
+        api = _Api(_hpa_v2(), _admission(_cr(88)))
+        a, b = _rm_new(api), _rm_new(api)
+        real_get = api.get_namespaced_custom_object
+        state = {"first": True}
+
+        def _racing_get(*args):
+            out = real_get(*args)
+            if state["first"]:          # replica A reads, touches and finishes in between
+                state["first"] = False
+                a.handle_event("MODIFIED", cr, None)
+                a.run_pending(force=True)
+            return out
+        api.get_namespaced_custom_object = _racing_get
+        b.handle_event("MODIFIED", cr, None)
+        with patch("src.webhook_hpa_readmit._log") as lg:
+            b.run_pending(force=True)
+            warned = lg.warning.call_count
+        _check("[replicas] simultaneous: the loser gets 409 from the resourceVersion guard, re-reads, "
+               "finds the work done (2 PATCH requests reached the apiserver, 1 was accepted)",
+               (len(api.patches), api.obj["metadata"]["resourceVersion"], _target(api), warned),
+               (2, "11", 88, 0))
+
+        # ── 409 from an unrelated write -> one retry ─────────────────────
+        api = _Api(_hpa_v2(), _admission(_cr(88)), patch_errors=[ApiException(status=409, reason="Conflict")])
+        t = _rm_new(api)
+        t.handle_event("MODIFIED", cr, None)
+        with patch("src.webhook_hpa_readmit._log") as lg:
+            t.run_pending(force=True)
+            warned = lg.warning.call_count
+        _check("[409] conflict, targets still differ on the re-read -> exactly one retry, which lands",
+               (len(api.patches), _target(api), warned), (2, 88, 0))
+        before = _n(ERR_METRIC, reason="conflict")
+        api = _Api(_hpa_v2(), _admission(_cr(88)),
+                   patch_errors=[ApiException(status=409, reason="Conflict")] * 5)
+        t = _rm_new(api)
+        t.handle_event("MODIFIED", cr, None)
+        with patch("src.webhook_hpa_readmit._log") as lg:
+            t.run_pending(force=True)
+            warn = _lines(lg, "warning")
+        _check("[409] conflict twice -> no third attempt, one WARNING, counted as conflict",
+               (len(api.patches), len(warn), "conflict, status 409" in warn[0],
+                _n(ERR_METRIC, reason="conflict") - before), (2, 1, True, 1.0))
+
+        # ── still different after the touch (webhook did not answer) ─────
+        api = _Api(_hpa_v2(), admit=None)
+        t = _rm_new(api)
+        before = _n(DIFF_METRIC, kind=HPA_KIND)
+        with patch("src.webhook_hpa_readmit._log") as lg:
+            t.handle_event("MODIFIED", cr, None)
+            t.run_pending(force=True)
+            for _ in range(3):                      # replays: status writes, a re-list
+                t.handle_event("MODIFIED", cr, cr)
+                t.seed([cr])
+                t.run_pending(force=True)
+            warn = _lines(lg, "warning")
+        _check("[differs] touched once, targets unchanged -> one WARNING for the generation, no loop",
+               (len(api.patches), len(warn), _target(api)), (1, 1, 70))
+        _check("[differs] the WARNING says what differs and why it may",
+               ("HorizontalPodAutoscaler acme/web still differs from ResourceOverride web after "
+                "re-admission (cpu 70→88)" in warn[0], "failurePolicy is Ignore" in warn[0]), (True, True))
+        _check("[differs] counted once", _n(DIFF_METRIC, kind=HPA_KIND) - before, 1.0)
+        with patch("src.webhook_hpa_readmit._log"):
+            t.handle_event("MODIFIED", _parse(_cr(85, gen=4)), cr)
+            t.run_pending(force=True)
+        _check("[differs] the next CR generation touches again, with its own marker",
+               [p["metadata"]["annotations"][READMITTED_FOR_ANNOTATION] for p in api.patches],
+               ["uid-acme-web/3", "uid-acme-web/4"])
+
+        # a replica whose cache was behind admitted the first touch with the old target
+        api = _Api(_hpa_v2(), _admission(_cr(70, gen=2)))
+        a, b = _rm_new(api), _rm_new(api)
+        with patch("src.webhook_hpa_readmit._log"):
+            a.handle_event("MODIFIED", cr, None)
+            a.run_pending(force=True)
+        api.admit = _admission(_cr(88))             # ...and has the new CR by the time it handles the event
+        b.handle_event("MODIFIED", cr, None)
+        b.run_pending(force=True)
+        b.handle_event("MODIFIED", cr, cr)
+        b.run_pending(force=True)
+        _check("[stale-admission] marker present but targets still differ -> the other replica touches "
+               "once more and the target lands (one touch per process per generation)",
+               (len(api.patches), _target(api)), (2, 88))
+
+        # ── errors never leave the worker ────────────────────────────────
+        for label, api, reason in (
+            ("404 autoscaler gone", _Api(None), "not_found"),
+            ("403 on the read", _Api(_hpa_v2(), get_error=ApiException(status=403, reason="Forbidden")),
+             "forbidden"),
+            ("403 on the PATCH", _Api(_hpa_v2(), patch_errors=[ApiException(status=403, reason="Forbidden")] * 2),
+             "forbidden"),
+            ("transport error", _Api(_hpa_v2(), get_error=ConnectionError("connection reset")), "api_error"),
+        ):
+            before = _n(ERR_METRIC, reason=reason)
+            other = _parse(_cr(88, name="other"))
+            t = _rm_new(api)
+            raised = None
+            with patch("src.webhook_hpa_readmit._log") as lg:
+                try:
+                    t.handle_event("MODIFIED", cr, None)
+                    t.handle_event("MODIFIED", other, None)
+                    done = t.run_pending(force=True)
+                    t.handle_event("MODIFIED", cr, cr)        # replay right after the failure
+                    replayed = t.run_pending(force=True)
+                except Exception as exc:  # noqa: BLE001
+                    raised, done, replayed = exc, -1, -1
+                warn = _lines(lg, "warning")
+            _check(f"[error] {label}: WARNING per CR, nothing raised, the next CR in the queue still handled, "
+                   f"counted as {reason}; an immediate replay is not retried",
+                   (raised, done, len(warn), _n(ERR_METRIC, reason=reason) - before, replayed),
+                   (None, 2, 2, 2.0, 0))
+        api = _Api(_hpa_v2(), _admission(_cr(88)), get_error=ConnectionError("connection reset"))
+        t = _rm_new(api)
+        with patch("src.webhook_hpa_readmit._log"):
+            t.handle_event("MODIFIED", cr, None)
+            t.run_pending(force=True)
+        api.get_error = None
+        with patch("src.webhook_hpa_readmit.time") as tm:
+            tm.monotonic.return_value = __import__("time").monotonic() + _rm._ERROR_RETRY_SECONDS + 1
+            t.handle_event("MODIFIED", cr, cr)
+            t.run_pending(force=True)
+        _check("[error] a transient failure is retried on a later event of the same revision "
+               f"(after {int(_rm._ERROR_RETRY_SECONDS)}s) and repairs the target",
+               (len(api.patches), _target(api)), (1, 88))
+        boom = _rm_new(_Api(_hpa_v2()))
+        boom._process = MagicMock(side_effect=RuntimeError("boom"))
+        boom.handle_event("MODIFIED", cr, None)
+        with patch("src.webhook_hpa_readmit._log"):
+            try:
+                survived = boom.run_pending(force=True)
+            except Exception:  # noqa: BLE001
+                survived = -1
+        _check("[error] an unexpected exception in one CR does not escape the pass", survived, 1)
+
+        # ── gates ────────────────────────────────────────────────────────
+        api = _Api(_hpa_v2(), _admission(_cr(88)))
+        t = _rm_new(api, dry_run=True)
+        with patch("src.webhook_hpa_readmit._log") as lg:
+            t.handle_event("MODIFIED", cr, None)
+            t.run_pending(force=True)
+            info = _lines(lg, "info")
+        _check("[dry-run] config.dryRun: no PATCH, target untouched", (api.patches, _target(api)), ([], 70))
+        _check("[dry-run] the line says what would happen", info,
+               ["[hpa-readmit] DRY RUN: would re-admit HorizontalPodAutoscaler acme/web "
+                "(ResourceOverride web: cpu 70→88)"])
+
+        api = _Api(_hpa_v2(), _admission(_cr(88)))
+        t = _rm_new(api, ns_cache=_nsc(enabled=False))
+        t.handle_event("MODIFIED", cr, None)
+        t.run_pending(force=True)
+        _check("[namespace] namespace not selected by the namespace policy: not even read",
+               (api.gets, api.patches), ([], []))
+
+        for label, obj in (
+            ("skip annotation on the autoscaler", _hpa_v2(annotations={"kube-resource-updater.skip": "true"})),
+            ("an HPA a scaler generated (ownerReferences)",
+             dict(_hpa_v2(), metadata={"name": "web", "namespace": "acme",
+                                       "ownerReferences": [{"kind": "ScaledObject", "name": "web"}]})),
+            ("an AverageValue metric", _hpa_v2(metrics=[{"type": "Resource", "resource": {
+                "name": "cpu", "target": {"type": "AverageValue", "averageValue": "500m"}}}])),
+        ):
+            api = _Api(obj, _admission(_cr(88)))
+            t = _rm_new(api)
+            t.handle_event("MODIFIED", cr, None)
+            t.run_pending(force=True)
+            _check(f"[needed] {label}: admission would not patch it, so it is not touched",
+                   (len(api.gets), api.patches), (1, []))
+        probe = _hpa_v2()
+        _check("[needed] 'needed' is the admission code's own answer (target_changes == what the handler patches)",
+               (target_changes(probe, cr.hpa), target_changes(probe, _parse(_cr(70)).hpa)),
+               ([("cpu", 70, 88)], []))
+
+        api = _Api(_hpa_v2(), _admission(_cr(88)))
+        t = _rm_new(api)
+        t.handle_event("MODIFIED", _parse(_cr(88, hpa=False)), cr)
+        t.handle_event("ADDED", cr, None)
+        t.handle_event("DELETED", cr, cr)
+        _check("[forget] a CR without spec.hpa is never queued; a deleted CR leaves the queue",
+               (t.stats(), t.run_pending(force=True), api.gets), (0, 0, []))
+
+        # ── scaler adapter objects ───────────────────────────────────────
+        so_cr = _parse(_cr(88, kind="ScaledObject"))
+        api = _Api(_scaled_obj(), _admission(_cr(88, kind="ScaledObject")))
+        t = _rm_new(api, adapter_ids=["keda"])
+        t.handle_event("MODIFIED", so_cr, None)
+        t.run_pending(force=True)
+        _check("[adapter] enabled adapter: its object is read and touched through the adapter's group/version/plural",
+               (api.gets[0], len(api.patches), api.obj["spec"]["triggers"][0]["metadata"]["value"]),
+               (("keda.sh", "v1alpha1", "acme", "scaledobjects", "web"), 1, "88"))
+        api = _Api(_scaled_obj(), _admission(_cr(88, kind="ScaledObject")))
+        t = _rm_new(api)
+        t.handle_event("MODIFIED", so_cr, None)
+        t.run_pending(force=True)
+        _check("[adapter] adapter not in config.hpaAdapters (no RBAC, no webhook rule): not read",
+               (api.gets, api.patches), ([], []))
+
+        # ── settle delay + startup sweep ─────────────────────────────────
+        api = _Api(_hpa_v2(), _admission(_cr(88)))
+        t = _rm_new(api, settle_seconds=30)
+        t.handle_event("MODIFIED", cr, None)
+        _check("[settle] an event is not processed before the settle delay (every replica's cache has the CR)",
+               (t.run_pending(), api.gets, t.stats()), (0, [], 1))
+        _check("[settle] ...and is once it is due", (t.run_pending(force=True), len(api.patches)), (1, 1))
+
+        def _fleet_doc(i):
+            d = _cr(88, name=f"app-{i}")
+            d["spec"]["hpa"]["ref"]["name"] = f"app-{i}"
+            return d
+
+        class _Fleet:
+            """Five autoscalers behind one API; app-0..2 drifted, app-3..4 in line."""
+            def __init__(self):
+                self.apis = {}
+                for i in range(5):
+                    live = 70 if i < 3 else 88
+                    self.apis[f"app-{i}"] = _Api(
+                        _hpa_v2(name=f"app-{i}", metrics=[{"type": "Resource", "resource": {
+                            "name": "cpu", "target": {"type": "Utilization", "averageUtilization": live}}}]),
+                        _admission(_fleet_doc(i)))
+                self.order = []
+
+            def get_namespaced_custom_object(self, g, v, ns, plural, name):
+                self.order.append(("get", name))
+                return self.apis[name].get_namespaced_custom_object(g, v, ns, plural, name)
+
+            def patch_namespaced_custom_object(self, g, v, ns, plural, name, body):
+                self.order.append(("patch", name))
+                return self.apis[name].patch_namespaced_custom_object(g, v, ns, plural, name, body)
+
+        fleet, sleeps = _Fleet(), []
+        t = HpaReadmitter(fleet, _nsc(), settle_seconds=30, interval_seconds=0.25, sleep=sleeps.append)
+        crs = [_parse(_fleet_doc(i)) for i in range(5)] + [_parse(_cr(88, name="plain", hpa=False))]
+        with patch("src.webhook_hpa_readmit._log") as lg:
+            t.seed(crs)
+            queued = _lines(lg, "info", "queued")
+            _check("[startup] the first list queues every CR with spec.hpa and calls no API from the watch thread",
+                   (t.stats(), fleet.order, len(queued)), (5, [], 1))
+            handled = t.run_pending()               # not forced: the sweep has no settle delay
+        _check("[startup] existing drift is repaired: the 3 drifted autoscalers touched, the 2 in line only read",
+               (handled, sorted(n for op, n in fleet.order if op == "patch"),
+                [fleet.apis[f"app-{i}"].obj["spec"]["metrics"][0]["resource"]["target"]["averageUtilization"]
+                 for i in range(5)]),
+               (5, ["app-0", "app-1", "app-2"], [88] * 5))
+        _check("[startup] rate-limited: one autoscaler at a time, a pause between two (4 pauses for 5)",
+               sleeps, [0.25] * 4)
+        t.seed(crs)
+        _check("[startup] a later re-list queues nothing that was already handled", t.stats(), 0)
+        fleet2 = _Fleet()
+        fleet2.apis = fleet.apis
+        t2 = HpaReadmitter(fleet2, _nsc(), interval_seconds=0, sleep=lambda _s: None)
+        t2.seed(crs)
+        t2.run_pending()
+        _check("[startup] a second replica sweeping the same autoscalers afterwards touches none",
+               [op for op, _n2 in fleet2.order if op == "patch"], [])
+    finally:
+        _metrics_mod._instance, _metrics_mod._component = saved
+
+    # ── wiring: flag off -> nothing; flag on -> fed by the CR cache ────────
+    off = _ws._build_triggers(_nsc(), MagicMock(), auto_rollout={"enabled": False},
+                              in_place_resize={"enabled": False}, dry_run=False,
+                              hpa_readmit={"enabled": False})
+    _check("[flag] off: no trigger, no CR cache callback at all",
+           (off.hpa_readmitter, off.event_callback, off.seed_callback), (None, None, None))
+    legacy = _ws._build_triggers(_nsc(), MagicMock(), auto_rollout={"enabled": False},
+                                 in_place_resize={"enabled": False}, dry_run=False)
+    _check("[flag] not passed at all: off", legacy.hpa_readmitter, None)
+
+    api = _Api(_hpa_v2(), _admission(_cr(88)))
+    with patch("src.webhook_server.HpaReadmitter.start"):
+        on = _ws._build_triggers(_nsc(), api, auto_rollout={"enabled": False},
+                                 in_place_resize={"enabled": False}, dry_run=False,
+                                 hpa_readmit={"enabled": True, "adapters": ["keda"]})
+    cache = ResourceOverrideCache(MagicMock(), event_callback=on.event_callback, seed_callback=on.seed_callback)
+    cache._apply_event({"type": "ADDED", "object": _cr(88)})
+    wired = on.hpa_readmitter
+    if wired is not None:
+        wired.run_pending(force=True)
+    _check("[wiring] a CR event through the real CR cache reaches the autoscaler: one PATCH, target applied",
+           (len(api.patches), _target(api)), (1, 88))
+    _check("[wiring] the enabled adapters and dry-run flag are handed over",
+           (sorted(wired._adapter_ids), wired._dry_run) if wired is not None else None, (["keda"], False))
+    import inspect
+    run_src = inspect.getsource(_ws.run)
+    _check("[wiring] run(): the trigger needs webhook.hpa.enabled AND readmitOnChange, and is stopped on shutdown",
+           ('"enabled": hpa_enabled and hpa_readmit_enabled' in run_src,
+            "triggers.hpa_readmitter.stop()" in run_src), (True, True))
+    with open(os.path.join(os.path.dirname(__file__), "..", "main.py"), encoding="utf-8") as fh:
+        main_src = fh.read()
+    _check("[wiring] main.py: WEBHOOK_HPA_READMIT_ENABLED defaults to off (the chart renders the RBAC with it)",
+           ('"WEBHOOK_HPA_READMIT_ENABLED", "false"' in main_src,
+            "hpa_readmit_enabled=hpa_readmit_enabled" in main_src,
+            "hpa_adapters=cfg.hpa_adapters" in main_src), (True, True, True))
+
+    # ── chart ─────────────────────────────────────────────────────────────
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm or chart dir missing — skipping re-admit chart render")
+        return
+    import yaml as _yaml
+    base = ("config.crWriteback.repoUrl=https://example/repo.git,config.crWriteback.path=o,"
+            "config.prometheusUrl=http://qa-prom:9090,gitlab.token=qa,webhook.enabled=true")
+
+    def _render(extra, show="templates/webhook/rbac.yaml"):
+        r = subprocess.run([helm, "template", "kru", chart_dir, "--set", base + (("," + extra) if extra else ""),
+                            "--show-only", show], capture_output=True, text=True)
+        return r.stdout if r.returncode == 0 else "__ERR__" + r.stderr
+
+    def _autoscaler_rules(text):
+        if text.startswith("__ERR__"):
+            return text
+        role = next(d for d in _yaml.safe_load_all(text) if d and d["kind"] == "ClusterRole")
+        return [(r["apiGroups"], r["resources"], r["verbs"]) for r in role["rules"]
+                if set(r["apiGroups"]) & {"autoscaling", "keda.sh"}]
+
+    def _env(text, name):
+        if text.startswith("__ERR__"):
+            return text
+        env = _yaml.safe_load(text)["spec"]["template"]["spec"]["containers"][0]["env"]
+        return next((e["value"] for e in env if e["name"] == name), None)
+
+    HPA_RULE = (["autoscaling"], ["horizontalpodautoscalers"], ["get", "patch"])
+    _check("[chart] default (webhook.hpa.enabled=false): the webhook holds no autoscaler grant",
+           _autoscaler_rules(_render("")), [])
+    _check("[chart] readmitOnChange alone (hpa off): still none, env false",
+           (_autoscaler_rules(_render("webhook.hpa.readmitOnChange=true")),
+            _env(_render("webhook.hpa.readmitOnChange=true", "templates/webhook/deployment.yaml"),
+                 "WEBHOOK_HPA_READMIT_ENABLED")), ([], "false"))
+    _check("[chart] webhook.hpa.enabled=true: get + patch on HPAs, nothing more (no list/watch/update/delete)",
+           _autoscaler_rules(_render("webhook.hpa.enabled=true")), [HPA_RULE])
+    _check("[chart] ...and the webhook is told to re-admit",
+           _env(_render("webhook.hpa.enabled=true", "templates/webhook/deployment.yaml"),
+                "WEBHOOK_HPA_READMIT_ENABLED"), "true")
+    _check("[chart] webhook.hpa.readmitOnChange=false: admission only, no grant, env false",
+           (_autoscaler_rules(_render("webhook.hpa.enabled=true,webhook.hpa.readmitOnChange=false")),
+            _env(_render("webhook.hpa.enabled=true,webhook.hpa.readmitOnChange=false",
+                         "templates/webhook/deployment.yaml"), "WEBHOOK_HPA_READMIT_ENABLED")),
+           ([], "false"))
+    _check("[chart] an enabled adapter adds get + patch on its resource",
+           _autoscaler_rules(_render("webhook.hpa.enabled=true,config.hpaAdapters={keda}")),
+           [HPA_RULE, (["keda.sh"], ["scaledobjects"], ["get", "patch"])])
+    mwc = _render("webhook.hpa.enabled=true,config.hpaAdapters={keda}",
+                  "templates/webhook/mutatingwebhookconfiguration.yaml")
+    try:
+        entry = next(w for w in _yaml.safe_load(mwc)["webhooks"] if w["name"].startswith("autoscalers."))
+        ops = [("UPDATE" in r["operations"], r["resources"]) for r in entry["rules"]]
+    except Exception as exc:  # noqa: BLE001
+        ops = f"mwc render failed ({exc})"
+    _check("[chart] the autoscaler webhook entry matches UPDATE for every resource the touch PATCHes "
+           "(otherwise a touch would never be admitted)",
+           ops, [(True, ["horizontalpodautoscalers"]), (True, ["scaledobjects"])])
+    with open(os.path.join(chart_dir, "values.yaml"), encoding="utf-8") as fh:
+        _check("[chart] readmitOnChange defaults to true",
+               _yaml.safe_load(fh)["webhook"]["hpa"], {"enabled": False, "readmitOnChange": True})
+
+
 def section_container_restart_series() -> None:
     """A restarted container must not break the safety queries or trip the annotation check.
 
@@ -24430,6 +24971,7 @@ def main() -> int:
     section_rollout_marker_union()
     section_autorollout_opt_in_visibility()
     section_rollout_skip_when_in_effect()
+    section_hpa_readmit_on_cr_change()
     section_memory_safety_and_throttle()
     section_safety_review_fixes()
     section_container_restart_series()
