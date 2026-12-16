@@ -284,6 +284,9 @@ class ContainerDecision:
                 # The scale-out floor ran for this metric (cpu, adjust): what it read and kept.
                 metrics[-1].update({"scale_out_max": mp.scale_out_max,
                                     "scale_out_floor": mp.scale_out_floor or None})
+            if getattr(mp, "peak_window", ""):
+                # The peak check ran for this metric (cpu, headroom rule): what it read.
+                metrics[-1].update({"peak": mp.peak, "peak_request": mp.peak_need or None})
         detail = {"action": outcome, "reason": getattr(journal, "reason", "") or None,
                   "autoscaler": getattr(journal, "autoscaler", "") or None, "metrics": metrics or None}
         after = None
