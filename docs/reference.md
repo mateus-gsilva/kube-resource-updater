@@ -251,7 +251,7 @@ Auto-rollout has two separate switches, and both must say yes:
 
 | Switch | What it does | Default |
 |---|---|---|
-| `webhook.autoRollout.enabled` (chart) | Turns on the **machinery**: the watcher in the webhook and the `apps/*` patch RBAC. Restarts nothing by itself. | `false` |
+| `webhook.autoRollout.enabled` (chart) | Turns on the **machinery**: the watcher in the webhook and its RBAC (`apps/*` patch, `get`/`list` on `pods`). Restarts nothing by itself. | `false` |
 | `kube-resource-updater.autoRollout: "true"` on the workload, else on its Namespace | The per-workload **opt-in**. The first layer that sets it wins (workload > Namespace). | — |
 | `webhook.autoRollout.defaultEnabled` (chart) | The opt-in when neither the workload nor its Namespace sets the annotation. An annotation `"false"` still opts out. Needs `enabled: true` (the chart fails otherwise). | `false` |
 
@@ -271,6 +271,21 @@ For workloads that are not opted in, the new resources take effect on the next n
 ```
 
 `explain` prints the same decision for one workload (`Auto-rollout: ...`, with the layer that decided it).
+
+**No restart when the values are already in effect.** A CR the webhook has never seen (every CR the first sync writes on a fresh install) has no previous version to compare with, and some of them carry exactly what the pods already run: a restart then changes nothing and only costs a rolling restart. Before scheduling a restart for an opted-in workload, the webhook lists the workload's pods (`spec.selector.matchLabels`, in the CR's namespace) and skips the restart when the CR is already in effect on all of them:
+
+- only running pods count: terminating pods (`deletionTimestamp` set) and pods in phase `Succeeded` / `Failed` are ignored;
+- every container the CR names must exist in the pod, and every `requests` / `limits` key the CR sets must equal the pod spec's value by quantity (`100m` == `0.1`, `256Mi` == `268435456`). Keys the CR does not set are ignored. A CR that spells `limits: {}` (remove the limits) needs a container without limits;
+- the pod spec is compared, never its status (`allocatedResources`, resize conditions);
+- zero running pods, a workload whose selector has no `matchLabels`, or a pod listing that fails (WARNING) count as **not** in effect: the restart is scheduled as before, so the check can only remove a restart, never lose one.
+
+The skip is logged at INFO and counted in `resource_updater_webhook_rollout_skipped_already_in_effect_total{kind}`; with `config.dryRun` the line reads `DRY RUN: would skip ...`. A restart still pending (debounce) for an earlier change of the same CR is withdrawn, since the latest values are already running; a restart other CRs contributed to stays.
+
+```
+[rollout] Deployment acme/api: ResourceOverride api already in effect on all 3 running pods, no restart
+```
+
+The check runs only on a CR change. The in-place resize fallback always restarts. It needs `get`/`list` on `pods`, which the chart grants whenever `webhook.autoRollout.enabled` is on (read-only; no write verb on pods).
 
 ### In-place resize
 
@@ -2241,7 +2256,7 @@ The webhook needs no autoscaler grants: with `webhook.hpa.enabled` the object be
 | `resourceoverrides.kube-resource-updater.io/status` | `patch` | Stamp `lastAppliedAt` |
 | `mutatingwebhookconfigurations`, `validatingwebhookconfigurations` | `get`, `patch` | In-process cert reconciler patches `clientConfig.caBundle` on the chart's own MWC/VWC objects (only with `webhook.tls.mode: self`) |
 | `deployments.apps`, `statefulsets.apps`, `daemonsets.apps` | `get`, `list`, `watch` | Auto-rollout watcher; `get` also reads rollout status for `maxConcurrent` (gated on `webhook.autoRollout.enabled`) |
-| `pods` | `get`, `list` | In-place resize: list the running pods of an opted-in workload and re-read each one before and after its resize (gated on `webhook.inPlaceResize.enabled`) |
+| `pods` | `get`, `list` | Auto-rollout: list a workload's pods to skip a restart whose CR values they already run (gated on `webhook.autoRollout.enabled`). In-place resize: list the running pods of an opted-in workload and re-read each one before and after its resize (gated on `webhook.inPlaceResize.enabled`). Rendered once when both are on |
 | `pods/resize` | `patch` | In-place resize of container requests (and limits with `webhook.inPlaceResize.limits`). No verb on `pods` itself (gated on `webhook.inPlaceResize.enabled`) |
 | `deployments.apps`, `statefulsets.apps`, `daemonsets.apps` | `get`, `list` | In-place resize: find the workloads a CR selects (granted with `watch` and `patch` instead when `webhook.autoRollout.enabled`) |
 | `deployments.apps`, `statefulsets.apps`, `daemonsets.apps` | `patch` | Stamp `restartedAt` on the workload's PodTemplate, and the `kube-resource-updater.io/rolled-for` marker on its metadata, when its CR changes (gated on `webhook.autoRollout.enabled`) |
@@ -2548,6 +2563,7 @@ your Prometheus selects on (for example `release: <stack>`); `annotations` and
 | `resource_updater_webhook_rollout_restarts_total` | counter | `kind` | Workload restarts issued by autoRollout, by workload kind. |
 | `resource_updater_webhook_rollout_deduplicated_total` | counter | `kind` | Workload restarts skipped because another webhook replica already issued them, by kind. |
 | `resource_updater_webhook_rollout_skipped_not_opted_in_total` | counter | `kind` | ResourceOverride changes that restarted nothing because the workload is not opted in to autoRollout (annotation / defaultEnabled), once per CR generation, by workload kind. |
+| `resource_updater_webhook_rollout_skipped_already_in_effect_total` | counter | `kind` | ResourceOverride changes that restarted nothing because the CR's values were already in effect on every running pod of the workload, by workload kind. |
 | `resource_updater_webhook_rollout_timeouts_total` | counter | — | autoRollout restarts given up on after rolloutTimeoutSeconds. |
 | `resource_updater_webhook_rollout_errors_total` | counter | `reason` | autoRollout failures by reason (restart_failed \| status_read_errors). |
 | `resource_updater_webhook_inplace_resize_jobs` | gauge | — | Workloads waiting for or in the middle of an in-place resize. |

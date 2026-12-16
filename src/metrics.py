@@ -131,6 +131,10 @@ CATALOG: tuple[Spec, ...] = (
        "ResourceOverride changes that restarted nothing because the workload is not opted in to "
        "autoRollout (annotation / defaultEnabled), once per CR generation, by workload kind.",
        ("kind",), known=(("Deployment",), ("StatefulSet",), ("DaemonSet",))),
+    _c(PW + "rollout_skipped_already_in_effect_total",
+       "ResourceOverride changes that restarted nothing because the CR's values were already in "
+       "effect on every running pod of the workload, by workload kind.",
+       ("kind",), known=(("Deployment",), ("StatefulSet",), ("DaemonSet",))),
     _c(PW + "rollout_timeouts_total",
        "autoRollout restarts given up on after rolloutTimeoutSeconds.", ()),
     _g(PW + "inplace_resize_jobs", "Workloads waiting for or in the middle of an in-place resize.",

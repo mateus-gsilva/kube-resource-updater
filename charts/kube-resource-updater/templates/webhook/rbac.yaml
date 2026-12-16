@@ -20,8 +20,10 @@ configuration rules below are not rendered at all: no Secret verb, no write
 access to any webhook configuration.
 
 Admission requests carry the Pod object inline; the webhook does not list
-pods for admission. Only `webhook.inPlaceResize.enabled` adds pod access:
-get/list on pods and patch on the pods/resize subresource (never on pods).
+pods for admission. `webhook.autoRollout.enabled` adds get/list on pods (to
+skip a restart whose CR values the pods already run);
+`webhook.inPlaceResize.enabled` adds the same plus patch on the pods/resize
+subresource. Never a write verb on pods itself.
 */}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -57,16 +59,22 @@ rules:
     resources: ["deployments", "statefulsets", "daemonsets"]
     verbs: ["get", "list", "watch", "patch"]
   {{- end }}
-  {{- if .Values.webhook.inPlaceResize.enabled }}
-  # In-place resize (`webhook.inPlaceResize.enabled: true`) reads the running
-  # pods of an opted-in workload (`list` by the workload's selector, `get` to
-  # re-read before each resize and to watch its PodResize* conditions) and
-  # changes their container resources through the `pods/resize` subresource
-  # only. No verb on `pods` itself: the webhook cannot change a pod's image,
-  # labels or annotations. Listing workloads uses the apps rule below.
+  {{- if or .Values.webhook.autoRollout.enabled .Values.webhook.inPlaceResize.enabled }}
+  # Read-only pod access, rendered once for either feature:
+  #  - auto-rollout lists a workload's pods (by its selector) before restarting
+  #    it, and skips the restart when they already run the CR's values;
+  #  - in-place resize lists the running pods of an opted-in workload and
+  #    re-reads each one (`get`) before its resize and to watch its PodResize*
+  #    conditions.
+  # No write verb on `pods` itself: the webhook cannot change a pod's image,
+  # labels or annotations.
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list"]
+  {{- end }}
+  {{- if .Values.webhook.inPlaceResize.enabled }}
+  # In-place resize changes container resources through the `pods/resize`
+  # subresource only. Listing workloads uses the apps rule below.
   - apiGroups: [""]
     resources: ["pods/resize"]
     verbs: ["patch"]

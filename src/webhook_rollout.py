@@ -70,6 +70,21 @@ Skips when the spec didn't actually change. The CR cache passes the
 old + new container payloads; we only fire when at least one
 `requests` / `limits` field differs. Edits that only touch labels,
 selectors or empty annotations are no-ops.
+
+Skips, too, when the CR's values are already in effect on the workload's running
+pods (with a CoreV1Api; None keeps the old behaviour). A CR seen for the first
+time has no baseline, so on a fresh install every CR the first sync writes would
+otherwise restart its workload, including those whose values the pods already run.
+In effect means: every non-terminating pod (no deletionTimestamp, phase not
+Succeeded / Failed) matched by the workload's `spec.selector.matchLabels` has
+every container the CR names, and every `requests` / `limits` key the CR sets
+equals the pod spec's value by quantity (`100m` == `0.1`); keys the CR does not
+set are ignored, and a CR that spells `limits: {}` (remove limits) needs a pod
+without limits. Pod status (allocatedResources, resize) is not read. Zero such
+pods, a workload without matchLabels, or a failed pod listing (WARNING) count as
+not in effect: the restart is scheduled as before. Logged at INFO and counted in
+`resource_updater_webhook_rollout_skipped_already_in_effect_total`. Applies to
+the CR-change path only, never to `fallback()`.
 """
 from __future__ import annotations
 
@@ -80,6 +95,7 @@ from dataclasses import dataclass, field
 from collections.abc import Callable, Iterable
 
 from kubernetes import client
+from kubernetes.utils import parse_quantity
 
 from src import log as _log_module
 from src import metrics as _metrics
@@ -166,15 +182,20 @@ class RolloutTrigger:
         rollout_timeout_seconds: int = 600,
         dry_run: bool = False,
         in_place_enabled: "Callable[[dict, dict], bool] | None" = None,
-        workload_lister: "Callable[[ResourceOverride], list[tuple[str, str, dict[str, str]]]] | None" = None,
+        workload_lister: "Callable[[ResourceOverride], list[tuple]] | None" = None,
+        core_api: "client.CoreV1Api | None" = None,
     ):
         self._apps = apps_api
+        # Lists the workload's pods to skip a restart whose CR values they already
+        # run. None = no check, every CR change restarts as before.
+        self._core = core_api
         # `(ns_annotations, workload_annotations) -> bool`: True when the
         # in-place resizer owns this workload's CR changes (it calls
         # `fallback()` when it cannot resize). None = in-place resize off,
         # every opted-in workload is restarted as before.
         self._in_place_enabled = in_place_enabled
-        # `ro -> [(kind, name, annotations)]`. With in-place resize on, the
+        # `ro -> [(kind, name, annotations[, selector])]` (selector: the workload's
+        # `spec.selector.matchLabels`, None when unknown). With in-place resize on, the
         # resizer's listing of the same CR event, so both decide on the same
         # workloads (a workload the resizer owns is never skipped here on the
         # strength of a listing the resizer did not see). None = list here.
@@ -257,7 +278,9 @@ class RolloutTrigger:
           - the namespace is not selected by the namespace policy;
           - selector matches no workload in the namespace;
           - the resolved hierarchy says auto-rollout is off for the
-            target workload.
+            target workload (INFO once per CR generation);
+          - the CR's values are already in effect on every running pod of
+            the workload (INFO, see `cr_in_effect`; needs a CoreV1Api).
 
         On DELETED: removes every pending entry whose cr_names set contains
         ro.name in ro.namespace.  A workload entry whose last contributing CR
@@ -324,7 +347,7 @@ class RolloutTrigger:
             return
 
         ns_annotations = self._ns_cache.annotations(ro.namespace)
-        for kind, name, workload_annotations in workloads:
+        for kind, name, workload_annotations, *rest in workloads:
             if self._in_place_enabled is not None and self._in_place_enabled(
                     ns_annotations, workload_annotations):
                 _log.debug(
@@ -334,6 +357,10 @@ class RolloutTrigger:
                 continue
             if not is_auto_rollout_enabled(self._helm_default, ns_annotations, workload_annotations):
                 self._report_not_opted_in(ro, kind, name)
+                continue
+            running = self._in_effect_pods(ro, kind, name, rest[0] if rest else None)
+            if running is not None:
+                self._skip_in_effect(ro, kind, name, running)
                 continue
             if self._dry_run:
                 _log.info(
@@ -371,6 +398,48 @@ class RolloutTrigger:
                   kind, namespace, name, reason)
         return True
 
+    def _in_effect_pods(self, ro: ResourceOverride, kind: str, name: str,
+                        selector: "dict[str, str] | None") -> int | None:
+        """Number of running pods of the workload, when the CR's values are already
+        in effect on every one of them; None when a restart is due (or the check is
+        off, the selector unknown, no pod runs, or listing the pods failed)."""
+        if self._core is None or not selector:
+            return None
+        try:
+            pods = self._core.list_namespaced_pod(
+                ro.namespace, label_selector=",".join(f"{k}={v}" for k, v in sorted(selector.items())))
+            return cr_in_effect(ro, getattr(pods, "items", None) or [])
+        except Exception as exc:  # noqa: BLE001 — ApiException, transport errors, odd shapes
+            _log.warning(
+                "[rollout] %s %s/%s: could not list pods to check whether ResourceOverride %s is "
+                "already in effect (%s) — restarting as usual", kind, ro.namespace, name, ro.name, exc,
+            )
+            return None
+
+    def _skip_in_effect(self, ro: ResourceOverride, kind: str, name: str, running: int) -> None:
+        """The pods already run this CR's values: no restart for this change. A
+        restart still pending for an earlier change of the same CR is withdrawn
+        (its values are superseded); one other CRs contributed to stays."""
+        _metrics.inc("resource_updater_webhook_rollout_skipped_already_in_effect_total", kind=kind)
+        if self._dry_run:
+            _log.info(
+                "[rollout] DRY RUN: would skip %s %s/%s: ResourceOverride %s already in effect on "
+                "all %d running pods, no restart", kind, ro.namespace, name, ro.name, running,
+            )
+            return
+        key = (ro.namespace, kind, name)
+        with self._lock:
+            entry = self._pending.get(key)
+            if entry is not None:
+                entry.cr_names.discard(ro.name)
+                entry.markers.pop(ro.name, None)
+                if not entry.cr_names:
+                    del self._pending[key]
+        _log.info(
+            "[rollout] %s %s/%s: ResourceOverride %s already in effect on all %d running pods, "
+            "no restart", kind, ro.namespace, name, ro.name, running,
+        )
+
     def _report_not_opted_in(self, ro: ResourceOverride, kind: str, name: str) -> None:
         """The CR changed, the machinery is on, and this workload is not opted
         in: say so once per CR generation. Without it the change is silent and
@@ -395,8 +464,8 @@ class RolloutTrigger:
 
     def _workloads_matching(
         self, ro: ResourceOverride,
-    ) -> list[tuple[str, str, dict[str, str]]]:
-        """Return (kind, name, annotations) tuples for every Deployment,
+    ) -> list[tuple[str, str, dict[str, str], "dict[str, str] | None"]]:
+        """Return (kind, name, annotations, selector) tuples for every Deployment,
         StatefulSet, or DaemonSet in the CR's namespace whose pod template
         labels include every key/value of `ro.selector_match_labels`.
 
@@ -407,7 +476,8 @@ class RolloutTrigger:
         cheap (≤ a few dozen workloads per namespace in practice).
         """
         return [(kind, item.metadata.name,
-                 dict((item.metadata.annotations if item.metadata else None) or {}))
+                 dict((item.metadata.annotations if item.metadata else None) or {}),
+                 workload_selector(item))
                 for kind, item in workload_objects_matching(self._apps, ro)]
 
     # ------------------------------------------------------------------ #
@@ -761,6 +831,73 @@ def workload_objects_matching(apps: client.AppsV1Api, ro: ResourceOverride) -> l
             if _labels_match(ro.selector_match_labels, tmpl_labels):
                 out.append((kind, item))
     return out
+
+
+def workload_selector(obj) -> "dict[str, str] | None":
+    """The workload's `spec.selector.matchLabels`, or None when it has none (a
+    selector made of matchExpressions only, or an object of another shape): the
+    pods cannot be listed by it, so the in-effect check does not run."""
+    sel = getattr(getattr(getattr(obj, "spec", None), "selector", None), "match_labels", None)
+    if not isinstance(sel, dict) or not sel:
+        return None
+    if not all(isinstance(k, str) and isinstance(v, str) for k, v in sel.items()):
+        return None
+    return dict(sel)
+
+
+def _as_dict(obj) -> dict:
+    if isinstance(obj, dict):
+        return obj
+    return client.ApiClient().sanitize_for_serialization(obj)
+
+
+def _same_quantity(want, have) -> bool:
+    """Two resource quantities by value (`100m` == `0.1`, `1Gi` == `1024Mi`); the
+    raw strings when either does not parse. A missing value never matches."""
+    if want is None or have is None:
+        return False
+    try:
+        return parse_quantity(str(want)) == parse_quantity(str(have))
+    except (ValueError, ArithmeticError):
+        return str(want) == str(have)
+
+
+def _in_effect_on_pod(ro: ResourceOverride, pod: dict) -> bool:
+    """True when every container the CR names runs, in this pod's spec, every
+    `requests` / `limits` value the CR sets (keys the CR does not set are ignored;
+    `limits: {}` spelled out needs a container without limits)."""
+    containers = {c.get("name"): c for c in ((pod.get("spec") or {}).get("containers") or [])}
+    for co in ro.containers:
+        c = containers.get(co.name)
+        if c is None:
+            return False
+        res = c.get("resources") or {}
+        for field_name, want in (("requests", co.requests), ("limits", co.limits)):
+            have = res.get(field_name) or {}
+            if any(not _same_quantity(v, have.get(k)) for k, v in (want or {}).items()):
+                return False
+        if co.limits_set and not co.limits and res.get("limits"):
+            return False
+    return True
+
+
+def cr_in_effect(ro: ResourceOverride, pods: Iterable) -> int | None:
+    """Number of running pods when the CR is in effect on all of them, else None.
+
+    Running = not terminating (no deletionTimestamp) and phase not Succeeded /
+    Failed. Zero running pods is None: nothing proves the values are in effect,
+    so the restart is scheduled as it was before this check existed."""
+    running = 0
+    for p in pods:
+        pd = _as_dict(p)
+        if (pd.get("metadata") or {}).get("deletionTimestamp"):
+            continue
+        if (pd.get("status") or {}).get("phase") in ("Succeeded", "Failed"):
+            continue
+        if not _in_effect_on_pod(ro, pd):
+            return None
+        running += 1
+    return running or None
 
 
 def _labels_match(selector: dict[str, str], labels: dict[str, str]) -> bool:
