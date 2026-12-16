@@ -1106,7 +1106,8 @@ webhook:
   ## Two separate switches:
   ##
   ##   1. `enabled` turns on the MACHINERY only: the watcher in the webhook
-  ##      and the apps/* patch RBAC it needs. On its own it restarts nothing.
+  ##      and the RBAC it needs (apps/* patch, get/list on pods). On its own
+  ##      it restarts nothing.
   ##   2. Whether a given workload is restarted is decided per workload by
   ##      the annotation (first layer that sets it wins):
   ##
@@ -1125,11 +1126,17 @@ webhook:
   ## `defaultEnabled: true` to opt in release-wide; an annotation "false" on
   ## a Namespace or workload still opts it out.
   ##
+  ## A CR change whose values every running pod of the workload already
+  ## carries (requests / limits the CR sets, compared by quantity) restarts
+  ## nothing: one INFO line (`[rollout] ... already in effect on all N
+  ## running pods, no restart`), counted in
+  ## resource_updater_webhook_rollout_skipped_already_in_effect_total.
+  ##
   ## Debounce coalesces rapid CR updates targeting the same workload —
   ## a multi-CR MR merge results in one rolling restart per affected
   ## workload, not one per CR.
   autoRollout:
-    ## @param webhook.autoRollout.enabled Turn on the auto-rollout machinery (watcher + apps/* patch RBAC). Restarts nothing by itself: each workload must be opted in by the `kube-resource-updater.autoRollout` annotation (workload > Namespace) or by `defaultEnabled`.
+    ## @param webhook.autoRollout.enabled Turn on the auto-rollout machinery (watcher + apps/* patch RBAC + get/list on pods). Restarts nothing by itself: each workload must be opted in by the `kube-resource-updater.autoRollout` annotation (workload > Namespace) or by `defaultEnabled`.
     enabled: false
     ## @param webhook.autoRollout.defaultEnabled Release-wide default of the opt-in when neither the workload nor its Namespace sets the `kube-resource-updater.autoRollout` annotation. Needs `enabled: true`. An annotation `"false"` still opts a Namespace / workload out.
     defaultEnabled: false

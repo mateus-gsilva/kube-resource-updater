@@ -532,6 +532,8 @@ def _build_triggers(ns_cache, custom_objects_api, *, auto_rollout: dict,
             dry_run=dry_run,
             in_place_enabled=resizer.enabled_for if resizer is not None else None,
             workload_lister=resizer.workloads_for if resizer is not None else None,
+            # Skip a restart whose CR values the workload's pods already run.
+            core_api=client.CoreV1Api(),
         )
         rollout.start()
         event_cb, seed_cb = rollout.handle_event, rollout.seed

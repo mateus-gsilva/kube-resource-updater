@@ -125,7 +125,8 @@ from src import metrics as _metrics
 from src.overrides import is_in_place_resize_enabled, is_workload_skipped
 from src.webhook_cache import CRD_GROUP, CRD_PLURAL, CRD_VERSION, NamespaceCache, ResourceOverride
 from src.webhook_patch import build_patches
-from src.webhook_rollout import _cr_marker, _resources_signature, workload_objects_matching
+from src.webhook_rollout import (_cr_marker, _resources_signature, workload_objects_matching,
+                                 workload_selector)
 
 _log = _log_module.get(__name__)
 
@@ -622,8 +623,9 @@ class InPlaceResizer:
     def _identity(ro: ResourceOverride) -> tuple:
         return (ro.namespace, ro.name, ro.uid, ro.generation, _resources_signature(ro))
 
-    def workloads_for(self, ro: ResourceOverride) -> list[tuple[str, str, dict[str, str]]]:
-        """`(kind, name, annotations)` of the workloads this CR selects: the listing
+    def workloads_for(self, ro: ResourceOverride) -> list[tuple[str, str, dict[str, str], dict | None]]:
+        """`(kind, name, annotations, selector)` of the workloads this CR selects
+        (selector: `spec.selector.matchLabels`, None when absent): the listing
         `handle_event` made for the same event when there is one (so the resizer and
         the rollout trigger decide on the same workloads, and a failed listing
         fails both), else a fresh one."""
@@ -635,7 +637,8 @@ class InPlaceResizer:
             raise listing[1]
         else:
             found = listing[1]
-        return [(kind, obj.metadata.name, dict((obj.metadata.annotations if obj.metadata else None) or {}))
+        return [(kind, obj.metadata.name, dict((obj.metadata.annotations if obj.metadata else None) or {}),
+                 workload_selector(obj))
                 for kind, obj in found]
 
     def handle_event(self, event_type: str, ro: ResourceOverride,

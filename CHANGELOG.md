@@ -4,6 +4,28 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- autoRollout restarted workloads whose pods already ran the CR's values. A CR the webhook sees
+  for the first time has no previous version to compare with, so on a fresh install every CR the
+  first sync wrote restarted its workload, including those whose CR requests equalled the pod
+  template's: a rolling restart that changed nothing. Before scheduling a restart the webhook now
+  lists the workload's pods (`spec.selector.matchLabels`) and skips it when every running pod
+  (not terminating, phase not `Succeeded` / `Failed`) has every container the CR names with every
+  `requests` / `limits` value the CR sets, compared by quantity (`100m` == `0.1`). Keys the CR
+  does not set are ignored; pod status is not read. Zero running pods, a selector without
+  `matchLabels`, or a failed pod listing (WARNING) restart as before. A restart still pending for
+  an earlier change of the same CR is withdrawn. The in-place resize fallback is not affected.
+  Logged at INFO (`[rollout] ... already in effect on all N running pods, no restart`;
+  `DRY RUN: would skip ...` in dry run) and counted in the new
+  `resource_updater_webhook_rollout_skipped_already_in_effect_total{kind}`. The chart now grants
+  the webhook `get`/`list` on `pods` whenever `webhook.autoRollout.enabled` is on (before, only
+  with `webhook.inPlaceResize.enabled`).
+
+---
+
 ## 0.5.2 — HPA scale-out floor (2026-12-16)
 
 ### Fixed

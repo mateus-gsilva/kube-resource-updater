@@ -158,6 +158,7 @@ Run:
 #   section_owner_identity_hardening               owner identity — unknown, renamed, adopted; label-only stamping
 #   section_rollout_marker_union                   autoRollout — marker is a per-CR generation map
 #   section_autorollout_opt_in_visibility          autoRollout — defaultEnabled, not-opted-in log once per generation + metric
+#   section_rollout_skip_when_in_effect            autoRollout — no restart when the CR is already in effect on the running pods
 #   section_memory_safety_and_throttle             0.4.0 memory safety (peak window, near-miss, floor decay) + throttle-aware CPU
 #   section_safety_review_fixes                    0.4.0 review fixes: keys, throttle cap, near-miss, decay, reset, cost
 #   section_log_noise_and_oom_from                 Held-usage log level + OOM bump 'from' is the running limit
@@ -22880,6 +22881,310 @@ def section_autorollout_opt_in_visibility() -> None:
            (True, True))
 
 
+def section_rollout_skip_when_in_effect() -> None:
+    """A CR change whose values the workload's running pods already carry restarts
+    nothing. Seen on a fresh install: the first sync wrote 37 CRs, none had a
+    baseline, and every matched workload was restarted, six of them onto exactly
+    the requests they already ran."""
+    _section("autoRollout — skip the restart when the CR is already in effect on the running pods")
+
+    import shutil
+    import subprocess
+    from types import SimpleNamespace as _NS
+    from kubernetes import client as _k8s
+    from kubernetes.client.rest import ApiException
+    from src import metrics as _metrics_mod
+    from src.webhook_cache import ContainerOverride, ResourceOverride
+    from src.webhook_rollout import RolloutTrigger, cr_in_effect, workload_selector
+
+    METRIC = "resource_updater_webhook_rollout_skipped_already_in_effect_total"
+    SEL = {"app": "api"}
+
+    def _wl(sel=SEL):
+        return _NS(metadata=_NS(name="api", annotations={}),
+                   spec=_NS(selector=_NS(match_labels=sel),
+                            template=_NS(metadata=_NS(labels={"app": "api", "tier": "web"}))))
+
+    def _apps(wl=None):
+        apps = MagicMock()
+        apps.list_namespaced_deployment.return_value = _NS(items=[wl or _wl()])
+        apps.list_namespaced_stateful_set.return_value = _NS(items=[])
+        apps.list_namespaced_daemon_set.return_value = _NS(items=[])
+        return apps
+
+    def _nsc():
+        n = MagicMock()
+        n.is_enabled.return_value = True
+        n.annotations.return_value = {}
+        return n
+
+    class _Core:
+        def __init__(self, pods=(), error=None):
+            self.pods, self.error, self.calls = list(pods), error, []
+
+        def list_namespaced_pod(self, ns, label_selector=""):
+            self.calls.append((ns, label_selector))
+            if self.error is not None:
+                raise self.error
+            return _NS(items=list(self.pods))
+
+    def _pod(name, req, lim=None, *, container="api", phase="Running", deleting=False):
+        res = {"requests": dict(req)}
+        if lim is not None:
+            res["limits"] = dict(lim)
+        meta = {"name": name, "namespace": "acme", "labels": dict(SEL)}
+        if deleting:
+            meta["deletionTimestamp"] = "2026-12-16T10:00:00Z"
+        return {"metadata": meta, "status": {"phase": phase},
+                "spec": {"containers": [{"name": container, "resources": res}]}}
+
+    def _cr(req, lim=None, *, gen=1, name="api", limits_set=None, uid="uid-acme-api"):
+        return ResourceOverride(namespace="acme", name=name, selector_match_labels=dict(SEL),
+                                containers=(ContainerOverride(
+                                    name="api", requests=dict(req), limits=dict(lim or {}),
+                                    limits_set=bool(lim) if limits_set is None else limits_set),),
+                                uid=uid, generation=gen)
+
+    def _trig(core, *, dry_run=False, apps=None, lister=None):
+        return RolloutTrigger(apps_api=apps or _apps(), ns_cache=_nsc(), helm_default_enabled=True,
+                              debounce_seconds=999, dry_run=dry_run, core_api=core,
+                              workload_lister=lister)
+
+    def _lines(lg, level, needle):
+        return [(c.args[0] % c.args[1:]) for c in getattr(lg, level).call_args_list
+                if c.args and needle in (c.args[0] % c.args[1:])]
+
+    POD_REQ = {"cpu": "100m", "memory": "256Mi"}
+    KEY = [("acme", "Deployment", "api")]
+
+    saved = _metrics_mod._instance, _metrics_mod._component
+    m = _metrics_mod.configure("webhook", strict=True)
+    try:
+        def _count():
+            return m.registry.get_sample_value(METRIC, {"kind": "Deployment"}) or 0.0
+
+        _check("[metric] counter exported at 0 before any event", _count(), 0.0)
+
+        # ── the reported bug: first sight of a CR, values already running ──
+        core = _Core([_pod("api-1", POD_REQ), _pod("api-2", {"cpu": "0.1", "memory": "268435456"})])
+        t = _trig(core)
+        with patch("src.webhook_rollout._log") as lg:
+            t.handle_event("ADDED", _cr({"cpu": "0.1", "memory": "268435456"}), None)
+            skip = _lines(lg, "info", "already in effect")
+        _check("[skip] ADDED with no baseline, values in effect (quantity-normalized) -> no restart",
+               sorted(t._pending), [])
+        _check("[skip] one INFO line, exact text", skip,
+               ["[rollout] Deployment acme/api: ResourceOverride api already in effect on all 2 "
+                "running pods, no restart"])
+        _check("[skip] counted in the skip counter", _count(), 1.0)
+        _check("[skip] pods listed in the CR's namespace by the workload's matchLabels",
+               core.calls, [("acme", "app=api")])
+
+        core = _Core([_pod("api-1", {"cpu": "1", "memory": "1Gi"})])
+        t = _trig(core)
+        t.handle_event("ADDED", _cr({"cpu": "1000m", "memory": "1024Mi"}), None)
+        _check("[skip] 1Gi == 1024Mi and 1 == 1000m", sorted(t._pending), [])
+
+        # ── not in effect -> restart as today ────────────────────────────
+        core = _Core([_pod("api-1", POD_REQ), _pod("api-2", POD_REQ), _pod("api-3", {"cpu": "200m", "memory": "256Mi"})])
+        t = _trig(core)
+        t.handle_event("ADDED", _cr(POD_REQ), None)
+        _check("[restart] one pod of three differs -> restart scheduled", sorted(t._pending), KEY)
+
+        core = _Core([_pod("api-1", POD_REQ, {"cpu": "1", "memory": "512Mi"})])
+        t = _trig(core)
+        t.handle_event("ADDED", _cr(POD_REQ, {"cpu": "500m", "memory": "512Mi"}), None)
+        _check("[restart] CR sets limits and the pod's cpu limit differs -> restart", sorted(t._pending), KEY)
+        t = _trig(_Core([_pod("api-1", POD_REQ, {"cpu": "0.5", "memory": "512Mi"})]))
+        t.handle_event("ADDED", _cr(POD_REQ, {"cpu": "500m", "memory": "512Mi"}), None)
+        _check("[skip] CR limits equal by quantity -> no restart", sorted(t._pending), [])
+        t = _trig(_Core([_pod("api-1", POD_REQ)]))
+        t.handle_event("ADDED", _cr(POD_REQ, {"memory": "512Mi"}), None)
+        _check("[restart] CR sets a limit the pod does not have -> restart", sorted(t._pending), KEY)
+
+        t = _trig(_Core([_pod("api-1", {"cpu": "100m", "memory": "256Mi", "ephemeral-storage": "1Gi"},
+                              {"cpu": "2"})]))
+        t.handle_event("ADDED", _cr(POD_REQ), None)
+        _check("[skip] keys the CR does not set (pod's extra request, unset limits) are ignored",
+               sorted(t._pending), [])
+
+        t = _trig(_Core([_pod("api-1", POD_REQ, {"cpu": "1"})]))
+        t.handle_event("ADDED", _cr(POD_REQ, {}, limits_set=True), None)
+        _check("[restart] CR spells limits: {} (remove) and the pod has limits -> restart",
+               sorted(t._pending), KEY)
+        t = _trig(_Core([_pod("api-1", POD_REQ)]))
+        t.handle_event("ADDED", _cr(POD_REQ, {}, limits_set=True), None)
+        _check("[skip] CR spells limits: {} and the pod has none -> no restart", sorted(t._pending), [])
+
+        t = _trig(_Core([_pod("api-1", POD_REQ, container="sidecar")]))
+        t.handle_event("ADDED", _cr(POD_REQ), None)
+        _check("[restart] pod lacks the CR's container -> restart", sorted(t._pending), KEY)
+
+        # ── which pods count ─────────────────────────────────────────────
+        old = {"cpu": "300m", "memory": "512Mi"}
+        core = _Core([_pod("api-old-1", old, deleting=True), _pod("api-job-1", old, phase="Succeeded"),
+                      _pod("api-bad-1", old, phase="Failed"), _pod("api-1", POD_REQ, phase="Pending")])
+        t = _trig(core)
+        with patch("src.webhook_rollout._log") as lg:
+            t.handle_event("ADDED", _cr(POD_REQ), None)
+            skip = _lines(lg, "info", "already in effect")
+        _check("[pods] terminating / Succeeded / Failed pods ignored, the Pending one counts -> skip",
+               (sorted(t._pending), skip),
+               ([], ["[rollout] Deployment acme/api: ResourceOverride api already in effect on all 1 "
+                     "running pods, no restart"]))
+        t = _trig(_Core([_pod("api-old-1", POD_REQ, deleting=True)]))
+        t.handle_event("ADDED", _cr(POD_REQ), None)
+        _check("[pods] zero running pods -> not in effect, restart scheduled as before",
+               sorted(t._pending), KEY)
+        t = _trig(_Core([]))
+        t.handle_event("ADDED", _cr(POD_REQ), None)
+        _check("[pods] no pod at all -> restart scheduled as before", sorted(t._pending), KEY)
+
+        # status is not read: a pending resize with other allocated values does not matter
+        p = _pod("api-1", POD_REQ)
+        p["status"]["containerStatuses"] = [{"name": "api", "allocatedResources": {"cpu": "300m"},
+                                             "resources": {"requests": {"cpu": "300m"}}}]
+        p["status"]["resize"] = "InProgress"
+        t = _trig(_Core([p]))
+        t.handle_event("ADDED", _cr(POD_REQ), None)
+        _check("[pods] status (allocatedResources / resize) ignored, the spec decides", sorted(t._pending), [])
+
+        # a real V1Pod object (what the client returns) goes through the same comparison
+        v1 = _k8s.V1Pod(metadata=_k8s.V1ObjectMeta(name="api-1", labels=dict(SEL)),
+                        status=_k8s.V1PodStatus(phase="Running"),
+                        spec=_k8s.V1PodSpec(containers=[_k8s.V1Container(
+                            name="api", resources=_k8s.V1ResourceRequirements(requests={"cpu": "0.1"}))]))
+        _check("[pods] V1Pod objects: in effect on 1 running pod",
+               cr_in_effect(_cr({"cpu": "100m"}), [v1]), 1)
+        _check("[pods] V1Pod objects: a different value is not in effect",
+               cr_in_effect(_cr({"cpu": "200m"}), [v1]), None)
+
+        # ── fail open ────────────────────────────────────────────────────
+        t = _trig(_Core(error=ApiException(status=403, reason="Forbidden")))
+        with patch("src.webhook_rollout._log") as lg:
+            t.handle_event("ADDED", _cr(POD_REQ), None)
+            warns = _lines(lg, "warning", "could not list pods")
+        _check("[fail-open] pod listing fails -> restart scheduled as before", sorted(t._pending), KEY)
+        _check("[fail-open] ...with exactly one WARNING", len(warns), 1)
+        t = _trig(_Core(error=RuntimeError("connection reset")))
+        t.handle_event("ADDED", _cr(POD_REQ), None)
+        _check("[fail-open] a transport error does not escape handle_event either", sorted(t._pending), KEY)
+
+        core = _Core([_pod("api-1", POD_REQ)])
+        t = _trig(core, apps=_apps(_wl(sel=None)))
+        t.handle_event("ADDED", _cr(POD_REQ), None)
+        _check("[fail-open] workload without matchLabels -> no pod listing, restart as before",
+               (sorted(t._pending), core.calls), (KEY, []))
+        _check("[selector] workload_selector: dict, missing, MagicMock",
+               (workload_selector(_wl()), workload_selector(_wl(sel={})), workload_selector(MagicMock())),
+               (SEL, None, None))
+
+        # ── feature off: no CoreV1Api -> today's behaviour ───────────────
+        t = _trig(None)
+        t.handle_event("ADDED", _cr(POD_REQ), None)
+        _check("[off] core_api None -> restart scheduled even when the pods already match",
+               sorted(t._pending), KEY)
+
+        # ── MODIFIED: a changed CR whose new values the pods already run ──
+        core = _Core([_pod("api-1", POD_REQ), _pod("api-2", POD_REQ)])
+        t = _trig(core)
+        t.seed([_cr({"cpu": "200m", "memory": "256Mi"}, gen=1)])
+        t.handle_event("MODIFIED", _cr(POD_REQ, gen=2), _cr({"cpu": "200m", "memory": "256Mi"}, gen=1))
+        _check("[modified] changed CR, new values already running (pods admitted after an earlier change) -> skip",
+               sorted(t._pending), [])
+        core.pods = [_pod("api-1", POD_REQ)]
+        t.handle_event("MODIFIED", _cr({"cpu": "300m", "memory": "256Mi"}, gen=3), _cr(POD_REQ, gen=2))
+        _check("[modified] next change the pods do not run -> restart", sorted(t._pending), KEY)
+
+        # a restart still pending for an earlier change of the same CR is withdrawn
+        t.handle_event("MODIFIED", _cr(POD_REQ, gen=4), _cr({"cpu": "300m", "memory": "256Mi"}, gen=3))
+        _check("[pending] changed back to the running values inside the debounce -> pending restart withdrawn",
+               sorted(t._pending), [])
+        core.pods = [_pod("api-1", POD_REQ)]
+        t2 = _trig(core)
+        t2.handle_event("ADDED", _cr({"cpu": "1", "memory": "1Gi"}, name="api-extra", uid="uid-x"), None)
+        t2.handle_event("ADDED", _cr({"cpu": "300m", "memory": "256Mi"}), None)
+        t2.handle_event("MODIFIED", _cr(POD_REQ, gen=2), _cr({"cpu": "300m", "memory": "256Mi"}))
+        _check("[pending] a restart another CR contributed to stays, without the withdrawn CR",
+               (sorted(t2._pending), sorted(t2._pending[KEY[0]].cr_names) if t2._pending else None),
+               (KEY, ["api-extra"]))
+
+        # ── fallback() is never gated by the check ───────────────────────
+        core = _Core([_pod("api-1", POD_REQ)])
+        t = _trig(core)
+        ok = t.fallback("acme", "Deployment", "api", {}, {"api": ("uid-acme-api", 2)}, "infeasible")
+        _check("[fallback] in-place fallback still restarts, pods not listed",
+               (ok, sorted(t._pending), core.calls), (True, KEY, []))
+
+        # ── dry run ──────────────────────────────────────────────────────
+        before = _count()
+        t = _trig(_Core([_pod("api-1", POD_REQ)]), dry_run=True)
+        with patch("src.webhook_rollout._log") as lg:
+            t.handle_event("ADDED", _cr(POD_REQ), None)
+            dry = _lines(lg, "info", "DRY RUN")
+        _check("[dry-run] in effect -> 'would skip', nothing pending, counted", (dry, sorted(t._pending), _count()),
+               (["[rollout] DRY RUN: would skip Deployment acme/api: ResourceOverride api already in "
+                 "effect on all 1 running pods, no restart"], [], before + 1))
+        t = _trig(_Core([_pod("api-1", {"cpu": "300m"})]), dry_run=True)
+        with patch("src.webhook_rollout._log") as lg:
+            t.handle_event("ADDED", _cr(POD_REQ), None)
+            dry = _lines(lg, "info", "DRY RUN")
+        _check("[dry-run] not in effect -> 'would restart' as before",
+               dry, ["[rollout] DRY RUN: would restart Deployment acme/api (ResourceOverride api changed)"])
+
+        # ── lister contract: old 3-tuples still work, 4-tuples carry the selector ──
+        core = _Core([_pod("api-1", POD_REQ)])
+        t = _trig(core, lister=lambda ro: [("Deployment", "api", {})])
+        t.handle_event("ADDED", _cr(POD_REQ), None)
+        _check("[lister] (kind, name, annotations) lister: no selector -> restart as before",
+               (sorted(t._pending), core.calls), (KEY, []))
+        t = _trig(core, lister=lambda ro: [("Deployment", "api", {}, dict(SEL))])
+        t.handle_event("ADDED", _cr(POD_REQ), None)
+        _check("[lister] (kind, name, annotations, selector) lister -> checked and skipped",
+               (sorted(t._pending), core.calls), ([], [("acme", "app=api")]))
+        from src.webhook_resize import InPlaceResizer
+        rz = InPlaceResizer.__new__(InPlaceResizer)
+        import threading as _th
+        rz._lock, rz._listing, rz._apps = _th.Lock(), None, _apps()
+        _check("[lister] the in-place resizer's lister returns the workload selector",
+               rz.workloads_for(_cr(POD_REQ)), [("Deployment", "api", {}, SEL)])
+    finally:
+        _metrics_mod._instance, _metrics_mod._component = saved
+
+    # ── wiring: the webhook hands the trigger a CoreV1Api ─────────────────
+    import src.webhook_server as _ws
+    with patch("src.webhook_server.client") as kc, patch("src.webhook_server.RolloutTrigger.start"):
+        tr = _ws._build_triggers(_nsc(), MagicMock(), auto_rollout={"enabled": True},
+                                 in_place_resize={"enabled": False}, dry_run=False)
+    _check("[wiring] autoRollout on -> the trigger gets a CoreV1Api", tr.rollout._core is kc.CoreV1Api.return_value,
+           True)
+
+    # ── chart: pods get/list whenever autoRollout is on ───────────────────
+    helm = shutil.which("helm")
+    chart_dir = _chart_dir()
+    if not helm or not os.path.isdir(chart_dir):
+        print(f"  [{_SKIP}] helm or chart dir missing — skipping RBAC render")
+        return
+    base = ("config.crWriteback.repoUrl=https://example/repo.git,config.crWriteback.path=o,"
+            "config.prometheusUrl=http://qa-prom:9090,gitlab.token=qa,webhook.enabled=true,")
+
+    def _render(extra):
+        r = subprocess.run([helm, "template", "kru", chart_dir, "--set", base + extra, "--kube-version", "1.35.0",
+                            "--show-only", "templates/webhook/rbac.yaml"], capture_output=True, text=True)
+        return r.stdout if r.returncode == 0 else "__ERR__" + r.stderr
+
+    pods_rule = 'resources: ["pods"]\n    verbs: ["get", "list"]'
+    off = _render("webhook.autoRollout.enabled=false,webhook.inPlaceResize.enabled=false")
+    ar = _render("webhook.autoRollout.enabled=true,webhook.inPlaceResize.enabled=false")
+    both = _render("webhook.autoRollout.enabled=true,webhook.inPlaceResize.enabled=true")
+    _check("[chart] both off: no pods rule", 'resources: ["pods"]' in off, False)
+    _check("[chart] autoRollout on: pods get/list, no pods/resize, no write verb on pods",
+           (pods_rule in ar, "pods/resize" in ar, ar.count('resources: ["pods"]')), (True, False, 1))
+    _check("[chart] autoRollout + inPlaceResize: the pods rule is rendered once, pods/resize kept",
+           (both.count('resources: ["pods"]'), 'resources: ["pods/resize"]\n    verbs: ["patch"]' in both),
+           (1, True))
+
+
 def section_container_restart_series() -> None:
     """A restarted container must not break the safety queries or trip the annotation check.
 
@@ -24124,6 +24429,7 @@ def main() -> int:
     section_owner_identity_hardening()
     section_rollout_marker_union()
     section_autorollout_opt_in_visibility()
+    section_rollout_skip_when_in_effect()
     section_memory_safety_and_throttle()
     section_safety_review_fixes()
     section_container_restart_series()
