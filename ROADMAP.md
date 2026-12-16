@@ -17,6 +17,10 @@ None open.
 | | Item |
 |---|---|
 | 🟢 | **GitHub assignees.** The `GitHubProvider` accepts `mr.assignees` but does not yet apply them (needs a PATCH to the Issues API); reviewer requests work. GitLab applies assignees, reviewers, and labels. TODO in `src/git_provider.py`. |
+| 🟡 | **In-place resize: fallback for a `Deferred` resize** — the kubelet keeps retrying a resize it defers (not enough room on the node now) and the resizer waits indefinitely. An OOM or near-miss memory bump deferred on a full node therefore never reaches the container, which keeps getting killed at the old limit. A deferral older than a timeout (e.g. 5 minutes; immediate for an OOM / near-miss increase) should fall back to the autoRollout restart, so the pod is rescheduled where it fits. A decrease frees room another pod can take, which makes the next increase on that node more likely to be deferred. |
+| 🟢 | **In-place resize: fallback on a kubelet `Error`** — `PodResizeInProgress` with reason `Error` (e.g. a memory limit lowered below current usage) is logged as a WARNING and nothing else; it should fall back to the restart like `Infeasible`. |
+| 🟢 | **In-place resize: fallback for a stalled resize** — after `observeTimeoutSeconds` the resizer stops watching a resize still in progress and never acts. A resize in progress for longer than a second, longer timeout (e.g. 1 hour) should fall back to the restart. |
+| 🟡 | **In-place resize: increases only** — an option (e.g. `webhook.inPlaceResize.decreases: false`) to resize in place only when a request or limit increases, and leave decreases to the next restart: a decrease frees node room another pod can take, turning the next increase into a deferral. |
 | 🔴 | **Integration test suite.** The offline QA suite (~3,550 asserts) is comprehensive at the unit/render layer, but cluster-based integration tests (real apiserver + webhook + kubelet sequencing, failure injection, scale, upgrade path) are not yet automated. |
 
 ## Planned features
