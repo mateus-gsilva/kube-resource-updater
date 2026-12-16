@@ -1047,20 +1047,6 @@ def _hpa_query_load(cfg, rec, container: str, resource: str) -> int | None:
         return None
 
 
-def _hpa_query_peak(cfg, rec, container: str, window: str) -> int | None:
-    """Cpu peak of one container over `window` as an HPA sees it (the highest average across
-    the workload's pods), for the idle-HPA headroom check. None when it cannot be read; the
-    check then covers the usage percentile alone."""
-    if not cfg.prometheus_url:
-        return None
-    from src.prometheus import query_workload_peak
-    try:
-        return query_workload_peak(cfg.prometheus_url, rec.namespace, container, rec.target_name,
-                                   window, kind=getattr(rec, "target_kind", None))
-    except Exception:
-        return None
-
-
 def _hpa_query_scale_out(cfg, autoscaler, window: str) -> int | None:
     """The most replicas the autoscaler ran over `window`, for the scale-out floor. None when
     it cannot be read; the floor then holds the cpu request at its current value."""
@@ -1369,18 +1355,6 @@ def _apply_hpa(
             if name in skipped_usage or resource != "cpu":
                 return None
             return _hpa_query_load(cfg, rec, name, resource)
-    peak_fn = None
-    if rc.hpa_mode == _hpa.ADJUST and rc.hpa_headroom_load_signal and rc.hpa_scale_out_floor_window:
-        peak_memo: dict = {}
-
-        def peak_fn(name: str, resource: str) -> int | None:
-            # Read once per container per sync (the Prometheus helper caches too); cpu only,
-            # over the scale-out floor window (see hpa.plan_autoscaler).
-            if resource != "cpu":
-                return None
-            if name not in peak_memo:
-                peak_memo[name] = _hpa_query_peak(cfg, rec, name, rc.hpa_scale_out_floor_window)
-            return peak_memo[name]
     scale_out_fn = None
     if rc.hpa_mode == _hpa.ADJUST and rc.hpa_scale_out_floor_window:
         scale_out_memo: dict = {}
@@ -1396,7 +1370,7 @@ def _apply_hpa(
             return scale_out_memo[k]
     plan = _hpa.plan_autoscaler(a, states, rc, cr_hpa=live_hpa,
                                 anchors=stored, oom_memory_up=oom_memory_up, load_fn=load_fn,
-                                scale_out_fn=scale_out_fn, peak_fn=peak_fn)
+                                scale_out_fn=scale_out_fn)
     jl.autoscaler = f"{a.kind}/{a.name}"
     jl.anchor_in = dict(stored or {})
     new_payload = payload if derive_only else _hpa_apply_moves(

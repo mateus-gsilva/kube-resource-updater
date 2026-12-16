@@ -417,16 +417,13 @@ class ContainerState:
     keep, no data) is None. `usage`: observed usage (the request-window
     percentile, margin NOT applied), None when unknown. `load`: the workload-level
     load of the container (the request-window percentile of its usage SUMMED across
-    the workload's pods), None / absent when unknown or not read yet. `peak`: the cpu peak
-    of the container as an HPA sees it (the highest average across the workload's pods over
-    the scale-out floor window), None / absent when unknown or not read yet.
+    the workload's pods), None / absent when unknown or not read yet.
     """
     name: str
     baseline: dict = field(default_factory=dict)
     new: dict = field(default_factory=dict)
     usage: dict = field(default_factory=dict)
     load: dict = field(default_factory=dict)
-    peak: dict = field(default_factory=dict)
     # What to hold a request at when it must not move: the live CR value, else
     # the pod template's. Absent = the baseline.
     held: dict = field(default_factory=dict)
@@ -471,13 +468,6 @@ class MetricPlan:
     planned_request: int = 0   # the pipeline's pod-level request, before the headroom raise
     headroom_need: int = 0     # pod-level request the headroom needs (0 = no raise needed)
     headroom_target: int = 0   # what the plan raised toward (need, limited by the anchor)
-    # Peak check (cpu, headroom rule): the highest average across the workload's pods over
-    # `peak_window` (None = not read or unreadable), the pod-level request that keeps the scale
-    # point at or above it, and whether that request, not the percentile headroom, is the need.
-    peak: int | None = None
-    peak_window: str = ""
-    peak_need: int = 0
-    peak_binding: bool = False
     # What bounded the raised request after the plan (set by the caller): "growOnly",
     # "shrinkOnly", "maxChangePercent", "hpaRequestDeadbandPercent".
     bound_reasons: tuple = ()
@@ -647,17 +637,9 @@ def headroom_request(usage: int, headroom: float, bound: int) -> int:
     return -(-int(usage * (1 + headroom) * 100) // bound)
 
 
-def peak_request(peak: int, bound: int) -> int:
-    """The smallest pod-level request whose scale point at `bound`% is not below `peak`. No
-    margin is added: the HPA's own tolerance is the margin."""
-    return -(-peak * 100 // bound)
-
-
 def _decide_request(mode, sp, t0, p0, p1, usage, saturated, tmin, tmax, headroom,
-                    oom_memory_up, peak=None) -> tuple[int, str]:
-    """The pod-level request to use, and what (if anything) moved it. `peak` (the highest
-    average across the workload's pods, None when not checked) joins the idle-HPA rule: the
-    scale point may not drop below it either."""
+                    oom_memory_up) -> tuple[int, str]:
+    """The pod-level request to use, and what (if anything) moved it."""
     lo, hi = min(tmin, t0), max(tmax, t0)
     if mode in (PRESERVE, PRESERVE_UNLESS):
         if mode == PRESERVE_UNLESS and saturated and p1 > p0:
@@ -678,8 +660,6 @@ def _decide_request(mode, sp, t0, p0, p1, usage, saturated, tmin, tmax, headroom
             if usage is None:
                 return p1, "usage-unknown"
             min_req = headroom_request(usage, headroom, bound)
-            if peak is not None:
-                min_req = max(min_req, peak_request(peak, bound))
             if p1 < min_req:
                 # The raise may go above the current request, but never past the request that
                 # restores the anchored scale point at the bound (`ceil(sp / bound)`): beyond
@@ -745,22 +725,6 @@ def _scope_load(containers: list[ContainerState], scope, resource: str, load_fn)
     return total
 
 
-def _scope_peak(containers: list[ContainerState], scope, resource: str, peak_fn) -> int | None:
-    """Peak summed over the containers the metric is computed over (each read through
-    `peak_fn(name, resource)` when not known yet), None when any is unknown."""
-    by_name = {c.name: c for c in containers}
-    total = 0
-    for name in scope:
-        c = by_name[name]
-        if c.peak.get(resource) is None and peak_fn is not None and resource not in c.peak:
-            c.peak[resource] = peak_fn(name, resource)
-        v = c.peak.get(resource)
-        if v is None:
-            return None
-        total += v
-    return total
-
-
 def _scope_sums(containers: list[ContainerState], cur: dict, metric: HpaMetric):
     """`(managed names, fixed baseline sum, baseline sum, usage sum | None)`
     for the containers the metric is computed over, or `(None, reason)`."""
@@ -797,7 +761,6 @@ def plan_autoscaler(
     oom_memory_up: bool = False,
     load_fn=None,
     scale_out_fn=None,
-    peak_fn=None,
 ) -> HpaPlan:
     """Decide the new targets (and, in the `preserve` modes, clamped requests).
 
@@ -822,15 +785,6 @@ def plan_autoscaler(
     of the usage does not show, and every extra pod idles at its own baseline, so a lower
     request feeds the scale-out. The floor never raises past that anchored request. When
     the maximum cannot be read the request is not lowered below the current one this sync.
-
-    `peak_fn(container, resource)` reads a container's cpu peak (see `ContainerState.peak`)
-    over `hpa_scale_out_floor_window`; passed only in `adjust` with the load signal and that
-    window on. When the idle-HPA headroom rule applies to a cpu metric, the request is also
-    kept at or above `ceil(peak x 100 / bound)`: a percentile of the usage hides short bursts,
-    and a scale point below a burst the pods really averaged makes the autoscaler scale out
-    on the next one. It is read only when that rule applies, the usage is known and no
-    container of the scope is held this sync; when it cannot be read only the percentile
-    headroom is checked.
 
     Targets are derived from an **anchor** per metric (`anchors`, parsed from
     the CR's annotation): the scale point `request x source target` taken the
@@ -975,32 +929,14 @@ def plan_autoscaler(
                     f"INFO {r}: the workload load (usage summed across pods) could not be read — "
                     f"the scale-point headroom is checked against the per-pod usage instead")
         hr_usage = usage
-        peak, peak_window, peak_need, peak_binding = None, "", 0, False
-        if r == "cpu" and peak_fn is not None and usage is not None:
-            bnd = headroom_bound(rc.hpa_mode, sp, t0, p1, rc.hpa_target_min, rc.hpa_target_max)
-            by_scope = {c.name: c for c in containers}
-            if bnd is not None and not any(by_scope[n].usage_skipped for n in scope):
-                # The usage is a percentile, which hides short bursts: the scale point may not
-                # drop below the highest average the pods really had either, or the first cut
-                # itself makes the autoscaler scale out on the next burst.
-                peak_window = rc.hpa_scale_out_floor_window
-                peak = _scope_peak(containers, scope, r, peak_fn)
-                if peak is None:
-                    plan.notes.append(
-                        f"INFO {r}: the peak of the workload's pods over the last {peak_window} "
-                        f"could not be read — only the percentile headroom was checked")
-                else:
-                    peak_need = peak_request(peak, bnd)
         new_p1, action = _decide_request(
             rc.hpa_mode, sp, t0, p0, p1, usage, a.saturated, rc.hpa_target_min,
-            rc.hpa_target_max, rc.hpa_scale_point_headroom, exempt, peak)
+            rc.hpa_target_max, rc.hpa_scale_point_headroom, exempt)
         planned = p1
         need = hr_target = 0
         if action == "raised-for-headroom":
             bnd = headroom_bound(rc.hpa_mode, sp, t0, p1, rc.hpa_target_min, rc.hpa_target_max)
             need = headroom_request(hr_usage, rc.hpa_scale_point_headroom, bnd)
-            peak_binding = peak_need > need
-            need = max(need, peak_need)
             hr_target = new_p1
         if action == "usage-unknown":
             # The headroom cannot be checked: hold the resource rather than
@@ -1084,8 +1020,7 @@ def plan_autoscaler(
             headroom_target=hr_target, scale_out_max=so_max,
             scale_out_min=(a.min_replicas or 1) if so_on else 0,
             scale_out_window=rc.hpa_scale_out_floor_window if so_on else "",
-            scale_out_floor=so_floor, peak=peak, peak_window=peak_window, peak_need=peak_need,
-            peak_binding=peak_binding))
+            scale_out_floor=so_floor))
         plan.anchors[mkey] = {"sp": sp, "src": src, "set": target, "names": list(scope),
                               "fixed": unsized}
         _describe(plan.metrics[-1], rc)
@@ -1158,9 +1093,7 @@ def _describe(mp: MetricPlan, rc) -> None:
                f"target set to the nearest bound {mp.new_target}%, scale point moves")
         if mp.usage is not None:
             why += (f"; usage {_fmt_qty(mp.resource, mp.usage)} ({_signal_text(mp)}) + "
-                    f"{round(rc.hpa_scale_point_headroom * 100)}% headroom"
-                    + (f" and the {mp.peak_window} peak {_fmt_qty(mp.resource, mp.peak)}"
-                       if mp.peak is not None else "") + " checked")
+                    f"{round(rc.hpa_scale_point_headroom * 100)}% headroom checked")
         else:
             why += "; usage unknown, headroom not checked"
     else:
@@ -1196,18 +1129,7 @@ def _headroom_text(mp: MetricPlan, rc) -> str:
     final, planned = mp.new_request, mp.planned_request or mp.new_request
     usage = (f"{q(mp.usage)} ({_signal_text(mp)})" if mp.usage is not None else "observed usage")
     need = mp.headroom_need or final
-    if mp.peak_binding:
-        # The peak, not the percentile headroom, set the need.
-        peak = (f"; the workload's pods averaged up to {q(mp.peak)} in the last {mp.peak_window}, "
-                f"more than the {pct}% headroom above usage {usage} covers — ")
-        goal = f"the {q(need)} that keeps the scale point at or above that peak"
-    else:
-        peak = "; "
-        goal = f"the {q(need)} that keeps the scale point {pct}% above usage {usage}"
     if final >= need:
-        if mp.peak_binding:
-            return (peak + f"request raised {q(planned)} -> {q(final)} so the scale point is not "
-                           f"below that peak")
         return (f"; request raised {q(planned)} -> {q(final)} so the scale point stays {pct}% "
                 f"above usage {usage}")
     if final == mp.old_request:
@@ -1227,7 +1149,8 @@ def _headroom_text(mp: MetricPlan, rc) -> str:
     else:
         reason = ("limited to the request that restores the anchored scale point; a larger "
                   "request would only lower the target")
-    return f"{peak}request {moved}, short of {goal} ({reason})"
+    return (f"; request {moved}, short of the {q(need)} that keeps the scale point {pct}% above "
+            f"usage {usage} ({reason})")
 
 
 def _scale_out_text(mp: MetricPlan) -> str:

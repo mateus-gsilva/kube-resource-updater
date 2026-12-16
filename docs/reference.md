@@ -1334,7 +1334,7 @@ Every key in `config:` of [`values.yaml`](../charts/kube-resource-updater/values
 | `kube-resource-updater.hpaSkipScaledResources` | bool | `"true"` = never rightsize the resources an autoscaler scales on |
 | `kube-resource-updater.hpaScalePointHeadroom` | float | Fraction above observed usage the scale point must keep when the needed target is out of bounds. Default `"0.2"` |
 | `kube-resource-updater.hpaHeadroomLoadSignal` | bool | `"false"` = check the cpu headroom against the per-pod usage alone instead of the workload load at minReplicas (memory always uses the per-pod usage). Default `"true"` |
-| `kube-resource-updater.hpaScaleOutFloorWindow` | duration | Window of the [scale-out floor](#scale-out-floor): an HPA that ran above `minReplicas` in it keeps the cpu request at the anchored one. Also the window of the cpu [burst peak](#burst-peak) the headroom rule checks. `"0"` / `"off"` = both off. Default `"7d"` |
+| `kube-resource-updater.hpaScaleOutFloorWindow` | duration | Window of the [scale-out floor](#scale-out-floor): an HPA that ran above `minReplicas` in it keeps the cpu request at the anchored one. `"0"` / `"off"` = off. Default `"7d"` |
 
 Unknown keys log a typo warning at sync time listing the known set. A malformed value (e.g. `oomBumpFactor: "yes"`) falls through to the next layer of the hierarchy rather than crashing.
 
@@ -1937,7 +1937,7 @@ which for a fresh anchor is `round(current_request x current_target / new_reques
 
 | `hpaMode` | Behaviour |
 |---|---|
-| `adjust` | Move the target so the scale point stays. If the needed target is **out of bounds**: set it to the nearest bound and accept the lower scale point **only while `request x bounded_target >= observed usage x (1 + hpaScalePointHeadroom)`** (usage: see [Headroom signal](#headroom-signal); margin not applied) **and, for cpu, `request x bounded_target >=` the [burst peak](#burst-peak)**; otherwise raise the request just enough, which may go above the current request, up to the request that restores the anchored scale point at the bound (beyond it the target would leave the bound and the scale point stay the anchored one) and within `maxChangePercent`. A workload idling at 1-4% of a 90% HPA therefore keeps its 90% target untouched and gets a request just large enough for the headroom. Unknown usage (of any container the metric is computed over): the resource is **held**, not accepted unchecked. |
+| `adjust` | Move the target so the scale point stays. If the needed target is **out of bounds**: set it to the nearest bound and accept the lower scale point **only while `request x bounded_target >= observed usage x (1 + hpaScalePointHeadroom)`** (usage: see [Headroom signal](#headroom-signal); margin not applied); otherwise raise the request just enough, which may go above the current request, up to the request that restores the anchored scale point at the bound (beyond it the target would leave the bound and the scale point stay the anchored one) and within `maxChangePercent`. A workload idling at 1-4% of a 90% HPA therefore keeps its 90% target untouched and gets a request just large enough for the headroom. Unknown usage (of any container the metric is computed over): the resource is **held**, not accepted unchecked. |
 | `preserve` | Never move the scale point: clamp the request so the needed target stays in bounds. The cost: with a 90% target and a `hpaTargetMax` of 90, a request can barely drop. OOM-driven memory growth is exempt from the upward clamp. |
 | `preserveUnlessUnderProvisioned` | `preserve`, except a request **increase** is allowed when the HPA is saturated (`status.currentReplicas >= spec.maxReplicas`): the target is kept and the scale point rises. |
 | `ignore` (**default**) | Size as if no autoscaler existed; no autoscaler is read, no `spec.hpa`, no RBAC rendered. |
@@ -1969,20 +1969,6 @@ quantile_over_time(<cpuPercentile>,
 `max by(namespace, pod, container)` keeps one series per pod: cAdvisor exports the old and the new container of a restarted pod side by side for a few minutes, and summing both would count that pod twice. The query runs only when the headroom rule applies (target out of bounds and the scale point dropping), and not when a container of the scope is held this sync (cooldown, health hold): the log then says the load was not queried. When it fails or returns nothing the check falls back to the per-pod usage and logs `the workload load ... could not be read`. The `[hpa]` line names the signal used (`workload load over minReplicas N`, `per-pod usage`) and the real request move: `raised A -> B`, or `held at A` / `raised A -> B, short of the C that keeps the scale point ...` with the reason (`capped by maxChangePercent`, `growOnly`, `shrinkOnly`, `kept by hpaRequestDeadbandPercent`, `capped by a request ceiling or limit`, or limited to the request that restores the anchored scale point). `hpaHeadroomLoadSignal: "false"` checks the per-pod cpu usage alone (the 0.5.0 behaviour).
 
 A headroom raise is bounded like every other move of the step, also for the memory of a container with a fresh OOM or a sticky OOM floor: the OOM exemption from growOnly / shrinkOnly / `maxChangePercent` covers the OOM-driven value only, and a bounded raise never goes below the request the OOM handling settled on.
-
-#### Burst peak
-
-The headroom above checks a percentile (p90 by default), and a percentile hides short bursts: the lowered scale point can sit below a burst the workload really had, the HPA scales out on the next one, and only the following sync's [scale-out floor](#scale-out-floor) sees it. So when the headroom rule applies to a **cpu** metric (target out of bounds and the scale point dropping), with `hpaHeadroomLoadSignal` on and `hpaScaleOutFloorWindow` set, the sync also reads the highest value the HPA's own signal reached in that window: the peak of the per-step **average** across the pods the workload had at that step, summed over the containers the metric is computed over. The PromQL, per container (same selector and per-pod dedup as the load query):
-
-```promql
-max_over_time(
-  avg by(namespace)(
-    max by(namespace, pod, container)(
-      rate(container_cpu_usage_seconds_total{namespace="<ns>",container="<c>",pod=~"<pod regex>"}[1m])))
-  [<hpaScaleOutFloorWindow>:1m])
-```
-
-The request the rule keeps is then the larger of the percentile headroom's and `ceil(peak x 100 / bounded_target)`. No margin is added to the peak: the HPA's own tolerance (10% by default) is the margin. The ceiling is unchanged (never past the request that restores the anchored scale point at the bound), and the raise is bounded like every headroom raise (`maxChangePercent`, `shrinkOnly`, the request deadband). It covers HorizontalPodAutoscalers and adapter-generated autoscalers alike. The query runs only when the headroom rule applies, the usage is known and no container of the scope is held this sync; when it fails or returns nothing the sync logs `the peak of the workload's pods over the last <window> could not be read — only the percentile headroom was checked` and decides on the percentile alone. Memory is not checked. When the peak sets the request the `[hpa]` line says so, for example `the workload's pods averaged up to 410m in the last 7d, more than the 20% headroom above usage 200m (workload load over minReplicas 2) covers — request raised 300m -> 456m so the scale point is not below that peak`; the decision record's `hpa` stage carries `peak` and `peak_request` for the metric. `hpaScaleOutFloorWindow: "0"` (or `"off"`) or `hpaHeadroomLoadSignal: "false"` turns the check off.
 
 #### Scale-out floor
 
@@ -2131,8 +2117,8 @@ Without the webhook, set the target shown in the MR / log by hand (or in git); t
 | `hpaTargetMin` / `hpaTargetMax` | `HPA_TARGET_MIN` / `HPA_TARGET_MAX` | `50` / `90` | Bounds (percent, 1-100) for a target the tool writes. Per-workload override. |
 | `hpaSkipScaledResources` | `HPA_SKIP_SCALED_RESOURCES` | `false` | Never rightsize the resources an autoscaler scales on. Per-workload override. |
 | `hpaScalePointHeadroom` | `HPA_SCALE_POINT_HEADROOM` | `0.2` | Fraction above observed usage the scale point must keep when the needed target is out of bounds (`adjust`). Per-workload override. |
-| `hpaHeadroomLoadSignal` | `HPA_HEADROOM_LOAD_SIGNAL` | `true` | For cpu, check that headroom against the workload load at minReplicas (usage summed across pods / minReplicas, never less than the per-pod usage) instead of the per-pod usage alone. Memory always uses the per-pod usage. Also gates the cpu [burst peak](#burst-peak) check. See [Headroom signal](#headroom-signal). Per-workload override. |
-| `hpaScaleOutFloorWindow` | `HPA_SCALE_OUT_FLOOR_WINDOW` | `7d` | `adjust`, cpu, autoscaling/v2 HPAs: when the HPA ran more replicas than `minReplicas` inside this window, the cpu request is not lowered below the request its scale point was anchored on; unreadable history = not lowered that sync. The same window governs the cpu [burst peak](#burst-peak) of the headroom rule (every autoscaler kind): the scale point is not lowered below the highest average the pods had in it. A Prometheus duration; `"0"` / `"off"` = both off. See [Scale-out floor](#scale-out-floor). Per-workload override. |
+| `hpaHeadroomLoadSignal` | `HPA_HEADROOM_LOAD_SIGNAL` | `true` | For cpu, check that headroom against the workload load at minReplicas (usage summed across pods / minReplicas, never less than the per-pod usage) instead of the per-pod usage alone. Memory always uses the per-pod usage. See [Headroom signal](#headroom-signal). Per-workload override. |
+| `hpaScaleOutFloorWindow` | `HPA_SCALE_OUT_FLOOR_WINDOW` | `7d` | `adjust`, cpu, autoscaling/v2 HPAs: when the HPA ran more replicas than `minReplicas` inside this window, the cpu request is not lowered below the request its scale point was anchored on; unreadable history = not lowered that sync. A Prometheus duration; `"0"` / `"off"` = off. See [Scale-out floor](#scale-out-floor). Per-workload override. |
 | `hpaRequestDeadbandPercent` | `HPA_REQUEST_DEADBAND_PERCENT` | `2` | A request move the HPA step makes within this percent of the live request (and 5m CPU / 8Mi memory, whichever is larger) is not made: the step sizes around the pods' running requests, which follow what it wrote, so without this the request crawls by a few millicores every sync, rewriting the CR (and restarting the workload with autoRollout). The target and anchor are derived from the kept request. `0` always follows. Per-workload override. **Enable the apply thresholds alongside `hpaMode`** (`minCpuChangeM` / `minCpuChangePercent` ...): they are the general deadband, this one only damps the step's own feedback. |
 | `hpaTargetDeadband` | `HPA_TARGET_DEADBAND` | `2` | A recomputed target within this many points of the one in effect is not written; the anchor is untouched, so nothing accumulates. `0` follows every change. Per-workload override. |
 | `hpaAnchorRetentionHours` | `HPA_ANCHOR_RETENTION_HOURS` | `168` | How long the anchor outlives its autoscaler (absent, no cpu/memory metric, `hpaMode: ignore`); the same autoscaler returning inside the window reuses it. `0` = no grace. Per-workload override. |
@@ -2699,8 +2685,7 @@ counted by `clamps_fired` are the stage names of the decision record below.
 `mem_limit`, `restarts`, `cpu_samples` or `mem_samples`, plus, only with the
 [safety features](#memory-safety) on, `mem_peak`, `mem_peak_samples`, `mem_near_miss`,
 `mem_near_miss_time`, `mem_near_miss_limit`, `cpu_limit_running`, `cpu_throttle`,
-`cpu_throttle_samples` or `cpu_throttle_usage`, and, only with `hpaMode: adjust`,
-`cpu_load`, `cpu_peak` or `hpa_max_replicas`; `result` is `ok`,
+`cpu_throttle_samples` or `cpu_throttle_usage`; `result` is `ok`,
 `empty` (no series) or `error`. Git operations are named by subcommand
 (`clone`, `commit`, `push`, ...) plus `mr`; their arguments are never recorded.
 
@@ -2812,7 +2797,7 @@ floors re-applied, also to values kept from the live CR; hard invariants win ove
 policy), `limit_policy` (5a, the limit policy's last word on the limit),
 `limit_covers_request` (5a', `limit >= request`), `cpu_limit_policy` (5b,
 `emitCpuLimits: false`), `limit_passthrough` (limits the policy keeps from the
-pod template are not emitted), `hpa` (6b, the HPA-aware step: `detail.action` is one of `adjusted`, `bounded`, `clamped`, `raised_for_headroom`, `scale_out_floor`, `saturated_increase`, `unchanged`, `skipped`, `unusable`, `held_unknown` with a `reason` code; per metric the target and the anchor in and out, and for a cpu metric under the scale-out floor `scale_out_max` and `scale_out_floor`, under the burst-peak check `peak` and `peak_request`; not evaluated without an autoscaler or with `hpaMode: ignore`) and `apply_threshold` (7, the workload-wide
+pod template are not emitted), `hpa` (6b, the HPA-aware step: `detail.action` is one of `adjusted`, `bounded`, `clamped`, `raised_for_headroom`, `scale_out_floor`, `saturated_increase`, `unchanged`, `skipped`, `unusable`, `held_unknown` with a `reason` code; per metric the target and the anchor in and out, and for a cpu metric under the scale-out floor `scale_out_max` and `scale_out_floor`; not evaluated without an autoscaler or with `hpaMode: ignore`) and `apply_threshold` (7, the workload-wide
 deadband: `fired` means the live values were kept, `detail.reason` says why; the
 container is then `held` / `apply_threshold`). A stage added by a later feature
 appears after these, in call order; a value that moves after the last recorded

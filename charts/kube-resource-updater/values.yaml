@@ -356,12 +356,7 @@ config:
   ## kube_horizontalpodautoscaler_status_current_replicas), the cpu request is
   ## not lowered below the request its scale point was anchored on. When that
   ## history cannot be read the cpu request is not lowered that sync.
-  ## The same window governs the burst peak of the headroom rule (adjust mode,
-  ## cpu, every autoscaler kind, with hpaHeadroomLoadSignal on): the scale
-  ## point is not lowered below the highest average cpu the workload's pods
-  ## had inside it. When that peak cannot be read only the usage percentile is
-  ## checked.
-  ## @param config.hpaScaleOutFloorWindow Window over which an HPA that scaled out above minReplicas keeps the cpu request at its anchored value, and over which the headroom rule reads the cpu burst peak (a Prometheus duration; "0" or "off" = both off)
+  ## @param config.hpaScaleOutFloorWindow Window over which an HPA that scaled out above minReplicas keeps the cpu request at its anchored value (a Prometheus duration; "0" or "off" = off)
   hpaScaleOutFloorWindow: "7d"
   ## @param config.hpaTargetDeadband A recomputed target within this many points of the one in effect is not written (0 = always follow)
   hpaTargetDeadband: "2"
