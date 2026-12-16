@@ -4,7 +4,7 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
-## Unreleased
+## 0.5.4 — autoscaler re-admitted when its CR changes (2026-12-16)
 
 ### Fixed
 
