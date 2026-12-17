@@ -14948,7 +14948,7 @@ def section_release_docs_consistency() -> None:
     m = re.search(r"^## Install from Git\n(.*?)(?=^## )", readme, re.S | re.M)
     sec = m.group(1) if m else ""
     tags = set(re.findall(r"v\d+\.\d+\.\d+", sec))
-    _check("[tag] every example pins the same tag, v0.5.6 (0.2.0 has no includeNamespaces)", tags, {"v0.5.6"})
+    _check("[tag] every example pins the same tag, v0.5.7 (0.2.0 has no includeNamespaces)", tags, {"v0.5.7"})
     _check("[tag] the section says the keys need >= 0.3.0", ">= 0.3.0" in sec, True)
 
     cl = open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8").read()
@@ -18252,6 +18252,8 @@ def section_held_container_log_wording() -> None:
     _check("[held-log] live+held: never '[DRY RUN]' nor 'would apply'",
            any("DRY RUN" in m or "would apply" in m for m in msgs), False)
     _check("[held-log] live+held: nothing applied", applied, False)
+    _check("[held-log] live+held, no CR in the cluster: it does not speak of a committed CR",
+           ("none exists yet" in mine[0], "committed CR" in mine[0]), (True, False))
 
     # 1b. the same with a live CR present: it used to read "would apply ... (app: removed)"
     live = {"containers": {"app": {"requests": {"cpu": "100m"}}}, "annotations": {}, "labels": {},
@@ -18260,6 +18262,10 @@ def section_held_container_log_wording() -> None:
     _check("[held-log] live+held with a live CR: held line, no dry-run wording, nothing applied",
            (any("not applied" in m and "acme/api" in m for m in msgs),
             any("DRY RUN" in m or "would apply" in m for m in msgs), applied), (True, False, False))
+    mine = [m for m in msgs if "not applied" in m and "acme/api" in m]
+    _check("[held-log] live+held with a live CR: it says the committed CR is left as it is",
+           ("the committed CR is left as it is" in mine[0], "none exists yet" in mine[0]),
+           (True, False))
 
     # 2. dry run + held: still no "would apply" (nothing would be applied), marked as a dry run
     msgs, applied = _direct([ph], dry=True)

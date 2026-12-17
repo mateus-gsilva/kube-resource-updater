@@ -4,6 +4,23 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## 0.5.7 — quieter webhook log (2026-12-17)
+
+### Fixed
+
+- The webhook wrote an access-log line for every kubelet probe (`/healthz`, `/readyz`) and every
+  Prometheus scrape (`/metrics`): about 10 MB per pod every 17 hours, and nothing else in the log
+  most of the time. The container log rotated on that alone, so the `[rollout]` and autoscaler
+  lines of a sync were gone from `kubectl logs` a few hours later. The ops server (the plain-HTTP
+  port) no longer writes an access log. The admission server keeps its own: one line per admission
+  request.
+- In `writebackMode: direct`, a held workload that has no ResourceOverride in the cluster was
+  logged as "not applied — held, …; the committed CR is left as it is". There is no CR in that
+  case. The line now ends with "none exists yet, so its pods keep the values of the workload
+  spec"; with a CR in the cluster it reads as before.
+
+---
+
 ## 0.5.6 — cpu peak check removed (2026-12-16)
 
 ### Removed

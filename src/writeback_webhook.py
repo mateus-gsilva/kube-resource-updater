@@ -4604,9 +4604,11 @@ def _apply_direct(
         if e.carried_reason:
             # A placeholder (held, no data, build error): nothing is applied or deleted,
             # whether or not this is a dry run, so it is never a "would apply".
-            _log.info("%s[direct] ResourceOverride %s/%s not applied — %s; the committed CR is "
-                      "left as it is", "[DRY RUN] " if global_dry_run else "",
-                      e.namespace, e.cr_name, e.carried_reason)
+            _log.info("%s[direct] ResourceOverride %s/%s not applied — %s; %s",
+                      "[DRY RUN] " if global_dry_run else "",
+                      e.namespace, e.cr_name, e.carried_reason,
+                      "the committed CR is left as it is" if live is not None else
+                      "none exists yet, so its pods keep the values of the workload spec")
             continue
         body = _direct_apply_body(e, live)
         if _direct_unchanged(body, live):

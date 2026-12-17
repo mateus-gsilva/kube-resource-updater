@@ -683,6 +683,19 @@ def _make_metrics_handler(metrics: _Metrics):
 # Entrypoint                                                                   #
 # --------------------------------------------------------------------------- #
 
+def _make_runners(admission_app: web.Application,
+                  ops_app: web.Application) -> tuple[web.AppRunner, web.AppRunner]:
+    """Runners for the two servers. The ops one writes no access log.
+
+    kubelet probes /healthz and /readyz every few seconds and Prometheus scrapes
+    /metrics; with aiohttp's default access log those requests were all but the
+    whole log of a webhook pod (about 10 MB every 17 hours), enough to rotate the
+    rollout and autoscaler lines out of the container log within the day. The
+    admission server keeps its access log: one line per admission request.
+    """
+    return web.AppRunner(admission_app), web.AppRunner(ops_app, access_log=None)
+
+
 def _build_ssl_context(cert_file: str, key_file: str, cert_reloader=None) -> ssl.SSLContext:
     """Server TLS context for the admission endpoint.
 
@@ -819,8 +832,7 @@ def run(
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
-    admission_runner = web.AppRunner(admission_app)
-    ops_runner = web.AppRunner(ops_app)
+    admission_runner, ops_runner = _make_runners(admission_app, ops_app)
 
     async def _serve():
         await admission_runner.setup()
