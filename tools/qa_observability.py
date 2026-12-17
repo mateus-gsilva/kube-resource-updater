@@ -2990,6 +2990,66 @@ def argparse_ns():
     return argparse.Namespace(mr=None, explain=None)
 
 
+def section_fix_ops_server_access_log() -> None:
+    _section("fix — probes and scrapes on the ops server write no access log line")
+    import asyncio
+    import logging
+    import urllib.request
+
+    from aiohttp import web
+
+    from src import webhook_server
+
+    async def _ok(_request):
+        return web.Response(text="ok")
+
+    admission_app = web.Application()
+    admission_app.router.add_get("/mutate-pod", _ok)
+    ops_app = web.Application()
+    ops_app.router.add_get("/healthz", webhook_server._healthz)
+
+    records: list[str] = []
+
+    class _Grab(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    access = logging.getLogger("aiohttp.access")
+    handler, level = _Grab(), access.level
+    access.addHandler(handler)
+    access.setLevel(logging.INFO)
+
+    async def _drive():
+        admission_runner, ops_runner = webhook_server._make_runners(admission_app, ops_app)
+        ports = []
+        for runner in (admission_runner, ops_runner):
+            await runner.setup()
+            site = web.TCPSite(runner, host="127.0.0.1", port=0)
+            await site.start()
+            ports.append(site._server.sockets[0].getsockname()[1])
+        loop = asyncio.get_running_loop()
+        statuses = []
+        for port, path in ((ports[1], "/healthz"), (ports[0], "/mutate-pod")):
+            url = f"http://127.0.0.1:{port}{path}"
+            statuses.append(await loop.run_in_executor(
+                None, lambda u=url: urllib.request.urlopen(u, timeout=5).status))
+        await asyncio.sleep(0.05)
+        await admission_runner.cleanup()
+        await ops_runner.cleanup()
+        return statuses
+
+    try:
+        statuses = asyncio.run(_drive())
+    finally:
+        access.removeHandler(handler)
+        access.setLevel(level)
+
+    _check("both servers answered", statuses, [200, 200])
+    _check("no access line for the probe", [r for r in records if "/healthz" in r], [])
+    _check("the admission request keeps its access line",
+           len([r for r in records if "/mutate-pod" in r]), 1)
+
+
 def section_fix_git_exit_codes_cap_and_zero_init() -> None:
     _section("fix — expected git exit codes, per-container cap by container, zero-initialised counters")
     from src import metrics, runstats
@@ -3108,6 +3168,7 @@ def run() -> int:
     section_fix_chart_grouping_and_zero()
     section_fix_explain()
     section_fix_git_exit_codes_cap_and_zero_init()
+    section_fix_ops_server_access_log()
     section_integration_decision_stages()
     section_integration_workload_outcomes()
     section_integration_prometheus_calls_and_secrets()
