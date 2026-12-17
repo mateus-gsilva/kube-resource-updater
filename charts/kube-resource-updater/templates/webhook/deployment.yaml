@@ -212,6 +212,18 @@ spec:
             - name: WEBHOOK_IN_PLACE_RESIZE_SCOPE
               value: {{ dict "namespaceSelector" (include "kube-resource-updater.webhook.podNamespaceSelector" . | fromYaml) "objectSelector" (.Values.webhook.objectSelector | default dict) | toJson | quote }}
             {{- end }}
+            # Names of this release's own Service, MutatingWebhookConfiguration
+            # and serving-cert Secret. The process defaults all three to the
+            # names of a release called `kube-resource-updater`; with any other
+            # release name the SAN check (and, in `self` mode, the generated
+            # cert's SAN, the caBundle patch and the Secret) would target
+            # objects that do not exist.
+            - name: WEBHOOK_SERVICE
+              value: {{ include "kube-resource-updater.webhook.fullname" . | quote }}
+            - name: WEBHOOK_MWC
+              value: {{ include "kube-resource-updater.webhook.fullname" . | quote }}
+            - name: WEBHOOK_CERT_SECRET
+              value: {{ printf "%s-cert" (include "kube-resource-updater.webhook.fullname" .) | quote }}
             # Validating webhook config name so the cert reconciler can
             # patch the VWC's caBundle on first start + on drift. Empty
             # string short-circuits every VWC code path; the chart only

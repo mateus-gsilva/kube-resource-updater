@@ -153,6 +153,7 @@ Run:
 #   section_multi_release_owner                    multi-release — owner label, prune scoping, legacy adoption
 #   section_rollout_replica_dedupe                 autoRollout — replicas dedupe through a resourceVersion-guarded marker
 #   section_chart_webhook_spread                   chart — webhook topologySpreadConstraints
+#   section_chart_webhook_identity_env             chart — webhook Service / MWC / cert Secret names reach the process
 #   section_chart_webhook_namespace_scope          chart — webhook restrictToSelectedNamespaces
 #   section_multi_release_docs                     docs — two releases in one cluster, owner-label upgrade note
 #   section_owner_identity_hardening               owner identity — unknown, renamed, adopted; label-only stamping
@@ -14948,7 +14949,7 @@ def section_release_docs_consistency() -> None:
     m = re.search(r"^## Install from Git\n(.*?)(?=^## )", readme, re.S | re.M)
     sec = m.group(1) if m else ""
     tags = set(re.findall(r"v\d+\.\d+\.\d+", sec))
-    _check("[tag] every example pins the same tag, v0.5.7 (0.2.0 has no includeNamespaces)", tags, {"v0.5.7"})
+    _check("[tag] every example pins the same tag, v0.5.8 (0.2.0 has no includeNamespaces)", tags, {"v0.5.8"})
     _check("[tag] the section says the keys need >= 0.3.0", ">= 0.3.0" in sec, True)
 
     cl = open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8").read()
@@ -17688,6 +17689,43 @@ def section_chart_webhook_spread() -> None:
                (tsc[1].get("labelSelector") or {}).get("matchLabels") if len(tsc) > 1 else None, {"custom": "label"})
     rc, _o = _tpl(["webhook.topologySpreadConstraints=nope"], DEP)
     _check("[spread] a non-list value is rejected by the schema", rc != 0, True)
+
+
+def section_chart_webhook_identity_env() -> None:
+    """Chart: the webhook is told the names of its own Service, MWC and cert Secret.
+
+    The process defaults them to the names of a release called `kube-resource-updater`;
+    without the env a release with any other name checks (and, in `self` TLS mode,
+    issues and patches) against objects that do not exist."""
+    _section("chart — webhook Service / MWC / cert Secret names reach the process")
+
+    import yaml as _yaml
+    DEP = "templates/webhook/deployment.yaml"
+    if _webhook_chart_tpl([], DEP) is None:
+        print(f"  [{_SKIP}] helm CLI or chart dir unavailable")
+        return
+
+    def _name(show):
+        rc, out = _webhook_chart_tpl([], show)
+        return ((_yaml.safe_load(out) or {}).get("metadata") or {}).get("name") if rc == 0 else None
+
+    rc, out = _webhook_chart_tpl([], DEP)
+    _check("[identity-env] render ok", rc, 0)
+    env = {}
+    if rc == 0:
+        for c in _yaml.safe_load(out)["spec"]["template"]["spec"]["containers"]:
+            env.update({e["name"]: e.get("value") for e in c.get("env") or []})
+    svc = _name("templates/webhook/service.yaml")
+    mwc = _name("templates/webhook/mutatingwebhookconfiguration.yaml")
+    _check("[identity-env] the release name is not the default one (the case the defaults miss)",
+           svc not in (None, "kube-resource-updater-webhook"), True)
+    _check("[identity-env] WEBHOOK_SERVICE is the rendered Service name", env.get("WEBHOOK_SERVICE"), svc)
+    _check("[identity-env] WEBHOOK_MWC is the rendered MutatingWebhookConfiguration name", env.get("WEBHOOK_MWC"), mwc)
+    _check("[identity-env] WEBHOOK_CERT_SECRET is per release", env.get("WEBHOOK_CERT_SECRET"), f"{svc}-cert")
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "main.py")) as fh:
+        main_src = fh.read()
+    _check("[identity-env] main.py reads exactly these three variables",
+           [v in main_src for v in ('"WEBHOOK_SERVICE"', '"WEBHOOK_MWC"', '"WEBHOOK_CERT_SECRET"')], [True, True, True])
 
 
 def section_chart_webhook_namespace_scope() -> None:
@@ -24981,6 +25019,7 @@ def main() -> int:
     section_multi_release_owner()
     section_rollout_replica_dedupe()
     section_chart_webhook_spread()
+    section_chart_webhook_identity_env()
     section_chart_webhook_namespace_scope()
     section_multi_release_docs()
     section_owner_identity_hardening()
