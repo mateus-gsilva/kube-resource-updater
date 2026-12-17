@@ -4,6 +4,24 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## 0.5.8 — the webhook knows its own names (2026-12-17)
+
+### Fixed
+
+- The chart did not tell the webhook the names of its own Service, MutatingWebhookConfiguration
+  and serving-cert Secret, so the process used the names of a release called
+  `kube-resource-updater`. With any other release name:
+  - `webhook.tls.mode: existingSecret`: every start logged a false
+    `[webhook-cert] mounted cert has no DNS SAN '…'` warning about a Service that does not exist.
+  - `webhook.tls.mode: self` (the default): the generated certificate carried the SAN of that
+    non-existent Service and the caBundle patch targeted a MutatingWebhookConfiguration that the
+    webhook's RBAC does not grant, so the apiserver had no certificate it could verify.
+  The Deployment now sets `WEBHOOK_SERVICE`, `WEBHOOK_MWC` and `WEBHOOK_CERT_SECRET`
+  (`<webhook fullname>-cert`). A release named `kube-resource-updater` renders the same three
+  names as before, so nothing changes for it.
+
+---
+
 ## 0.5.7 — quieter webhook log (2026-12-17)
 
 ### Fixed
