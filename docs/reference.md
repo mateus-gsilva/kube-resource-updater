@@ -1123,7 +1123,7 @@ Interplay worth knowing:
 - **`growOnly` / `shrinkOnly` / `maxChangePercent`** keep acting on requests. They cannot move a policy-managed limit away from the pod's limit, except `shrinkOnly` suppressing an OOM bump as above.
 - **`min*` floors and `max*` ceilings bound only the values the tool emits.** A limit the policy preserves is the pod template's own, so it is not rewritten: a template limit above `maxCpuLimitM` / `maxMemoryLimitMi` (or below a `min*Limit*` floor) is left as it is. A *raised* limit is emitted, so `maxCpuLimitM` / `maxMemoryLimitMi` apply to it: they trim the headroom `limitRaiseRatio` adds, and a ceiling below the request lowers the request (steps 5 and 5a of the [operation order](#step-6--grow-only--shrink-only-modes)), so `limit >= request` still holds.
 - **Request floors vs `keepLimits`**: when `minMemoryRequestMi` (or the CPU floor) is above the kept limit, the limit wins and the request is lowered to it.
-- Only `cpu` and `memory` limits are managed; other keys in a template's `limits` (for example `ephemeral-storage`) are dropped whenever a CR emits any limit, as before.
+- Only `cpu` and `memory` are managed, in `requests` and in `limits`. Every other key of the pod template (`ephemeral-storage`, `hugepages-*`, extended resources such as `nvidia.com/gpu`) is not in a ResourceOverride and the webhook does not touch it: those keys are carried over from the pod template into the patched pod. A managed key the CR leaves out is still removed, which is how `emitCpuLimits: false` takes a template CPU limit away.
 
 ---
 

@@ -119,14 +119,38 @@ def build_patches(pod: dict, overrides: list[ResourceOverride]) -> list[PatchOp]
     return patches
 
 
+# The only resource names this tool computes. Every other key in a container's
+# `requests` / `limits` (ephemeral-storage, hugepages-*, extended resources such
+# as nvidia.com/gpu) belongs to whoever wrote the pod template and is carried
+# over untouched.
+_MANAGED_RESOURCES = ("cpu", "memory")
+
+
+def _merge_unmanaged(existing: object, managed: dict) -> dict:
+    """`managed` (cpu / memory from the CR) plus every unmanaged key of `existing`.
+
+    A managed key absent from `managed` is dropped on purpose: that is how
+    `emitCpuLimits: false` removes a template CPU limit. Unmanaged keys keep
+    the template's value and never come from the CR.
+    """
+    kept = {
+        k: v for k, v in (existing if isinstance(existing, dict) else {}).items()
+        if k not in _MANAGED_RESOURCES
+    }
+    return {**kept, **managed}
+
+
 def _patch_container(container: dict, idx: int, base_path: str, target: dict) -> list[PatchOp]:
     """Patches for one container's resources.
 
     Strategy:
       - If the container has no `resources` field at all, add one whole node.
-      - Otherwise, replace `requests` and `limits` sub-trees individually so we
-        don't clobber other resource fields (e.g. extended resources, nvidia.com/gpu)
-        that the operator may have set intentionally.
+      - Otherwise, replace the `requests` and `limits` sub-trees individually,
+        each rebuilt as "the CR's cpu / memory + the template's other keys", so
+        resources this tool does not manage (ephemeral-storage, hugepages,
+        extended resources such as nvidia.com/gpu) survive the patch. Without
+        that a pod would lose its ephemeral-storage request and limit, and with
+        them its protection against node disk-pressure eviction ordering.
     """
     out: list[PatchOp] = []
     resources = container.get("resources")
@@ -135,7 +159,8 @@ def _patch_container(container: dict, idx: int, base_path: str, target: dict) ->
     requests = target["requests"]
     limits = target["limits"]
     # `limits: {}` spelled out in the CR (emitCpuLimits=false with no other
-    # limit) means "this container gets no limits" — remove the sub-tree.
+    # limit) means "this container gets no cpu / memory limit": the managed
+    # keys go, the unmanaged ones stay.
     clear_limits = bool(target.get("limits_set")) and not limits
     if not requests and not limits and not clear_limits:
         return out
@@ -153,16 +178,22 @@ def _patch_container(container: dict, idx: int, base_path: str, target: dict) ->
     # Existing resources node — replace sub-trees individually.
     if requests:
         if "requests" in resources:
-            out.append(PatchOp(op="replace", path=f"{container_path}/requests", value=requests))
+            out.append(PatchOp(op="replace", path=f"{container_path}/requests",
+                               value=_merge_unmanaged(resources["requests"], requests)))
         else:
             out.append(PatchOp(op="add", path=f"{container_path}/requests", value=requests))
     if limits:
         if "limits" in resources:
-            out.append(PatchOp(op="replace", path=f"{container_path}/limits", value=limits))
+            out.append(PatchOp(op="replace", path=f"{container_path}/limits",
+                               value=_merge_unmanaged(resources["limits"], limits)))
         else:
             out.append(PatchOp(op="add", path=f"{container_path}/limits", value=limits))
     elif clear_limits and "limits" in resources:
-        out.append(PatchOp(op="remove", path=f"{container_path}/limits", value=None))
+        kept = _merge_unmanaged(resources["limits"], {})
+        if kept:
+            out.append(PatchOp(op="replace", path=f"{container_path}/limits", value=kept))
+        else:
+            out.append(PatchOp(op="remove", path=f"{container_path}/limits", value=None))
     return out
 
 
