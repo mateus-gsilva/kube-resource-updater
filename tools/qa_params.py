@@ -153,6 +153,7 @@ Run:
 #   section_multi_release_owner                    multi-release — owner label, prune scoping, legacy adoption
 #   section_rollout_replica_dedupe                 autoRollout — replicas dedupe through a resourceVersion-guarded marker
 #   section_chart_webhook_spread                   chart — webhook topologySpreadConstraints
+#   section_webhook_keeps_unmanaged_resources      webhook — ephemeral-storage / extended resources survive the patch
 #   section_chart_webhook_identity_env             chart — webhook Service / MWC / cert Secret names reach the process
 #   section_chart_webhook_namespace_scope          chart — webhook restrictToSelectedNamespaces
 #   section_multi_release_docs                     docs — two releases in one cluster, owner-label upgrade note
@@ -14949,7 +14950,7 @@ def section_release_docs_consistency() -> None:
     m = re.search(r"^## Install from Git\n(.*?)(?=^## )", readme, re.S | re.M)
     sec = m.group(1) if m else ""
     tags = set(re.findall(r"v\d+\.\d+\.\d+", sec))
-    _check("[tag] every example pins the same tag, v0.5.8 (0.2.0 has no includeNamespaces)", tags, {"v0.5.8"})
+    _check("[tag] every example pins the same tag, v0.5.9 (0.2.0 has no includeNamespaces)", tags, {"v0.5.9"})
     _check("[tag] the section says the keys need >= 0.3.0", ">= 0.3.0" in sec, True)
 
     cl = open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8").read()
@@ -17689,6 +17690,108 @@ def section_chart_webhook_spread() -> None:
                (tsc[1].get("labelSelector") or {}).get("matchLabels") if len(tsc) > 1 else None, {"custom": "label"})
     rc, _o = _tpl(["webhook.topologySpreadConstraints=nope"], DEP)
     _check("[spread] a non-list value is rejected by the schema", rc != 0, True)
+
+
+def section_webhook_keeps_unmanaged_resources() -> None:
+    """The admission patch keeps resources the tool does not manage.
+
+    `build_patches` replaces a container's `requests` / `limits` sub-trees. A
+    CR only ever carries cpu and memory, so a plain replace dropped every other
+    key of the pod template: a pod lost its `ephemeral-storage` request and
+    limit (and any hugepages / extended resource) at admission.
+    """
+    _section("Webhook admission patch — unmanaged resources survive")
+
+    import copy
+    import pathlib
+
+    from src.webhook_cache import ContainerOverride, ResourceOverride
+    from src.webhook_patch import build_patches
+
+    def _apply(pod: dict, ops) -> dict:
+        out = copy.deepcopy(pod)
+        for op in ops:
+            parts = [x.replace("~1", "/").replace("~0", "~") for x in op.path.lstrip("/").split("/")]
+            node = out
+            for part in parts[:-1]:
+                node = node[int(part)] if isinstance(node, list) else node[part]
+            last = parts[-1]
+            if op.op == "remove":
+                del node[last]
+            else:
+                node[last] = copy.deepcopy(op.value)
+        return out
+
+    def _ro(requests: dict, limits: dict, limits_set: bool = True) -> list:
+        return [ResourceOverride(
+            namespace="ns", name="api",
+            selector_match_labels={"app.kubernetes.io/name": "api"},
+            containers=(ContainerOverride(name="api", requests=requests, limits=limits,
+                                          limits_set=limits_set),),
+        )]
+
+    def _pod(resources: dict) -> dict:
+        return {"metadata": {"namespace": "ns", "name": "api-1", "annotations": {"a": "b"}},
+                "spec": {"containers": [{"name": "api", "resources": resources}]}}
+
+    template = {
+        "requests": {"cpu": "500m", "memory": "512Mi", "ephemeral-storage": "1Gi"},
+        "limits": {"cpu": "1", "memory": "1Gi", "ephemeral-storage": "2Gi", "example.com/gpu": "1"},
+    }
+
+    # (1) cpu + memory replaced, everything else carried over.
+    pod = _pod(template)
+    res = _apply(pod, build_patches(pod, _ro({"cpu": "100m", "memory": "200Mi"},
+                                             {"cpu": "300m", "memory": "400Mi"})))["spec"]["containers"][0]["resources"]
+    _check("[unmanaged-1] requests: cpu/memory from the CR, ephemeral-storage kept",
+           res["requests"], {"cpu": "100m", "memory": "200Mi", "ephemeral-storage": "1Gi"})
+    _check("[unmanaged-1] limits: cpu/memory from the CR, ephemeral-storage and extended resource kept",
+           res["limits"], {"cpu": "300m", "memory": "400Mi", "ephemeral-storage": "2Gi", "example.com/gpu": "1"})
+
+    # (2) emitCpuLimits=false shape: the CR carries only a memory limit. The
+    #     template CPU limit goes (managed key, absent on purpose), the rest stays.
+    pod = _pod(template)
+    res = _apply(pod, build_patches(pod, _ro({"cpu": "100m", "memory": "200Mi"},
+                                             {"memory": "400Mi"})))["spec"]["containers"][0]["resources"]
+    _check("[unmanaged-2] a managed key absent from the CR is still removed (cpu limit)",
+           res["limits"], {"memory": "400Mi", "ephemeral-storage": "2Gi", "example.com/gpu": "1"})
+
+    # (3) `limits: {}` in the CR: cpu and memory limits go, unmanaged limits stay.
+    pod = _pod(template)
+    res = _apply(pod, build_patches(pod, _ro({"cpu": "100m"}, {})))["spec"]["containers"][0]["resources"]
+    _check("[unmanaged-3] cleared limits keep the unmanaged keys",
+           res["limits"], {"ephemeral-storage": "2Gi", "example.com/gpu": "1"})
+    _check("[unmanaged-3] a managed request absent from the CR is removed, ephemeral-storage kept",
+           res["requests"], {"cpu": "100m", "ephemeral-storage": "1Gi"})
+
+    # (4) `limits: {}` with only managed limits in the template: the sub-tree is removed, as before.
+    pod = _pod({"requests": {"cpu": "500m"}, "limits": {"cpu": "1", "memory": "1Gi"}})
+    ops = build_patches(pod, _ro({"cpu": "100m"}, {}))
+    _check("[unmanaged-4] nothing unmanaged to keep -> the limits sub-tree is removed",
+           [(o.op, o.path) for o in ops if o.path.endswith("/limits")],
+           [("remove", "/spec/containers/0/resources/limits")])
+    _check("[unmanaged-4] and the patched pod has no limits",
+           "limits" in _apply(pod, ops)["spec"]["containers"][0]["resources"], False)
+
+    # (5) A template with only cpu/memory is patched exactly as before.
+    pod = _pod({"requests": {"cpu": "500m", "memory": "512Mi"}, "limits": {"memory": "1Gi"}})
+    res = _apply(pod, build_patches(pod, _ro({"cpu": "100m", "memory": "200Mi"},
+                                             {"memory": "400Mi"})))["spec"]["containers"][0]["resources"]
+    _check("[unmanaged-5] plain template: result is exactly the CR's values",
+           res, {"requests": {"cpu": "100m", "memory": "200Mi"}, "limits": {"memory": "400Mi"}})
+
+    # (6) The template dict itself is never mutated.
+    pod = _pod(copy.deepcopy(template))
+    build_patches(pod, _ro({"cpu": "100m"}, {"memory": "400Mi"}))
+    _check("[unmanaged-6] build_patches does not mutate the admitted pod",
+           pod["spec"]["containers"][0]["resources"], template)
+
+    # (7) docs/reference.md no longer says the keys are dropped.
+    ref = (pathlib.Path(__file__).parent.parent / "docs" / "reference.md").read_text()
+    _check("[unmanaged-7] reference.md does not describe unmanaged limits as dropped",
+           "are dropped whenever a CR emits any limit" in ref, False)
+    _check("[unmanaged-7] reference.md says unmanaged keys are kept",
+           "are carried over from the pod template" in ref, True)
 
 
 def section_chart_webhook_identity_env() -> None:
@@ -25019,6 +25122,7 @@ def main() -> int:
     section_multi_release_owner()
     section_rollout_replica_dedupe()
     section_chart_webhook_spread()
+    section_webhook_keeps_unmanaged_resources()
     section_chart_webhook_identity_env()
     section_chart_webhook_namespace_scope()
     section_multi_release_docs()

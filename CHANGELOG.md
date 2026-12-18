@@ -4,6 +4,24 @@ Release history for `kube-resource-updater`. Pending work lives in [ROADMAP.md](
 
 ---
 
+## 0.5.9 — the webhook keeps resources it does not manage (2026-12-18)
+
+### Fixed
+
+- The admission patch replaced a container's whole `requests` and `limits` with the cpu and
+  memory of the ResourceOverride, so every other key of the pod template was lost at admission:
+  a pod under the webhook ran without its `ephemeral-storage` request and limit, and without
+  any `hugepages-*` or extended resource (`nvidia.com/gpu`) it declared. The patch now carries
+  those keys over from the template. cpu and memory behave as before, including the removal of
+  a template CPU limit under `emitCpuLimits: false`.
+
+### Upgrade notes
+
+- Pods already admitted keep what they got; the template's unmanaged keys return at the next
+  pod creation. No value or CRD change.
+
+---
+
 ## 0.5.8 — the webhook knows its own names (2026-12-17)
 
 ### Fixed
